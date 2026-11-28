@@ -517,12 +517,11 @@ impl Backbuffer {
 
     /// Shows this frame as a window's whole picture, see-through wherever its alpha says so.
     /// With `at`, the window moves there as well. It needn't be on screen yet.
-    /// `opacity` is how much of the whole window shows, as it fades in or out.
-    pub fn present(&self, hwnd: HWND, at: Option<(i32, i32)>, opacity: u8) {
+    pub fn present(&self, hwnd: HWND, at: Option<(i32, i32)>) {
         let origin = at.map(|(x, y)| POINT { x, y });
         let size = SIZE { cx: self.width, cy: self.height };
         let source = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: opacity, AlphaFormat: AC_SRC_ALPHA as u8 };
+        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
         unsafe {
             let _ = UpdateLayeredWindow(hwnd, None, origin.as_ref().map(|p| p as *const POINT), Some(&size), Some(self.dc), Some(&source), COLORREF(0), Some(&blend), ULW_ALPHA);
         }
@@ -597,15 +596,6 @@ fn shadow_mask(w: i32, h: i32, radius: f32, blur: f32) -> Vec<u16> {
         }
     }
     mask
-}
-
-/// Changes how much of a layered window shows, without drawing it again: its picture stays as it
-/// was last given.
-pub fn set_window_opacity(hwnd: HWND, opacity: u8) {
-    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: opacity, AlphaFormat: AC_SRC_ALPHA as u8 };
-    unsafe {
-        let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA);
-    }
 }
 
 /// How far a point is outside a rounded rectangle whose corner is at (0, 0). Negative is inside.

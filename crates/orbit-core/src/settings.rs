@@ -139,8 +139,9 @@ pub struct LauncherSettings {
     pub glass: bool,
     /// The launcher is only as tall as its results, rather than always its full height.
     pub fit_results: bool,
-    /// The launcher fades in and out, and its selection, menus and height move rather than jump.
-    /// Windows' own "Animation effects" being off turns this off too.
+    /// What the pointer does in the launcher, to its selection, menus, pages and height, moves
+    /// rather than jumps. What a key does always jumps, and the launcher always opens and closes at
+    /// once. Windows' own "Animation effects" being off turns this off too.
     pub animate: bool,
     /// Programs where the launcher's hotkey goes to the program instead, by file name.
     pub excluded_apps: Vec<String>,

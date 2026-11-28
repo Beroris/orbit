@@ -25,8 +25,9 @@ pub enum Scope {
     /// Filling in a quicklink's blanks, in boxes in the search bar.
     LinkArgs { of: String, fields: usize },
     /// Making or changing a quicklink or snippet, in boxes under the search bar. The fields are
-    /// in the app's `form`. `multiline` is whether the field being typed in takes several lines.
-    Form { title: String, link: bool, multiline: bool, choice: bool },
+    /// in the app's `form`. `multiline` is whether the field being typed in takes several lines,
+    /// and `choice` what Space does when it's picked from a list, such as "Choose app".
+    Form { title: String, link: bool, multiline: bool, choice: Option<&'static str> },
     /// A place's weather, drawn in place of the list. Typing looks up another place.
     Weather,
     /// An internet speed test, drawn in place of the list.
@@ -417,8 +418,8 @@ impl View {
         let mut out = Vec::with_capacity(5);
         if let Scope::Form { multiline, choice, .. } = self.scope {
             out.push((if multiline { "Ctrl+Enter" } else { "Enter" }, "Save"));
-            if choice {
-                out.push(("Space", "Choose app"));
+            if let Some(choose) = choice {
+                out.push(("Space", choose));
             }
             out.push(("Tab", "Next field"));
             out.push(("Esc", "Cancel"));

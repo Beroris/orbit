@@ -12,6 +12,7 @@ What's built, and what's next by impact. "Tested" below means the automated suit
 | Updates from GitHub releases: the daily look, the download, the notification, the tray item and Settings' Updates row | unit tested; the look and download tested against the real release on GitHub; the Settings row seen in off-screen frames. Installing an update ran end to end once on the owner's PC, from 1.2.0 to 1.2.1 | not built |
 | Emoji list | tested, including pasting where you were typing | not built |
 | Quicklink and command forms, and making them from the launcher | unit tested, forms seen in off-screen frames; **not used on screen yet** | not built |
+| Changes to what's typed into a quicklink's blanks (`{order\|drop-first:2}`), and picking them in the form | unit tested, the form and its drop-down seen in off-screen frames; **not used on screen yet** | not built |
 | Launcher shortcut left to games and listed apps | tested with a listed app; no real game tried | not built |
 | Scrolling Settings pages, and the Snippets and Links pages | unit tested, seen in off-screen frames; real wheel, Tab and dragging **not tested** | not built |
 | Settings saving as you change them, with no Save or Cancel | tested: changes made with keys and clicks save with Settings still open, and closing it unchanged changes nothing | not built |
@@ -19,7 +20,7 @@ What's built, and what's next by impact. "Tested" below means the automated suit
 | Ctrl+Backspace in Settings and forms | unit tested for where a word starts; not pressed in the real windows yet | not built |
 | Searching Settings from the box at the top left, with Ctrl+F or / to get there | unit tested, checked by driving the hidden window with messages, and seen in off-screen frames. **Real typing, clicks and focus not tried on screen yet** | not built |
 | Less glass, rounder corners, soft shadow (layered window over a blur plate) | seen on a real screen, recorded frame by frame | not built |
-| Motion: fades, a gliding selection, menus rising, pages cross-fading, the height easing, and the Animations switch | seen on a real screen, recorded frame by frame, with the switch on and off; keys typed at once and clicks during the fade-out checked there too | not built |
+| Motion: a gliding selection, menus rising, pages cross-fading and the height easing for what the pointer does, nothing moving for keys, opening and closing at once, and the Animations switch | the pointer's motion seen on a real screen, recorded frame by frame, with the switch on and off (2026-11-12, when it also faded in and out); keys moving nothing, and opening and closing at once, not yet checked on a real screen | not built |
 | Set a hotkey from the action menu | tested | not built |
 | Keycap badges and redesigned look | checked by screenshots, before the rounder design above | not built |
 | An app's hotkey, pressed again, minimizes it | tested | not built |

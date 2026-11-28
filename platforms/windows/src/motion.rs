@@ -1,5 +1,8 @@
-//! The launcher's motion: it fades in and out, the selection glides from row to row, a menu rises
-//! into place, one page gives way to the next, and the bottom edge follows the results.
+//! The launcher's motion: the selection glides from row to row, a menu rises into place, one page
+//! gives way to the next, and the bottom edge follows the results.
+//!
+//! Only what the pointer does moves. The launcher opens and closes at once, and whatever a key
+//! changes is there on the next frame, with nothing gliding after it.
 //!
 //! None of it holds anything up. What's shown changes underneath at once, keys and clicks act on
 //! it straight away, and only the picture catches up, in a tenth of a second or so. Typing never
@@ -21,15 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Time for the next frame.
 pub const WM_ORBIT_TICK: u32 = WM_APP + 55;
 
-/// The launcher appearing: a fade, as it rises the last few pixels into place.
-pub const SHOW: Duration = Duration::from_millis(150);
-/// How far below its place it starts, in DIPs.
-pub const SHOW_RISE_DIP: f32 = 8.0;
-/// How much of the launcher shows on the very first frame, so it's there the moment it's asked for
-/// and only settles in from there.
-pub const SHOW_FROM: f32 = 0.3;
-/// The launcher going away, quicker than it came.
-pub const HIDE: Duration = Duration::from_millis(110);
 /// The selection gliding to another row.
 pub const GLIDE: Duration = Duration::from_millis(110);
 /// A menu rising from the footer, or dropping from its button.
@@ -201,39 +195,6 @@ impl Crossfade {
     }
 }
 
-/// The window coming or going, which only changes how see-through it is and where it sits, so
-/// none of its frames needs drawing again.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Fade {
-    /// `x` and `y` are where it ends up. `from` is how opaque it starts, and `rise` whether it
-    /// comes up from a little below: not when it's coming back before it had quite gone.
-    In { start: Instant, x: i32, y: i32, from: f32, rise: bool },
-    /// `from` is how opaque it was when it began to go, in case it hadn't finished coming.
-    Out { start: Instant, from: f32 },
-}
-
-impl Fade {
-    /// How opaque the window is, from 0 to 1, and how far below its place it is, from 0 to 1 of the rise.
-    pub fn at(&self, now: Instant) -> (f32, f32) {
-        match *self {
-            Fade::In { start, from, rise, .. } => {
-                let t = progress(start, SHOW, now);
-                // Opacity comes a little ahead of position, so it's there before it settles.
-                let opacity = from + (1.0 - from) * ease_out(t * 1.25);
-                (opacity, if rise { 1.0 - ease_out(t) } else { 0.0 })
-            }
-            Fade::Out { start, from } => (from * (1.0 - ease_out(progress(start, HIDE, now))), 0.0),
-        }
-    }
-
-    pub fn done(&self, now: Instant) -> bool {
-        match *self {
-            Fade::In { start, .. } => progress(start, SHOW, now) >= 1.0,
-            Fade::Out { start, .. } => progress(start, HIDE, now) >= 1.0,
-        }
-    }
-}
-
 /// Everything in the launcher that's on its way somewhere.
 #[derive(Default)]
 pub struct Motion {
@@ -248,7 +209,6 @@ pub struct Motion {
     pub crossfade: Option<Crossfade>,
     /// What page was drawn last, to tell when another has replaced it.
     pub page: Option<u64>,
-    pub fade: Option<Fade>,
     /// The last frame drawn wasn't the final one: something was still on its way.
     pub unsettled: bool,
 }
@@ -264,9 +224,9 @@ impl Motion {
             || self.crossfade.as_ref().is_some_and(|fade| fade.remaining(now) > 0.0)
     }
 
-    /// Whether frames are still needed: to draw again, or to fade the window.
+    /// Whether frames are still needed, to draw again.
     pub fn busy(&self) -> bool {
-        self.unsettled || self.fade.is_some()
+        self.unsettled
     }
 
     /// How far a menu has come in, from 0 to 1.
@@ -421,32 +381,6 @@ mod tests {
         assert!(middle < 350.0 && middle > 200.0, "{middle}");
         assert_eq!(height.aim(200.0, RESIZE, start + RESIZE, true), 200.0);
         assert!(!height.moving(RESIZE, start + RESIZE));
-    }
-
-    #[test]
-    fn the_window_is_there_before_it_has_settled() {
-        let start = Instant::now();
-        let fade = Fade::In { start, x: 0, y: 0, from: SHOW_FROM, rise: true };
-        let (opacity, below) = fade.at(start + SHOW * 3 / 5);
-        assert!(opacity > 0.97 && below > 0.0, "{opacity} {below}");
-        assert!(fade.at(start).0 >= SHOW_FROM, "it shows at once");
-        assert_eq!(fade.at(start + SHOW), (1.0, 0.0));
-        assert!(Fade::Out { start, from: 1.0 }.at(start + HIDE).0 <= 0.0);
-    }
-
-    #[test]
-    fn coming_back_while_it_fades_away_carries_on_from_there() {
-        let start = Instant::now();
-        let going = Fade::Out { start, from: 1.0 };
-        let (left, _) = going.at(start + HIDE / 3);
-        assert!(left > 0.0 && left < 1.0, "{left}");
-        // It doesn't jump back to the start of its fade, or drop below where it was.
-        let coming = Fade::In { start: start + HIDE / 3, x: 0, y: 0, from: left, rise: false };
-        assert_eq!(coming.at(start + HIDE / 3), (left, 0.0));
-        assert!(coming.at(start + HIDE / 3 + SHOW / 4).0 > left);
-        // Going again before it had fully come starts from how much showed.
-        let (partly, _) = Fade::In { start, x: 0, y: 0, from: SHOW_FROM, rise: true }.at(start + SHOW / 5);
-        assert!(Fade::Out { start, from: partly }.at(start).0 <= partly + f32::EPSILON);
     }
 
     #[test]

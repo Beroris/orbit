@@ -600,7 +600,7 @@ impl App {
             primary,
             keys: None,
             accessory: (!item.accessory.is_empty()).then_some(item.accessory),
-            source: RowSource::Extension { ext, command: command.to_string(), item: item.id, actions: item.actions, meters: item.meters, tags: item.tags },
+            source: RowSource::Extension { ext, command: command.to_string(), item: item.id, actions: item.actions, meters: item.meters, tags: item.tags, number: item.number },
         }
     }
 

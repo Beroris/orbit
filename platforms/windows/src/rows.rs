@@ -254,9 +254,9 @@ pub enum RowSource {
     Colour(orbit_core::colour::Colour),
     /// A file or folder Everything found.
     File { path: String, is_folder: bool },
-    /// An item in an extension's list, with everything it offers to do, and the meters and tags it
-    /// shows.
-    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag> },
+    /// An item in an extension's list, with everything it offers to do, and the meters, tags and
+    /// number it shows.
+    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag>, number: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -322,6 +322,8 @@ pub enum Op {
     OpenLink { target: String, open_with: String },
     /// The app a quicklink form opens its link with. Empty for the usual app.
     FormOpenWith(String),
+    /// How a quicklink form's blank changes what's typed into it: a change's key, or none.
+    FormChange { blank: String, kind: Option<String> },
     AppAsAdmin(String),
     /// Start another copy, even if the app is already running.
     AppNewWindow(String),
@@ -454,7 +456,7 @@ pub fn primary_label(op: &Op) -> &'static str {
         Op::Back => "Back",
         Op::Copy(_) => "Copy",
         Op::OpenUrl(_) | Op::OpenLink { .. } => "Open",
-        Op::FormOpenWith(_) => "Choose",
+        Op::FormOpenWith(_) | Op::FormChange { .. } => "Choose",
         Op::NoteOpen(_) => "Open note",
         Op::SnippetInsert(_) => "Insert",
         Op::ClipPaste(_) => "Paste",
@@ -1070,7 +1072,7 @@ mod tests {
         let item = orbit_core::github::items("pulls", json, 1_794_268_800).unwrap().remove(0);
         let first = item.actions[0].clone();
         let pull = Row {
-            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new() },
+            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new(), number: String::new() },
             primary: Some(Op::ExtAction { ext: "github".into(), command: "pulls".into(), item: item.id, action: first }),
             ..Row::info("Change", "", GLYPH_GITHUB)
         };

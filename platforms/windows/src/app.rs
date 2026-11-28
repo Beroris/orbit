@@ -14,12 +14,11 @@ use crate::gfx::Backbuffer;
 use crate::hook::{self, HookHandle};
 use crate::icons::IconCache;
 use crate::indexer::{self, icon_hash};
-use crate::inline_form::{FormKind, InlineForm};
+use crate::inline_form::{FormKind, InlineForm, Role};
 use crate::integrations::{self, Failure, Tool};
 use crate::keys;
 use crate::launch::{self, LaunchRequest};
 use crate::metrics::{Metrics, ShowTimes};
-use crate::motion::Fade;
 use crate::rows::*;
 use crate::tray::{self, MenuChoice, MenuState};
 use crate::ui::{self, Fonts, Theme};
@@ -294,6 +293,9 @@ pub struct App {
     pub motion: crate::motion::Motion,
     /// Whether things move: Orbit's setting, and Windows' own.
     pub motion_on: bool,
+    /// The last thing done in the launcher was done with the keys, which includes opening it, so
+    /// whatever changes is there at once rather than moving. The pointer brings motion back.
+    pub keyed: bool,
     /// The moment motion is drawn at, for a preview of one partway through. Otherwise it's now.
     pub motion_clock: Option<Instant>,
     /// The small menu, when one is open.
@@ -634,21 +636,10 @@ fn create_frosted_plate() -> Option<(HWND, crate::frost::Frost)> {
     }
 }
 
-/// An opacity from 0 to 1 as a layered window takes it.
-fn opacity_byte(opacity: f32) -> u8 {
-    (opacity.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// Lets clicks through a window to whatever is behind it, as the launcher does while it fades away.
-fn set_click_through(window: HWND, on: bool) {
-    unsafe {
-        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
-        let through = WS_EX_TRANSPARENT.0 as isize;
-        let wanted = if on { style | through } else { style & !through };
-        if wanted != style {
-            SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
-        }
-    }
+/// Shift, Ctrl, Alt, Caps Lock, both Windows keys, and each side's Shift, Ctrl and Alt: held for a
+/// chord or a click, they don't count as using the keys.
+fn is_modifier(vk: u16) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
 /// Lets go of what's kept for drawing the launcher quickly: text, symbols and shadows already drawn.
@@ -1044,6 +1035,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             frost: None,
             motion: crate::motion::Motion::default(),
             motion_on: settings_animate && crate::motion::windows_animates(),
+            keyed: false,
             motion_clock: None,
             menu: None,
             foreground_events: None,
@@ -1300,6 +1292,8 @@ impl App {
                 Some(LRESULT(1))
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                // A click without moving the pointer first is using it all the same.
+                self.keyed = false;
                 let (x, y) = self.panel_point(lparam);
                 self.pressed_button = self.footer_button_at(x, y);
                 if self.pressed_button.is_some() {
@@ -1331,6 +1325,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP => {
+                self.keyed = false;
                 let (x, y) = self.panel_point(lparam);
                 self.on_click(x, y, true);
                 Some(LRESULT(0))
@@ -1355,7 +1350,7 @@ impl App {
             WM_DISPLAYCHANGE => {
                 crate::displays::changed();
                 if self.visible {
-                    self.hide_now(false);
+                    self.hide(false);
                 }
                 None
             }
@@ -1905,11 +1900,6 @@ impl App {
                 let _ = ShowWindow(plate, SW_HIDE);
                 return;
             }
-            // Windows' own backdrop can't fade with the launcher, so it waits until it has come.
-            if self.frost.is_none() && self.motion.fade.is_some() {
-                let _ = ShowWindow(plate, SW_HIDE);
-                return;
-            }
             let Some(panel) = self.backbuffer.as_ref().map(|buffer| (buffer.width, buffer.height)) else { return };
             let mut rect = RECT::default();
             let _ = GetWindowRect(self.main, &mut rect);
@@ -2023,7 +2013,6 @@ impl App {
     pub fn show(&mut self, scope: Scope, source: &str, t0: i64) {
         self.running_apps = None;
         let mut times = ShowTimes { t0, ..Default::default() };
-        let was_showing = self.visible;
         unsafe {
             if !self.visible {
                 let foreground = GetForegroundWindow();
@@ -2052,47 +2041,31 @@ impl App {
             // Wherever the pointer is, the first row stays chosen, and nothing is lit until it moves.
             self.pointing = false;
             let _ = GetCursorPos(&mut self.pointer_at);
-            // It opens as it is, with nothing on its way from last time.
+            // It opens as it is, with nothing on its way from last time, and it's opened with a key,
+            // so what fills it straight after, such as a list arriving, is there at once too.
             self.motion.settle();
+            self.keyed = true;
             ui::render(self);
             times.t1 = qpc();
             let (width, full_height) = ui::frame_size(self.dpi, ui::window_size(self.dpi, self.full_rows() as i32));
             let (width, height) = self.frame.as_ref().map_or((width, full_height), |frame| (frame.width, frame.height));
             self.window_height = height;
-            // It's there at once, mostly, and settles in over the next few frames as it rises the
-            // last few pixels into place. Asked for again while it fades away, it comes back from
-            // however much of it still shows.
-            let now = Instant::now();
-            // Already showing, as when another list's hotkey is pressed, it stays as it is.
-            let returning = !was_showing && matches!(self.motion.fade, Some(Fade::Out { .. }));
-            let from = if returning { self.opacity_now(now) } else { crate::motion::SHOW_FROM };
-            self.motion.fade = (self.motion_on && !was_showing).then_some(Fade::In { start: now, x, y, from, rise: !returning });
-            let (opacity, below) = self.motion.fade.map_or((1.0, 0.0), |fade| fade.at(now));
-            let top = y + self.lift(below);
-            // Its picture is in place before it appears, so it never shows an empty window.
+            // It's there whole on its first frame: no fade, and nothing rising into place. Its
+            // picture is in place before it appears, so it never shows an empty window.
             if let Some(frame) = &self.frame {
-                frame.present(self.main, Some((x, top)), opacity_byte(opacity));
-            }
-            if returning {
-                set_click_through(self.main, false);
+                frame.present(self.main, Some((x, y)));
             }
             let _ = SetWindowPos(
                 self.main,
                 Some(HWND_TOPMOST),
                 x,
-                top,
+                y,
                 width,
                 height,
                 SWP_SHOWWINDOW | SWP_NOREDRAW,
             );
             self.visible = true;
-            if let Some(frost) = self.frost.as_mut() {
-                frost.set_opacity(opacity);
-            }
             self.sync_plate();
-            if self.motion.busy() {
-                crate::motion::want_frames(self.main);
-            }
             times.t2 = qpc();
             if !SetForegroundWindow(self.main).as_bool() {
                 launch::force_foreground(self.main);
@@ -2120,22 +2093,8 @@ impl App {
         }
     }
 
-    /// Puts the launcher away. It fades out, but it's gone as far as anything else is concerned
-    /// straight away: focus is back where it was, and clicks go through it.
+    /// Puts the launcher away, at once.
     pub fn hide(&mut self, restore_focus: bool) {
-        self.hide_with(restore_focus, true);
-    }
-
-    /// Puts the launcher away without fading: before something looks at the screen, and when the
-    /// screen or the session is going away.
-    pub fn hide_now(&mut self, restore_focus: bool) {
-        self.hide_with(restore_focus, false);
-        if self.motion.fade.is_some() {
-            self.finish_hide();
-        }
-    }
-
-    fn hide_with(&mut self, restore_focus: bool, fade: bool) {
         self.end_recording();
         self.waiting_value = None;
         self.hold_open = None;
@@ -2169,10 +2128,12 @@ impl App {
             let _ = KillTimer(Some(self.main), TIMER_CARET);
         }
         self.motion.settle();
-        if fade && self.motion_on && !self.previewing {
-            self.fade_out();
-        } else {
-            self.finish_hide();
+        crate::motion::stop();
+        unsafe {
+            if let Some(plate) = self.plate {
+                let _ = ShowWindow(plate, SW_HIDE);
+            }
+            let _ = ShowWindow(self.main, SW_HIDE);
         }
         unsafe {
             if restore_focus && !self.prev_foreground.is_invalid() && IsWindow(Some(self.prev_foreground)).as_bool() {
@@ -2260,7 +2221,6 @@ impl App {
         }
         ui::render(self);
         let Some(height) = self.frame.as_ref().map(|frame| frame.height) else { return };
-        let opacity = opacity_byte(self.opacity_now(Instant::now()));
         // The top stays put, and the bottom follows the results. The blur behind never reaches past
         // the launcher's edge, even for a frame: it shrinks first, and grows after.
         let (changed, shrinking) = (height != self.window_height, height < self.window_height);
@@ -2269,7 +2229,7 @@ impl App {
             self.sync_plate();
         }
         if let Some(frame) = &self.frame {
-            frame.present(self.main, None, opacity);
+            frame.present(self.main, None);
         }
         if changed && !shrinking {
             self.sync_plate();
@@ -2279,101 +2239,8 @@ impl App {
         }
     }
 
-    /// How opaque the launcher is right now, from 0 to 1, as it fades in or out.
-    fn opacity_now(&self, now: Instant) -> f32 {
-        self.motion.fade.map_or(1.0, |fade| fade.at(now).0)
-    }
-
-    /// How far below its place the launcher is, in pixels, `below` of the way up its rise.
-    fn lift(&self, below: f32) -> i32 {
-        (below * crate::motion::SHOW_RISE_DIP * self.dpi as f32 / 96.0).round() as i32
-    }
-
-    /// Lets the launcher fade away, letting clicks through to what's behind it while it goes.
-    fn fade_out(&mut self) {
-        let now = Instant::now();
-        let from = self.opacity_now(now);
-        self.motion.fade = Some(Fade::Out { start: now, from });
-        set_click_through(self.main, true);
-        // Windows' own backdrop can't fade, so it goes at once. See `sync_plate`.
-        self.sync_plate();
-        crate::motion::want_frames(self.main);
-    }
-
-    /// Takes the launcher off the screen: once it's faded, or at once.
-    fn finish_hide(&mut self) {
-        self.motion.fade = None;
-        unsafe {
-            if let Some(plate) = self.plate {
-                let _ = ShowWindow(plate, SW_HIDE);
-            }
-            let _ = ShowWindow(self.main, SW_HIDE);
-        }
-        set_click_through(self.main, false);
-        if let Some(frost) = self.frost.as_mut() {
-            frost.set_opacity(1.0);
-        }
-    }
-
-    /// How much of the launcher, and the blur behind it, shows.
-    fn set_opacity(&mut self, opacity: f32) {
-        crate::gfx::set_window_opacity(self.main, opacity_byte(opacity));
-        if let Some(frost) = self.frost.as_mut() {
-            frost.set_opacity(opacity);
-        }
-    }
-
-    /// Moves the launcher, and the blur behind it with it, in one step.
-    fn place_at(&mut self, x: i32, y: i32) {
-        let mut rect = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.main, &mut rect);
-        }
-        if (rect.left, rect.top) == (x, y) {
-            return;
-        }
-        let plate = self.plate.filter(|&plate| unsafe { IsWindowVisible(plate) }.as_bool());
-        let offset = ui::frame_margin(self.dpi) + self.plate_inset();
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-        unsafe {
-            let Ok(batch) = BeginDeferWindowPos(2) else { return };
-            let Ok(batch) = DeferWindowPos(batch, self.main, None, x, y, 0, 0, flags) else { return };
-            let batch = match plate {
-                Some(plate) => match DeferWindowPos(batch, plate, None, x + offset, y + offset, 0, 0, flags) {
-                    Ok(batch) => batch,
-                    Err(_) => return,
-                },
-                None => batch,
-            };
-            let _ = EndDeferWindowPos(batch);
-        }
-    }
-
     /// The next frame of whatever's moving. See `motion.rs`.
     fn on_motion_tick(&mut self) {
-        let now = Instant::now();
-        if let Some(fade) = self.motion.fade {
-            let (opacity, below) = fade.at(now);
-            let done = fade.done(now);
-            match fade {
-                Fade::Out { .. } if done => self.finish_hide(),
-                Fade::Out { .. } => self.set_opacity(opacity),
-                Fade::In { x, y, .. } => {
-                    if done {
-                        self.motion.fade = None;
-                    }
-                    if self.visible {
-                        let top = y + self.lift(below);
-                        self.place_at(x, top);
-                        self.set_opacity(opacity);
-                        if done {
-                            // Windows' own backdrop, which can't fade, comes now. See `sync_plate`.
-                            self.sync_plate();
-                        }
-                    }
-                }
-            }
-        }
         if !self.visible {
             self.motion.unsettled = false;
         } else if self.motion.unsettled && !input_waiting() {
@@ -2577,6 +2444,21 @@ impl App {
                         let mut form = InlineForm::link(Some(link));
                         form.at = 1;
                         self.enter_form(form);
+                    }
+                    Some("form-changes") | Some("form-change-picker") => {
+                        let url = "orders.example/view/{order|drop-first:2}?tab={tab=details}";
+                        let link = orbit_core::settings::QuickLink { id: String::new(), name: "Orders".into(), url: url.into(), alias: "o".into(), open_with: String::new() };
+                        let mut form = InlineForm::link(Some(link));
+                        let picker = preview.scope.as_deref() == Some("form-change-picker");
+                        let focus = if picker { Role::Change("order".into()) } else { Role::ChangeValue("order".into()) };
+                        form.at = form.find(&focus).unwrap_or(1);
+                        self.enter_form(form);
+                        if picker {
+                            self.open_choice();
+                        }
+                    }
+                    Some("link-args-changes") => {
+                        self.enter_link_args("Orders".into(), "https://orders.example/view/{order|drop-first:2}?tab={tab=details}".into(), vec!["6010712".into()]);
                     }
                     Some("form-problem") => {
                         let mut form = InlineForm::link(None);
@@ -3040,7 +2922,7 @@ impl App {
                 if let Some(hook) = &self.hook {
                     hook.reset();
                 }
-                self.hide_now(false);
+                self.hide(false);
                 self.vaults.clear();
                 self.clear_secret_now();
             }
@@ -3076,6 +2958,8 @@ impl App {
 
     fn on_key(&mut self, vk: u16, t_key: i64) -> bool {
         self.stop_pointing(vk);
+        // Whatever a key changes is there at once: no glide, no fade, no rising menu.
+        self.keyed |= !is_modifier(vk);
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         self.on_key_as(vk, ctrl, t_key)
     }
@@ -3299,7 +3183,7 @@ impl App {
 
     fn enter_form(&mut self, form: InlineForm) {
         self.push_view();
-        self.view.scope = Scope::Form { title: form.title.clone(), link: form.is_link(), multiline: false, choice: false };
+        self.view.scope = Scope::Form { title: form.title.clone(), link: form.is_link(), multiline: false, choice: None };
         self.view.rows.clear();
         self.view.static_rows.clear();
         self.view.grid = None;
@@ -3315,7 +3199,44 @@ impl App {
 
     /// Whether the field being filled in is picked from a list.
     fn choice_focused(&self) -> bool {
-        matches!(self.view.scope, Scope::Form { choice: true, .. }) && self.menu.is_none()
+        matches!(self.view.scope, Scope::Form { choice: Some(_), .. }) && self.menu.is_none()
+    }
+
+    /// Opens the list the focused field is picked from.
+    fn open_choice(&mut self) {
+        match self.form.as_ref().and_then(InlineForm::focused).map(|field| field.role.clone()) {
+            Some(Role::OpenWith) => self.open_app_picker(),
+            Some(Role::Change(name)) => self.open_change_picker(name),
+            _ => {}
+        }
+    }
+
+    /// Puts the focused choice back to where it starts: the usual app, or a blank as typed.
+    fn clear_choice(&mut self) {
+        let role = self.form.as_ref().and_then(InlineForm::focused).map(|field| field.role.clone());
+        let Some(form) = self.form.as_mut() else { return };
+        match role {
+            Some(Role::OpenWith) => form.set_open_with("", ""),
+            Some(Role::Change(name)) => form.set_change(&name, None),
+            _ => {}
+        }
+    }
+
+    /// The changes that can be made to what's typed into blank `name`, as a small menu to search,
+    /// with the one it has now picked.
+    fn open_change_picker(&mut self, name: String) {
+        use orbit_core::links::ChangeKind;
+        let current = self.form.as_ref().and_then(InlineForm::focused).map(|field| field.value.clone()).unwrap_or_default();
+        let pick = |kind: Option<ChangeKind>| Op::FormChange { blank: name.clone(), kind: kind.map(|kind| kind.key().to_string()) };
+        let mut rows = vec![Row::op(crate::inline_form::AS_TYPED, "Nothing changed", GLYPH_TEXT, pick(None))];
+        rows.extend(ChangeKind::ALL.into_iter().map(|kind| Row::op(kind.label(), kind.example(), GLYPH_EDIT, pick(Some(kind)))));
+        let at = rows.iter().position(|row| matches!(&row.primary, Some(Op::FormChange { kind, .. }) if kind.as_deref().unwrap_or("") == current)).unwrap_or(0);
+        self.set_edit_read_only(false);
+        self.open_menu(MenuSide::Right, ui::CHANGE_PICKER_TITLE.to_string(), rows);
+        self.view.select(at);
+        self.after_selection_change();
+        self.restart_caret();
+        self.redraw();
     }
 
     fn set_edit_read_only(&self, read_only: bool) {
@@ -3326,7 +3247,7 @@ impl App {
 
     /// The apps a quicklink can open with, as a small menu to search, with the usual app first.
     fn open_app_picker(&mut self) {
-        let current = self.form.as_ref().and_then(|form| form.fields.get(crate::inline_form::LINK_OPEN_WITH)).map(|field| field.value.clone()).unwrap_or_default();
+        let current = self.form.as_ref().map(|form| form.value(&Role::OpenWith).to_string()).unwrap_or_default();
         let mut apps: Vec<&indexer::AppEntry> = self.catalog.apps.iter().collect();
         apps.sort_by_key(|app| app.name.to_lowercase());
         let mut rows = vec![Row::op("The usual app", "Whatever Windows uses for it", GLYPH_LINK, Op::FormOpenWith(String::new()))];
@@ -3379,10 +3300,18 @@ impl App {
         let at = form.at;
         let Some(field) = form.fields.get_mut(at) else { return };
         if field.value != typed {
-            field.value = typed;
+            field.value = typed.clone();
+            let role = field.role.clone();
             // Changing what was wrong takes the complaint away, until the next Save.
             if form.problem.as_ref().is_some_and(|(wrong, _)| *wrong == at) {
                 form.problem = None;
+            }
+            // The rows for the link's blanks follow the link, and what's typed beside a change
+            // goes into the link.
+            match role {
+                Role::Target => form.sync_blanks(),
+                Role::ChangeValue(name) => form.set_change_value(&name, &typed),
+                _ => {}
             }
         }
     }
@@ -3392,10 +3321,16 @@ impl App {
         let Some(form) = self.form.as_mut() else { return };
         let Some(field) = form.fields.get(to) else { return };
         let (value, multiline, choice) = (field.value.clone(), field.multiline, field.choice);
+        // What Space does, for the footer.
+        let picks = match field.role {
+            _ if !choice => None,
+            Role::OpenWith => Some("Choose app"),
+            _ => Some("Choose change"),
+        };
         form.at = to;
         if let Scope::Form { multiline: shown, choice: picked, .. } = &mut self.view.scope {
             *shown = multiline;
-            *picked = choice;
+            *picked = picks;
         }
         // A field picked from a list takes no typing.
         self.set_edit_read_only(choice);
@@ -3440,13 +3375,11 @@ impl App {
         if self.choice_focused() {
             let open = vk == 0x20 || (vk == VK_F4.0 && !alt) || (vk == VK_DOWN.0 && alt);
             if open {
-                self.open_app_picker();
+                self.open_choice();
                 return Some(true);
             }
             if vk == VK_BACK.0 || vk == VK_DELETE.0 {
-                if let Some(form) = self.form.as_mut() {
-                    form.set_open_with("", "");
-                }
+                self.clear_choice();
                 self.redraw();
                 return Some(true);
             }
@@ -3563,7 +3496,7 @@ impl App {
                 self.focus_form_field(index);
             }
             if self.choice_focused() {
-                self.open_app_picker();
+                self.open_choice();
                 return;
             }
         } else if let Some(chip) = self.form_chips.iter().position(inside) {
@@ -4166,6 +4099,7 @@ impl App {
 
     /// The pointer is in use, so the row under it is lit, until it leaves or a key is pressed.
     fn start_pointing(&mut self) {
+        self.keyed = false;
         if self.pointing {
             return;
         }
@@ -4184,9 +4118,7 @@ impl App {
     /// The keys are in use, so the row under the pointer stops being lit until it moves again.
     /// Holding a modifier for a chord or a click doesn't count.
     fn stop_pointing(&mut self, vk: u16) {
-        // Shift, Ctrl, Alt, Caps Lock, both Windows keys, and each side's Shift, Ctrl and Alt.
-        const MODIFIERS: [u16; 12] = [0x10, 0x11, 0x12, 0x14, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
-        if !self.pointing || MODIFIERS.contains(&vk) {
+        if !self.pointing || is_modifier(vk) {
             return;
         }
         self.pointing = false;
@@ -5358,7 +5290,10 @@ impl App {
     /// Opens a small menu over whatever's showing, which waits behind it just as it was.
     fn open_menu(&mut self, side: MenuSide, of: String, rows: Vec<Row>) {
         // The menu fits the launcher as it is, rather than the launcher growing for the menu.
-        let height = ui::launcher_height(self.dpi, &self.view.scope, &self.view.rows, self.view.grid.is_some(), self.settings.launcher.fit_results, self.full_rows() as i32);
+        let mut height = ui::launcher_height(self.dpi, &self.view.scope, &self.view.rows, self.view.grid.is_some(), self.settings.launcher.fit_results, self.full_rows() as i32);
+        if let (Scope::Form { .. }, Some(form)) = (&self.view.scope, &self.form) {
+            height = height.max(ui::form_height(form, self.dpi));
+        }
         // Orbit's own menu, on the left, is short and always the same, so it shows whole. A
         // drop-down hangs from the top and has all the room down to the footer.
         let most = match side {
@@ -5668,6 +5603,17 @@ impl App {
             Op::OpenLink { target, open_with } => {
                 self.hide(false);
                 self.open_link(&target, &open_with);
+            }
+            Op::FormChange { blank, kind } => {
+                self.leave_menu();
+                let kind = kind.and_then(|key| orbit_core::links::ChangeKind::ALL.into_iter().find(|kind| kind.key() == key));
+                let Some(form) = self.form.as_mut() else { return };
+                form.set_change(&blank, kind);
+                // A change that takes a number or text goes on to its box, to type it in.
+                let at = form.find(&Role::ChangeValue(blank)).filter(|_| kind.is_some()).unwrap_or(form.at);
+                self.load_form_field(at);
+                self.restart_caret();
+                self.redraw();
             }
             Op::FormOpenWith(id) => {
                 self.leave_menu();
@@ -6313,7 +6259,7 @@ impl App {
     /// Covers the screens to pick a colour. The launcher goes first, so it isn't in the picture.
     fn pick_colour(&mut self) {
         if self.visible {
-            self.hide_now(false);
+            self.hide(false);
             // Waits for the screen to be drawn without it.
             unsafe {
                 let _ = windows::Win32::Graphics::Dwm::DwmFlush();
@@ -7144,7 +7090,7 @@ impl App {
         self.exiting = true;
         self.speedtest.stop();
         self.runners.stop_all();
-        self.hide_now(false);
+        self.hide(false);
         self.clear_secret_now();
         crate::editor::close_all();
         self.hook = None;
@@ -7351,7 +7297,7 @@ impl App {
     pub fn open_link_form(&mut self, existing: Option<orbit_core::settings::QuickLink>) {
         let blank = existing.is_none();
         let mut form = InlineForm::link(existing);
-        let app = form.fields[crate::inline_form::LINK_OPEN_WITH].value.clone();
+        let app = form.value(&Role::OpenWith).to_string();
         if !app.is_empty() {
             let name = self.catalog.app_by_id(&app).map(|app| app.name.clone()).unwrap_or_default();
             // An app that's gone is shown as the usual app, which is what it will open with.
@@ -7376,7 +7322,6 @@ impl App {
 
     /// Fills in a new quicklink from the window that was in front, if nothing has been typed yet.
     fn on_link_suggestion(&mut self, found: crate::foreground::Suggestion) {
-        use crate::inline_form::{FormKind, LINK_OPEN_WITH, LINK_TARGET};
         self.store_form_value();
         let app = self
             .catalog
@@ -7386,16 +7331,21 @@ impl App {
             .map(|app| (app.id.clone(), app.name.clone()));
         let Some(form) = self.form.as_mut() else { return };
         let FormKind::Link { id } = &form.kind else { return };
-        if !id.is_empty() || form.saving || !form.fields[0].value.is_empty() || !form.fields[LINK_TARGET].value.is_empty() {
+        if !id.is_empty() || form.saving || !form.value(&Role::Name).is_empty() || !form.value(&Role::Target).is_empty() {
             return;
         }
         if found.target.is_empty() && app.is_none() {
             return;
         }
-        form.fields[0].value = found.name.clone();
-        form.fields[LINK_TARGET].value = found.target.clone();
+        if let Some(at) = form.find(&Role::Name) {
+            form.fields[at].value = found.name.clone();
+        }
+        if let Some(at) = form.find(&Role::Target) {
+            form.fields[at].value = found.target.clone();
+        }
+        form.sync_blanks();
         let mut icon = None;
-        if let Some((id, name)) = app.filter(|_| form.fields[LINK_OPEN_WITH].value.is_empty()) {
+        if let Some((id, name)) = app.filter(|_| form.value(&Role::OpenWith).is_empty()) {
             form.set_open_with(&id, &name);
             icon = Some(id);
         }

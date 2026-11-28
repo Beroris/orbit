@@ -238,6 +238,14 @@ Why Orbit is built the way it is. Figures come from the Windows reference machin
 
 **Cost.** Braces holding a name are always a box, so an address that really contains `{word}` can't be saved as it is. Braces around anything else, such as `{}` or JSON, are left alone.
 
+## A quicklink's blank can change what's typed into it
+
+**Decision.** After a `|`, a blank can say what to do to what's typed before it goes in the address: `{order|drop-first:2}` turns 6010712 into 10712. There are 18 changes. Drop or keep the first or last characters. Take off a start or an ending, only when it's there. Remove some text everywhere. Keep what's before the first or after the last of some text. Keep only the digits. Remove the spaces. Turn spaces into dashes or underscores. Lowercase or uppercase. Drop leading zeros, or pad with zeros to a number of digits. Leave symbols as they are, so `owner/repo` isn't encoded as `owner%2Frepo`, though a space or a quote still is. Letters a change looks for match whatever their case. A blank can have several changes, done in order (`{id|digits|drop-first:2}`), and its default goes through them too. In the launcher's quicklink form, each blank in the link gets its own line under it. A drop-down picks the change, with an example of each, and a box beside it takes the number or text when the change needs one. Picking and typing there rewrite the link, and typing in the link moves the lines to match. A blank with several changes says them in words, and picking one replaces them. The note under the form says what each change does. A change Orbit doesn't know, or one missing its number, can't be saved. Raycast's `uppercase`, `lowercase` and `raw` come over on import.
+
+**Why.** The owner asked for it. At work, an order number such as 6010712 was pasted into a link that wanted it without the 60, and the 60 had to be taken out by hand each time. They asked for more kinds of change than that one.
+
+**Trade-off.** `|` can no longer be part of a blank's default. The form has room for one change per blank; several have to be typed into the link. A form with more than two blanks makes the launcher taller while it's open.
+
 ## The clipboard shows a preview beside its list
 
 **Decision.** Clipboard history shows its list on the left and, on the right, the selected item with its details: where it was copied from, what it is, its size or counts, and when. The launcher keeps its width, and the clipboard always gets its full height. Only the selected item's content is loaded, on the data thread, and it's let go when the launcher hides. Pictures are scaled to fit once, never enlarged.
@@ -508,6 +516,12 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 
 **Why.** The owner found AI Usage didn't work and wasn't much use, and asked for pull requests to show their status, such as a merge conflict, with a recently closed section and filters such as by project. Once they had it, they asked for a way to leave the merged ones out, and for Back to stay in the footer while a menu is open. The REST search Orbit used before can't say whether a pull request merges cleanly or how its checks went. Filtering what's already fetched costs no extra requests and keeps the drop-down's counts true.
 
+## A pull request's number leads its title
+
+**Decision.** In GitHub's pull request and issue lists, each row's number, "#128", comes straight after its symbol and just before its title, in the small face and the repository's grey, with no column: the title starts right after it. The repository no longer repeats it: the row reads "#128 Title  owner/repo · by someone". Typing a number still finds its row. The number is part of an item only in the lists Orbit makes itself, not yet in the extension protocol.
+
+**Why.** The owner asked for the number on the left beside the symbol. In the repository text after the title, it was the first thing cut off when a title was long. Of the looks drawn for them (a column lining the titles up, the number in the state's colour, a tinted pill like the tags, right-aligned against the title, and this), they chose this one.
+
 ## A command's alias and hotkey can be set while its extension is off
 
 **Decision.** On the Extensions page, a command's Alias and Hotkey can be changed while its extension is off. Giving one an alias or a hotkey turns the extension on, or, if its command-line tool is missing, says the setting is saved and which tool to install from its card.
@@ -549,6 +563,16 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Checked on a real screen** (2026-11-12, 2560x1440 at 300 Hz, recorded frame by frame over a striped window): the first frame shows about 13 ms after the hotkey, with focus, so keys typed straight away all land; focus is back in the window behind within 3 ms of Esc, and a click 20 ms into the fade-out reaches it; selection, menu, page and height all move as above; nothing is drawn while nothing moves. With the switch off, every change is complete on its first frame. While the launcher grows, Windows moves the blur a frame or two after the panel, so for those frames the bottom strip of the panel shows what's behind it unblurred; 1.3.1, which jumped the whole way in one frame, left up to three times as much showing.
 
 **Not done.** The macOS host doesn't move yet.
+
+**Changed (2026-11-28).** The launcher no longer fades in or out, and nothing a key does moves. See the next decision.
+
+## Keys move things at once, and the launcher opens and closes at once
+
+**Decision.** The launcher appears whole on its first frame and goes in one step: no fade, and no rise into place. Inside it, whatever a key changes is there on the next frame: the selection jumps to its row, a menu opened with Ctrl+K is there whole, a page opened with Enter or left with Esc replaces the last without a cross-fade, and the bottom edge goes straight to its new height as you type. Opening counts as using the keys, so a list that arrives just after it opens is there at once too. The pointer brings the motion back: once it moves, clicks or scrolls in the launcher, what it does glides, rises and cross-fades as before, until the next key that isn't a modifier. The typing test's caret still glides from letter to letter, since that's part of the test. In Settings, Enter or Space on an extension opens or closes it at once, and a click still slides it. The Animations switch and Windows' animation effects still turn off what's left.
+
+**Why.** The owner asked for no animation when the launcher opens, and for things done with the keys to have little or none. Someone driving Orbit from the keyboard wants each key's result straight away, and doesn't watch the selection travel.
+
+**Trade-off.** With glass on and "Shrink to fit results", a list that grows as you type can show a sliver of unblurred background at its bottom edge for a frame or two, as 1.3.1 did, because Windows moves the blur a frame after the panel. Easing the height hid most of it.
 
 ## The pointer lights a row, and only a click chooses it
 

@@ -647,15 +647,30 @@ pub fn link_template(url: &str) -> String {
                         if unnamed == 1 { "query".into() } else { format!("Text {unnamed}") }
                     }
                 };
-                match attribute("default").filter(|d| !d.is_empty()) {
-                    Some(default) => format!("{{{name}={default}}}"),
-                    None => format!("{{{name}}}"),
+                let changes = link_modifiers(inner);
+                // A | would start a change, and a brace would end the blank.
+                let default = attribute("default").map(|d| d.chars().filter(|c| !matches!(c, '|' | '{' | '}')).collect::<String>()).filter(|d| !d.is_empty());
+                match default {
+                    Some(default) => format!("{{{name}={default}{changes}}}"),
+                    None => format!("{{{name}{changes}}}"),
                 }
             }
-            "query" | "Query" | "q" => "{query}".into(),
+            "query" | "Query" | "q" => format!("{{query{}}}", link_modifiers(inner)),
             _ => format!("{{{inner}}}"),
         }
     })
+}
+
+/// Raycast's modifiers that Orbit has as changes: `| uppercase` becomes `|upper`. Orbit trims and
+/// encodes values anyway, and doesn't have the rest.
+fn link_modifiers(inner: &str) -> String {
+    let orbit = |modifier: &str| match modifier.trim() {
+        "uppercase" => Some("|upper"),
+        "lowercase" => Some("|lower"),
+        "raw" => Some("|raw"),
+        _ => None,
+    };
+    inner.split('|').skip(1).filter_map(orbit).collect()
 }
 
 /// A snippet's text in Orbit's form. Orbit's own placeholders keep their meaning, a date with a
@@ -1019,6 +1034,7 @@ mod tests {
         assert_eq!(link_template("https://x.example/{argument}/{argument}"), "https://x.example/{query}/{Text 2}");
         assert_eq!(link_template("https://x.example/?q={q}&{clipboard}"), "https://x.example/?q={query}&{clipboard}");
         assert_eq!(link_template("https://x.example/{argument name=\"tone\" options=\"a, b\"}"), "https://x.example/{tone}");
+        assert_eq!(link_template("https://x.example/{argument name=\"id\" default=\"a\" | uppercase | trim}/{query | raw}"), "https://x.example/{id=a|upper}/{query|raw}", "changes Orbit has come too");
         assert_eq!(snippet_template("fn main() {{ }} {clipboard offset=1}"), "fn main() {{{{ }} {clipboard}");
         assert_eq!(snippet_template("{time format=\"HH:mm\"} {uuid}"), "{time} {uuid}");
         assert_eq!(snippet_template("a { b"), "a { b");

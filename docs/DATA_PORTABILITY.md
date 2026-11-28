@@ -45,7 +45,7 @@ Top-level keys: `schema_version`, `launcher`, `hyper`, `shortcuts`, `clipboard`,
 | `shortcuts`, `hyper.bindings` | Lists of `{ "chord" or "key", "action", "enabled" (true) }` |
 | `clipboard` | `enabled` (false), `persist` (true), `capture_images` (true), `max_items` (500), `retention_days` (30), `max_item_bytes` (262144), `excluded_apps` |
 | `snippets` | `expansion_enabled` (false), `excluded_apps` |
-| `links` | List of `{ id, name, url, alias }`; `{query}` in the URL makes it a search template. One default link is created (Google search, alias `g`). |
+| `links` | List of `{ id, name, url, alias }`; `{query}` in the URL makes it a search template, and any `{name}` is something to fill in, with an optional `=default` and changes after `|`, such as `{order|drop-first:2}`. One default link is created (Google search, alias `g`). |
 | `custom_commands` | List of `{ id, name, program, arguments, working_dir, alias }` |
 | `aliases` | Object: item key → alias text |
 | `pinned`, `hidden` | Lists of item keys |
@@ -150,7 +150,7 @@ What Orbit has no place for is named on the page and left behind: for example ex
 
 The passphrase is used once to open the file and is not kept. A wrong one says so and lets you try again.
 
-Placeholders become Orbit's where Orbit has the same one: `{query}` and `{argument name="city" default="London"}` (as `{city=London}`) in quicklinks, and `{clipboard}`, `{date}`, `{time}`, `{datetime}` and `{cursor}` in snippets. Others, such as `{selection}`, stay as typed, and the page says how many snippets have them.
+Placeholders become Orbit's where Orbit has the same one: `{query}` and `{argument name="city" default="London"}` (as `{city=London}`) in quicklinks, with Raycast's `uppercase`, `lowercase` and `raw` (as `{city|upper}` and so on), and `{clipboard}`, `{date}`, `{time}`, `{datetime}` and `{cursor}` in snippets. Others, such as `{selection}`, stay as typed, and the page says how many snippets have them.
 
 ### Other launchers' files
 
