@@ -298,7 +298,8 @@ fn search_item(node: &Value, pull: bool, me: &str, now: i64) -> Option<Item> {
     let author = text(node, "/author/login");
     let mine = !me.is_empty() && author.eq_ignore_ascii_case(me);
     let open = text(node, "/state") == "OPEN";
-    let mut subtitle = reference.clone();
+    // The number leads the title, so the repository says the rest.
+    let mut subtitle = repo.to_string();
     if !author.is_empty() && !mine {
         subtitle.push_str(&format!(" \u{00B7} by {author}"));
     }
@@ -341,6 +342,7 @@ fn search_item(node: &Value, pull: bool, me: &str, now: i64) -> Option<Item> {
         id: reference,
         title: title.into(),
         subtitle,
+        number: format!("#{number}"),
         accessory: ago(when, now),
         actions,
         tags,
@@ -582,10 +584,12 @@ mod tests {
         let items = items("pulls", &json, NOW).unwrap();
         assert_eq!(tags(&items[0]), ["Open"], "nothing to say is just open");
         assert_eq!(items[0].tint, Some(Tone::Green));
-        assert_eq!(items[0].subtitle, "o/r#1", "your own doesn't say who made it");
+        assert_eq!(items[0].subtitle, "o/r", "your own doesn't say who made it");
+        assert_eq!(items[0].number, "#1", "the number leads the title");
         assert_eq!(tags(&items[1]), ["Conflicts", "Draft"]);
         assert_eq!(items[1].tint, Some(Tone::Grey), "a draft is grey, as on GitHub");
-        assert_eq!(items[1].subtitle, "o/r#2 \u{00B7} by sam");
+        assert_eq!(items[1].subtitle, "o/r \u{00B7} by sam");
+        assert_eq!(filter(&items, "#2").len(), 1, "a number can still be searched for");
         assert_eq!(tags(&items[2]), ["Conflicts", "Checks failing"], "two at most, the most pressing first");
         assert_eq!(items[2].tags[0].tone, Tone::Red);
         assert_eq!(tags(&items[3]), ["Review requested", "Approved"], "a review you were asked for comes first");

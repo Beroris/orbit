@@ -109,11 +109,20 @@ pub fn describe_link(url: &str, alias: &str) -> String {
     let draft = QuickLink { id: String::new(), name: "x".to_string(), url: url.to_string(), alias: "x".to_string(), open_with: String::new() };
     let address = match check_link(draft, &[], &[]) {
         Ok(link) => link.url,
-        Err((Field::Target, message)) => return message,
+        Err((Field::Target | Field::Change(_), message)) => return message,
         Err(_) => url.to_string(),
     };
     let params = orbit_core::links::link_params(&address);
-    if params.len() == 1 && params[0].name.eq_ignore_ascii_case("query") && params[0].required() {
+    // What each blank's changes do to what's typed: "For order, it drops the first 2 characters."
+    let changed: String = params
+        .iter()
+        .filter(|param| !param.changes.is_empty())
+        .map(|param| {
+            let said: Vec<String> = param.changes.iter().map(orbit_core::links::Change::describe).collect();
+            format!(" For {}, it {}.", param.label, said.join(", then "))
+        })
+        .collect();
+    if params.len() == 1 && params[0].name.eq_ignore_ascii_case("query") && params[0].required() && changed.is_empty() {
         let example = address.replace("{query}", "your search");
         return if alias.is_empty() {
             format!("Choosing it asks for your search, then opens {example}")
@@ -135,7 +144,7 @@ pub fn describe_link(url: &str, alias: &str) -> String {
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
             None => String::new(),
         };
-        let asks = format!("Choosing it asks for {list}, then opens the link.");
+        let asks = format!("Choosing it asks for {list}, then opens the link.{changed}");
         return if alias.is_empty() { asks } else { format!("{asks} Or type {alias} and the values in that order.") };
     }
     if alias.is_empty() { format!("Opens {address}") } else { format!("Opens {address}. Type {alias} in Orbit to find it.") }
@@ -156,6 +165,7 @@ impl State {
             Field::Name => self.name,
             Field::Target => self.target,
             Field::Alias => self.alias,
+            Field::Change(_) => self.target,
         };
         unsafe {
             // Ready to type over.

@@ -1292,7 +1292,7 @@ fn footer_buttons(report: &mut Report, options: &E2eOptions, root: &Path, sink: 
         let _ = PostMessageW(Some(session.main), WM_LBUTTONDOWN, WPARAM(1), point);
         let _ = PostMessageW(Some(session.main), WM_LBUTTONUP, WPARAM(0), point);
     }
-    // It fades out, so give it that long.
+    // It goes at once, once the click has been handled.
     let closed = wait_until(Duration::from_millis(600), || !session.visible());
     report.check("clicking the shadow around the launcher closes it", closed as u32, 1);
     if !run_query(&session, chord, "new note") {

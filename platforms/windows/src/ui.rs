@@ -5,7 +5,7 @@
 use crate::app::App;
 use crate::gfx::{Backbuffer, Rgb, Shadow, compose_panel, create_font, delete_font, paint_shadow};
 use crate::grid::{COLUMNS, Grid, Line};
-use crate::inline_form::InlineForm;
+use crate::inline_form::{InlineForm, Role};
 use crate::motion::{self, Crossfade};
 use crate::rows::*;
 use crate::text::{self, Align, Face};
@@ -92,6 +92,12 @@ const ARG_BOX_MAX_DIP: i32 = 240;
 /// A form's labels end here, and its single-line boxes are this tall.
 const FORM_LABEL_DIP: i32 = 112;
 const FORM_BOX_DIP: i32 = 38;
+/// How wide a box beside another is, such as the one for a change's number or text.
+const FORM_BESIDE_DIP: i32 = 150;
+/// The room kept under a form's fields for the line saying what it will do.
+const FORM_NOTE_DIP: i32 = 36;
+/// How tall the placeholder chips under a snippet's box are.
+const FORM_CHIP_DIP: i32 = 26;
 
 /// Of the room between the search box and the footer, how much a menu may take, in tenths.
 const POPOVER_SHARE: i32 = 7;
@@ -559,6 +565,20 @@ pub fn launcher_height(dpi: u32, scope: &Scope, rows: &[Row], grid: bool, fit: b
     let drawn = matches!(scope, Scope::Form { .. } | Scope::Weather | Scope::SpeedTest | Scope::TypingTest | Scope::Timer | Scope::Stopwatch | Scope::Colour(_));
     let height = if grid || !fit || is_split(scope, rows) || drawn { window_size(dpi, visible_rows).1 } else { fitted_height(dpi, rows, visible_rows) };
     height.max(popover_needs_height(POPOVER_MIN_ROWS, dpi, MenuSide::Right))
+}
+
+/// How tall the launcher has to be to show a form whole: each line of it, a snippet's box at its
+/// smallest, and the note under them. A quicklink with many blanks has a line for each.
+pub fn form_height(form: &InlineForm, dpi: u32) -> i32 {
+    let (line, gap) = (scale(FORM_BOX_DIP, dpi), scale(12, dpi));
+    let mut height = scale(INPUT_HEIGHT + 10, dpi) + scale(FORM_NOTE_DIP, dpi) + scale(FOOTER_HEIGHT + 8, dpi);
+    for field in form.fields.iter().filter(|field| !field.beside) {
+        height += if field.multiline { line * 2 } else { line } + gap;
+        if field.multiline && !form.is_link() {
+            height += scale(FORM_CHIP_DIP, dpi) + gap;
+        }
+    }
+    height
 }
 
 /// The clipboard shows what's selected beside its list, once there's anything in it.
@@ -1092,15 +1112,19 @@ pub fn render(app: &mut App) {
     let behind_scope = app.menu.as_ref().map_or(&app.view.scope, |menu| &menu.behind.scope);
     let is_grid = app.menu.as_ref().map_or(app.view.grid.is_some(), |menu| menu.behind.grid.is_some());
     let mut height = launcher_height(dpi, behind_scope, behind_rows, is_grid, app.settings.launcher.fit_results, visible);
+    if let (Scope::Form { .. }, Some(form)) = (behind_scope, &app.form) {
+        height = height.max(form_height(form, dpi));
+    }
     if let Some(menu) = &app.menu {
         height = height.max(popover_needs_height(menu.shown, dpi, menu.side));
     }
 
     // What moves: the bottom edge eases to where the results want it, a new page fades in over the
     // last, and a menu rises into place. Everything is laid out where it's going straight away, so
-    // keys and clicks never wait for any of it.
+    // keys and clicks never wait for any of it. Only what the pointer did moves: what a key did is
+    // there at once.
     let now = app.motion_clock.unwrap_or_else(Instant::now);
-    let animate = app.motion_on;
+    let animate = app.motion_on && !app.keyed;
     let height = app.motion.height.aim(height as f32, motion::RESIZE, now, animate).round() as i32;
     let depth = app.view.stack.len() - usize::from(app.menu.is_some());
     let page = motion::key((page_key(behind_scope), depth));
@@ -1222,8 +1246,12 @@ pub fn render(app: &mut App) {
         }
         match (&app.menu, &app.view.scope, &app.link_args) {
             (Some(menu), _, _) => {
-                let parked = Field { text: menu.behind.query.clone(), selection: (0, 0) };
-                draw_field(buffer, &paint, &parked, &placeholder, band, &fonts.query, QUERY_DIP, false, None, 0);
+                if let Scope::Form { title, .. } = &menu.behind.scope {
+                    text::draw(buffer, title, &fonts.query, theme.text, band, Align::Left);
+                } else {
+                    let parked = Field { text: menu.behind.query.clone(), selection: (0, 0) };
+                    draw_field(buffer, &paint, &parked, &placeholder, band, &fonts.query, QUERY_DIP, false, None, 0);
+                }
             }
             (None, Scope::LinkArgs { of, .. }, Some(args)) => {
                 draw_link_args(buffer, &paint, of, args, &field, band, caret_on, vim, &mut app.link_arg_boxes, &mut spots);
@@ -1262,6 +1290,8 @@ pub fn render(app: &mut App) {
         };
         let form = match (&app.menu, &app.form) {
             (None, Some(form)) if matches!(app.view.scope, Scope::Form { .. }) => Some(form),
+            // A list a field is picked from opens over the form, which stays where it was.
+            (Some(menu), Some(form)) if matches!(menu.behind.scope, Scope::Form { .. }) => Some(form),
             _ => None,
         };
         // These stay drawn behind their Ctrl+K menu.
@@ -1271,7 +1301,9 @@ pub fn render(app: &mut App) {
             draw_speedtest(buffer, &paint, &app.speedtest, app.settings.speedtest_accepted, width, height);
         } else if *list.scope == Scope::TypingTest {
             let best = app.settings.typing.best(&app.typing.options);
-            let chips = draw_typing(buffer, &paint, &app.typing, best, app.typing_best, &mut app.motion.caret, app.caret_on && app.menu.is_none(), now, animate, width, height);
+            // The test's caret glides from letter to letter as you type, as Monkeytype's does: it's
+            // part of the test, not something a key put somewhere.
+            let chips = draw_typing(buffer, &paint, &app.typing, best, app.typing_best, &mut app.motion.caret, app.caret_on && app.menu.is_none(), now, app.motion_on, width, height);
             app.typing_chips = if app.menu.is_none() { chips } else { Vec::new() };
         } else if matches!(list.scope, Scope::Timer | Scope::Stopwatch) {
             let stopwatch = *list.scope == Scope::Stopwatch;
@@ -1279,9 +1311,16 @@ pub fn render(app: &mut App) {
         } else if let Scope::Colour(colour) = list.scope {
             draw_colour(buffer, &paint, *colour, width, height);
         } else if let Some(form) = form {
-            let boxes = draw_form(buffer, &paint, form, &field, &area_field, width, height, caret_on, &app.icons, &mut spots);
-            app.form_boxes = boxes.0;
-            app.form_chips = boxes.1;
+            if app.menu.is_none() {
+                let boxes = draw_form(buffer, &paint, form, &field, &area_field, width, height, caret_on, &app.icons, &mut spots);
+                app.form_boxes = boxes.0;
+                app.form_chips = boxes.1;
+            } else {
+                // Only drawn: the hidden box holds the menu's search now, and nothing here takes a click.
+                let parked = Field { text: form.focused().map(|field| field.value.clone()).unwrap_or_default(), selection: (0, 0) };
+                let mut untouched = Spots { prior: Vec::new(), now: Vec::new() };
+                draw_form(buffer, &paint, form, &parked, &parked, width, height, false, &app.icons, &mut untouched);
+            }
         } else {
         // The selection glides from where it was to the row now chosen, as long as it's the same list,
         // scrolled the same: a list that's changed under it has it jump instead.
@@ -1324,7 +1363,7 @@ pub fn render(app: &mut App) {
 
         // Footer: a pill for Orbit on the left, and one for what the keys do on the right.
         // Ctrl+K's actions come up on the right; the app picker does too, but isn't them.
-        let picking_app = matches!(&app.view.scope, Scope::Actions { of } if of == APP_PICKER_TITLE);
+        let picking_app = matches!(&app.view.scope, Scope::Actions { of } if of == APP_PICKER_TITLE || of == CHANGE_PICKER_TITLE);
         let menu_kind = app.menu.as_ref().map(|menu| if menu.side == MenuSide::Right && !picking_app { MenuKind::Actions } else { MenuKind::Other });
         let hints = app.view.footer_hints(vim, menu_kind);
         let status: std::borrow::Cow<str> = match (&app.status, list.grid.is_some()) {
@@ -1646,12 +1685,15 @@ fn draw_form(buffer: &mut Backbuffer, paint: &Paint, form: &InlineForm, field: &
     let box_right = width - scale(28, dpi);
     let line = scale(FORM_BOX_DIP, dpi);
     let gap = scale(12, dpi);
-    let chip_height = scale(26, dpi);
-    let note_height = scale(36, dpi);
+    let chip_height = scale(FORM_CHIP_DIP, dpi);
+    let note_height = scale(FORM_NOTE_DIP, dpi);
     let pad = scale(12, dpi);
     let radius = scale(10, dpi) as f32;
     let snippet = !form.is_link();
-    let singles = form.fields.iter().filter(|f| !f.multiline).count() as i32;
+    // A box beside another, for a change's number or text, takes the end of that one's line.
+    let beside_width = scale(FORM_BESIDE_DIP, dpi);
+    let beside_gap = scale(8, dpi);
+    let singles = form.fields.iter().filter(|f| !f.multiline && !f.beside).count() as i32;
     let chips_room = if snippet { chip_height + gap } else { 0 };
     let tall = (bottom - top - note_height - chips_room - singles * (line + gap) - gap).max(line * 2);
     let (mut boxes, mut chips) = (Vec::with_capacity(form.fields.len()), Vec::new());
@@ -1661,10 +1703,26 @@ fn draw_form(buffer: &mut Backbuffer, paint: &Paint, form: &InlineForm, field: &
     for (index, item) in form.fields.iter().enumerate() {
         let h = if item.multiline { tall } else { line };
         let focused = index == form.at;
-        let wrong = form.problem.as_ref().is_some_and(|(at, _)| *at == index);
-        let label = RECT { left: label_left, top: y, right: label_right, bottom: y + line };
-        let label_ink = if wrong { theme.danger } else if focused { theme.text } else { theme.secondary };
-        text::draw(buffer, item.label, &fonts.small, label_ink, label, Align::Right);
+        let wrong_at = |at: usize| form.problem.as_ref().is_some_and(|(wrong, _)| *wrong == at);
+        let wrong = wrong_at(index);
+        let next_beside = form.fields.get(index + 1).is_some_and(|next| next.beside);
+        if item.beside {
+            // Back up onto the line it shares.
+            y -= line + gap;
+        }
+        let (box_left, box_right) = match (item.beside, next_beside) {
+            (true, _) => (box_right - beside_width, box_right),
+            (false, true) => (box_left, box_right - beside_width - beside_gap),
+            (false, false) => (box_left, box_right),
+        };
+        if !item.beside {
+            // The line's label speaks for the box beside too.
+            let line_focused = focused || (next_beside && form.at == index + 1);
+            let line_wrong = wrong || (next_beside && wrong_at(index + 1));
+            let label = RECT { left: label_left, top: y, right: label_right, bottom: y + line };
+            let label_ink = if line_wrong { theme.danger } else if line_focused { theme.text } else { theme.secondary };
+            text::draw(buffer, &item.label, &fonts.small, label_ink, label, Align::Right);
+        }
         let fill = if focused { paint.selection } else { paint.tile };
         buffer.fill_round_rect_alpha(box_left, y, box_right - box_left, h, radius, fill.0, fill.1);
         let strong = scale(2, dpi).max(1) as f32 * 0.75;
@@ -1702,11 +1760,12 @@ fn draw_form(buffer: &mut Backbuffer, paint: &Paint, form: &InlineForm, field: &
                 spots.add(SpotOf::Field(index), whole, inner, &text.replace('\n', "\r\n"), SpotFace::Body, true, 0);
             }
         } else if item.choice {
-            // Picked from a list: the app's icon and name, and a chevron saying there's a list.
+            // Picked from a list: what's picked, with an app's icon, and a chevron saying there's
+            // a list.
             let inner = RECT { left: box_left + pad, top: y, right: box_right - pad, bottom: y + h };
             let mut text_left = inner.left;
             let size = scale(POPOVER_ICON_DIP, dpi);
-            if !item.value.is_empty() {
+            if item.role == Role::OpenWith && !item.value.is_empty() {
                 if let Some(pixels) = icons.peek(crate::indexer::icon_hash(&item.value), size as usize) {
                     buffer.blit_premultiplied(inner.left, y + (h - size) / 2, size, pixels);
                     text_left += size + scale(8, dpi);
@@ -1881,6 +1940,15 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
             // Only ever drawn in a grid.
             RowIcon::Emoji(_) => {}
         }
+        // A pull request's or an issue's number leads its title, in the repository's grey.
+        let number = row_number(row);
+        let text_x = if number.is_empty() {
+            text_x
+        } else {
+            let width = text::width(number, &fonts.small);
+            text::draw(buffer, number, &fonts.small, theme.secondary, RECT { left: text_x, top: y, right: text_x + width, bottom: y + row_h }, Align::Left);
+            text_x + width + scale(NUMBER_GAP_DIP, dpi)
+        };
 
         // An extension's meters take the place of the words on the right.
         let (meters, tags) = match &row.source {
@@ -1936,6 +2004,17 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
         let thumb_height = (track_height as i64 * visible as i64 / total as i64).max(scale(16, dpi) as i64) as i32;
         let thumb_y = list_top + ((track_height - thumb_height) as i64 * list.scroll as i64 / (total - visible as usize) as i64) as i32;
         buffer.fill_round_rect_alpha(width - scale(6, dpi), thumb_y, scale(3, dpi), thumb_height, scale(2, dpi) as f32, paint.pressed.0, paint.pressed.1);
+    }
+}
+
+/// The space between a row's number and its title.
+const NUMBER_GAP_DIP: i32 = 8;
+
+/// A pull request's or an issue's number, "#128", or nothing.
+fn row_number(row: &Row) -> &str {
+    match &row.source {
+        RowSource::Extension { number, .. } => number,
+        _ => "",
     }
 }
 
@@ -2821,6 +2900,9 @@ fn draw_footer(buffer: &mut Backbuffer, paint: &Paint, state: FooterState, width
 /// The title of the menu that picks an app, which searches apps rather than actions.
 pub const APP_PICKER_TITLE: &str = "Open with";
 
+/// The title of the menu that picks how a quicklink's blank changes what's typed into it.
+pub const CHANGE_PICKER_TITLE: &str = "Change what's typed";
+
 /// How big an app's icon is in a menu.
 pub const POPOVER_ICON_DIP: i32 = 20;
 
@@ -2864,7 +2946,12 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
     }
     if view.rows.is_empty() {
         let rect = RECT { left: row_x, top: at.list_top, right: row_x + row_width, bottom: at.list_top + at.row_height };
-        let empty = if of == APP_PICKER_TITLE { "No matching apps" } else if of == FILTER_MENU_TITLE { "No matching filters" } else { "No matching actions" };
+        let empty = match of {
+            APP_PICKER_TITLE => "No matching apps",
+            CHANGE_PICKER_TITLE => "No matching changes",
+            FILTER_MENU_TITLE => "No matching filters",
+            _ => "No matching actions",
+        };
         text::draw(buffer, empty, &fonts.small, theme.secondary, rect, Align::Center);
     }
     for (slot, index) in (view.scroll..view.rows.len()).take(shown).enumerate() {
@@ -2923,7 +3010,12 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
     let line = if at.search_bottom < bottom { at.search_bottom - paint.thin } else { at.search_top };
     buffer.fill_rect_alpha(left, line, w, paint.thin, paint.divider.0, paint.divider.1);
     let clip = RECT { left: left + inner, top: at.search_top, right: right - inner, bottom: at.search_bottom };
-    let placeholder = if of == APP_PICKER_TITLE { "Search apps…" } else if of == FILTER_MENU_TITLE { "Search filters…" } else { "Search actions…" };
+    let placeholder = match of {
+        APP_PICKER_TITLE => "Search apps…",
+        CHANGE_PICKER_TITLE => "Search changes…",
+        FILTER_MENU_TITLE => "Search filters…",
+        _ => "Search actions…",
+    };
     let shift = draw_field(buffer, paint, field, placeholder, clip, &fonts.small, 13, caret_on, None, spots.shift(SpotOf::MenuSearch));
     spots.add(SpotOf::MenuSearch, RECT { left, top: at.search_top, right, bottom: at.search_bottom }, clip, &field.text, SpotFace::Small, false, shift);
 }
@@ -2959,7 +3051,7 @@ mod tests {
 
     #[test]
     fn a_page_is_still_itself_while_what_is_in_it_changes() {
-        let form = |multiline| Scope::Form { title: "New quicklink".into(), link: true, multiline, choice: false };
+        let form = |multiline| Scope::Form { title: "New quicklink".into(), link: true, multiline, choice: None };
         assert_eq!(page_key(&form(false)), page_key(&form(true)), "moving between a form's fields");
         let colour = |r| Scope::Colour(orbit_core::colour::Colour { r, g: 0, b: 0 });
         assert_eq!(page_key(&colour(10)), page_key(&colour(200)), "picking another colour");

@@ -244,6 +244,9 @@ pub struct Item {
     pub id: String,
     pub title: String,
     pub subtitle: String,
+    /// A pull request's or an issue's number, "#128", shown just before its title. Only for the
+    /// lists Orbit makes itself.
+    pub number: String,
     /// Short text on the right of the row.
     pub accessory: String,
     /// A picture: a path relative to the extension's folder, or any file's full path, whose own
@@ -444,6 +447,7 @@ fn parse_item(value: &Value, at: usize) -> Option<Item> {
         id,
         title,
         subtitle: text(value, "subtitle", MAX_SUBTITLE),
+        number: String::new(),
         accessory: text(value, "accessory", 40),
         icon: raw(value, "icon").map(|icon| icon.trim().to_string()).filter(|icon| !icon.is_empty()),
         actions,

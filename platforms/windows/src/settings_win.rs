@@ -1014,7 +1014,8 @@ fn ext_open(s: &State, e: usize) -> bool {
     s.ext_entries.get(e).is_some_and(|entry| s.ext_open.contains(&entry.id))
 }
 
-/// Opens an extension's accordion, or closes it, sliding unless Windows' animations are off.
+/// Opens an extension's accordion, or closes it, sliding unless it was done with a key or Windows'
+/// animations are off.
 fn set_ext_open(s: &mut State, e: usize, open: bool) {
     let Some(id) = s.ext_entries.get(e).map(|entry| entry.id.clone()) else { return };
     if s.ext_open.contains(&id) == open {
@@ -1035,7 +1036,7 @@ fn set_ext_open(s: &mut State, e: usize, open: bool) {
     let commands = ext_commands(&s.search_items, e).len();
     // Where it already was, from a slide still going the other way.
     let from = s.unfolding.iter().position(|u| u.entry == e).map(|at| s.unfolding.remove(at).shown());
-    if commands > 0 && animations_on() {
+    if commands > 0 && !s.by_key && animations_on() {
         let ms = (UNFOLD_BASE_MS + UNFOLD_PER_ROW_MS * commands as f32).min(UNFOLD_MOST_MS);
         let mut unfold = Unfold { entry: e, opening: open, started: std::time::Instant::now(), ms, held: None };
         // Turning back part way carries on from where it was, rather than jumping.
@@ -2072,7 +2073,9 @@ unsafe extern "system" fn table_list_proc(hwnd: HWND, message: u32, wparam: WPAR
                 }
                 if at >= 0 && (key == VK_RETURN.0 || key == VK_SPACE.0) {
                     if let Some(cell) = current_cell(s, t, at as usize) {
+                        s.by_key = true;
                         act_on_cell(s, t, at as usize, cell);
+                        s.by_key = false;
                     }
                     return LRESULT(0);
                 }
@@ -2361,6 +2364,8 @@ struct State {
     ext_open: std::collections::HashSet<String>,
     /// Those sliding open or shut right now.
     unfolding: Vec<Unfold>,
+    /// What's being done was done with a key, so an extension opens or closes at once.
+    by_key: bool,
 }
 
 fn state(hwnd: HWND) -> Option<&'static mut State> {
@@ -6499,7 +6504,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.note("Off keeps the launcher one height, so it doesn't move while you type.");
         b.line();
         let animate = b.switch("Animations", settings.launcher.animate, 0);
-        b.note("The launcher fades in and out, and the selection and menus glide into place. None of it makes you wait. Off when Windows' animation effects are off.");
+        b.note("With the mouse, the selection, menus and pages glide into place. Keys always change things at once, and the launcher always opens and closes at once. Off when Windows' animation effects are off.");
         b.end_card();
 
         b.heading("Where the launcher opens");
@@ -7056,6 +7061,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             find_rows: Vec::new(),
             ext_open: std::collections::HashSet::new(),
             unfolding: Vec::new(),
+            by_key: false,
         });
         let pointer = Box::into_raw(owned);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);

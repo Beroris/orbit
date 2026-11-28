@@ -30,6 +30,8 @@ pub enum Field {
     Name,
     Target,
     Alias,
+    /// The change made to a blank, by the blank's place in [`link_params`].
+    Change(usize),
 }
 
 pub type Problem = (Field, String);
@@ -56,12 +58,15 @@ fn check_alias(alias: &str, own_id: &str, links: &[QuickLink], commands: &[Custo
 /// One blank in a quicklink's address: `{query}`, `{city}`, or `{city=London}` with a default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkParam {
-    /// As written between the braces, before any `=`.
+    /// As written between the braces, before any `=` or `|`.
     pub name: String,
     /// What its box says: `Search` for `{query}`, and otherwise its name.
     pub label: String,
     /// Used when it's left empty. `None` means it has to be filled in.
     pub default: Option<String>,
+    /// What's done to the value before it goes in, in order, as its first appearance has them.
+    /// Changes Orbit doesn't know aren't here; [`check_link`] won't save a link with one.
+    pub changes: Vec<Change>,
 }
 
 impl LinkParam {
@@ -70,12 +75,334 @@ impl LinkParam {
     }
 }
 
+/// What a change needs written after its `:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Nothing,
+    /// A whole number, such as how many characters.
+    Count,
+    /// Some text to look for.
+    Text,
+}
+
+/// A change made to what's typed into a blank before it goes in the address, written after a `|`:
+/// `{order|drop-first:2}` turns 6010712 into 10712. A blank can have several, done in order, and
+/// its default is changed too, so it's written the way it would be typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    DropFirst,
+    DropLast,
+    KeepFirst,
+    KeepLast,
+    DropStart,
+    DropEnd,
+    Remove,
+    Before,
+    After,
+    Digits,
+    NoSpaces,
+    Dashes,
+    Underscores,
+    Lower,
+    Upper,
+    NoZeros,
+    Pad,
+    Raw,
+}
+
+impl ChangeKind {
+    /// In the order they're offered.
+    pub const ALL: [ChangeKind; 18] = [
+        ChangeKind::DropFirst,
+        ChangeKind::DropLast,
+        ChangeKind::KeepFirst,
+        ChangeKind::KeepLast,
+        ChangeKind::DropStart,
+        ChangeKind::DropEnd,
+        ChangeKind::Remove,
+        ChangeKind::Before,
+        ChangeKind::After,
+        ChangeKind::Digits,
+        ChangeKind::NoSpaces,
+        ChangeKind::Dashes,
+        ChangeKind::Underscores,
+        ChangeKind::Lower,
+        ChangeKind::Upper,
+        ChangeKind::NoZeros,
+        ChangeKind::Pad,
+        ChangeKind::Raw,
+    ];
+
+    /// How it's written in a link.
+    pub fn key(self) -> &'static str {
+        match self {
+            ChangeKind::DropFirst => "drop-first",
+            ChangeKind::DropLast => "drop-last",
+            ChangeKind::KeepFirst => "keep-first",
+            ChangeKind::KeepLast => "keep-last",
+            ChangeKind::DropStart => "drop-start",
+            ChangeKind::DropEnd => "drop-end",
+            ChangeKind::Remove => "remove",
+            ChangeKind::Before => "before",
+            ChangeKind::After => "after",
+            ChangeKind::Digits => "digits",
+            ChangeKind::NoSpaces => "no-spaces",
+            ChangeKind::Dashes => "dashes",
+            ChangeKind::Underscores => "underscores",
+            ChangeKind::Lower => "lower",
+            ChangeKind::Upper => "upper",
+            ChangeKind::NoZeros => "no-zeros",
+            ChangeKind::Pad => "pad",
+            ChangeKind::Raw => "raw",
+        }
+    }
+
+    /// Its name in the list it's picked from.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChangeKind::DropFirst => "Drop the first characters",
+            ChangeKind::DropLast => "Drop the last characters",
+            ChangeKind::KeepFirst => "Keep the first characters",
+            ChangeKind::KeepLast => "Keep the last characters",
+            ChangeKind::DropStart => "Take off a start",
+            ChangeKind::DropEnd => "Take off an ending",
+            ChangeKind::Remove => "Remove text",
+            ChangeKind::Before => "Keep what's before",
+            ChangeKind::After => "Keep what's after",
+            ChangeKind::Digits => "Keep only the digits",
+            ChangeKind::NoSpaces => "Remove the spaces",
+            ChangeKind::Dashes => "Spaces to dashes",
+            ChangeKind::Underscores => "Spaces to underscores",
+            ChangeKind::Lower => "Lowercase",
+            ChangeKind::Upper => "Uppercase",
+            ChangeKind::NoZeros => "Drop leading zeros",
+            ChangeKind::Pad => "Pad with zeros",
+            ChangeKind::Raw => "Leave symbols as they are",
+        }
+    }
+
+    /// What it does to something typed, shown beside its name in the list.
+    pub fn example(self) -> &'static str {
+        match self {
+            ChangeKind::DropFirst => "6010712 → 10712",
+            ChangeKind::DropLast => "10712-B → 10712",
+            ChangeKind::KeepFirst => "2026-11-28 → 2026",
+            ChangeKind::KeepLast => "AB-12345 → 12345",
+            ChangeKind::DropStart => "ORD-10712 → 10712",
+            ChangeKind::DropEnd => "report.pdf → report",
+            ChangeKind::Remove => "12-34-56 → 123456",
+            ChangeKind::Before => "ada@mail.com → ada",
+            ChangeKind::After => "x.com/u/ada → ada",
+            ChangeKind::Digits => "(020) 7946 → 0207946",
+            ChangeKind::NoSpaces => "AB12 3CD → AB123CD",
+            ChangeKind::Dashes => "new york → new-york",
+            ChangeKind::Underscores => "new york → new_york",
+            ChangeKind::Lower => "ABC-12 → abc-12",
+            ChangeKind::Upper => "abc-12 → ABC-12",
+            ChangeKind::NoZeros => "000451 → 451",
+            ChangeKind::Pad => "451 → 000451",
+            ChangeKind::Raw => "a/b stays a/b, not a%2Fb",
+        }
+    }
+
+    pub fn takes(self) -> Takes {
+        match self {
+            ChangeKind::DropFirst | ChangeKind::DropLast | ChangeKind::KeepFirst | ChangeKind::KeepLast | ChangeKind::Pad => Takes::Count,
+            ChangeKind::DropStart | ChangeKind::DropEnd | ChangeKind::Remove | ChangeKind::Before | ChangeKind::After => Takes::Text,
+            _ => Takes::Nothing,
+        }
+    }
+
+    /// What the box for its number or text says while it's empty.
+    pub fn hint(self) -> &'static str {
+        match self {
+            ChangeKind::Pad => "Digits",
+            ChangeKind::DropStart => "Such as 60",
+            ChangeKind::DropEnd => "Such as .pdf",
+            ChangeKind::Remove => "Such as -",
+            ChangeKind::Before => "Such as @",
+            ChangeKind::After => "Such as /",
+            _ => "How many",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<ChangeKind> {
+        // Raycast's names for two of them, so imported links keep working.
+        let key = match key {
+            k if k.eq_ignore_ascii_case("uppercase") => "upper",
+            k if k.eq_ignore_ascii_case("lowercase") => "lower",
+            k => k,
+        };
+        ChangeKind::ALL.into_iter().find(|kind| kind.key().eq_ignore_ascii_case(key))
+    }
+}
+
+/// The biggest number a change takes, which is plenty for characters or digits.
+const CHANGE_COUNT_MAX: usize = 999;
+
+/// One change to a blank's value, such as `drop-first:2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub kind: ChangeKind,
+    /// What follows its `:`, as written. Empty for a change that takes nothing.
+    pub value: String,
+}
+
+impl Change {
+    pub fn new(kind: ChangeKind, value: &str) -> Change {
+        let value = if kind.takes() == Takes::Nothing { String::new() } else { value.to_string() };
+        Change { kind, value }
+    }
+
+    /// Reads one change, or gives back what it says when it isn't one Orbit knows.
+    fn parse(step: &str) -> Result<Change, String> {
+        let (key, value) = step.split_once(':').unwrap_or((step, ""));
+        let kind = ChangeKind::from_key(key.trim()).ok_or_else(|| key.trim().to_string())?;
+        // Spaces around the text don't count, unless they're all there is: before: keeps the first word.
+        let value = if value.trim().is_empty() { value } else { value.trim() };
+        Ok(Change::new(kind, value))
+    }
+
+    /// As it's written in a link. `|`, `{` and `}` can't be in it, since they'd end it.
+    pub fn written(&self) -> String {
+        let value: String = self.value.chars().filter(|c| !matches!(c, '|' | '{' | '}')).collect();
+        if self.kind.takes() == Takes::Nothing || value.is_empty() { self.kind.key().to_string() } else { format!("{}:{value}", self.kind.key()) }
+    }
+
+    fn count(&self) -> Option<usize> {
+        self.value.trim().parse::<usize>().ok().filter(|count| *count <= CHANGE_COUNT_MAX)
+    }
+
+    /// Why it can't be used as it's written, if it can't.
+    pub fn problem(&self) -> Option<String> {
+        match self.kind.takes() {
+            Takes::Nothing => None,
+            Takes::Count if self.value.trim().is_empty() => {
+                Some(if self.kind == ChangeKind::Pad { "Say how many digits to pad to, such as 6." } else { "Say how many characters, such as 2." }.to_string())
+            }
+            Takes::Count if self.count().is_none() => Some(format!("“{}” isn't a number Orbit can use. Try one such as 2.", self.value.trim())),
+            Takes::Count => None,
+            Takes::Text if self.value.is_empty() => Some("Type the text to look for.".to_string()),
+            Takes::Text => None,
+        }
+    }
+
+    /// What it does to `value`. Letters it looks for match whatever their case.
+    pub fn apply(&self, value: &str) -> String {
+        let n = self.count().unwrap_or(0);
+        let length = value.chars().count();
+        let text = self.value.as_str();
+        match self.kind {
+            ChangeKind::DropFirst => value.chars().skip(n).collect(),
+            ChangeKind::DropLast => value.chars().take(length.saturating_sub(n)).collect(),
+            ChangeKind::KeepFirst => value.chars().take(n).collect(),
+            ChangeKind::KeepLast => value.chars().skip(length.saturating_sub(n)).collect(),
+            ChangeKind::DropStart => match value.get(..text.len()) {
+                Some(start) if !text.is_empty() && start.eq_ignore_ascii_case(text) => value[text.len()..].to_string(),
+                _ => value.to_string(),
+            },
+            ChangeKind::DropEnd => match value.len().checked_sub(text.len()).and_then(|at| value.get(at..).map(|end| (at, end))) {
+                Some((at, end)) if !text.is_empty() && end.eq_ignore_ascii_case(text) => value[..at].to_string(),
+                _ => value.to_string(),
+            },
+            ChangeKind::Remove => {
+                let mut out = value.to_string();
+                while let Some(at) = find_text(&out, text) {
+                    out.replace_range(at..at + text.len(), "");
+                }
+                out
+            }
+            ChangeKind::Before => find_text(value, text).map_or(value, |at| &value[..at]).to_string(),
+            ChangeKind::After => rfind_text(value, text).map_or(value, |at| &value[at + text.len()..]).to_string(),
+            ChangeKind::Digits => value.chars().filter(char::is_ascii_digit).collect(),
+            ChangeKind::NoSpaces => value.chars().filter(|c| !c.is_whitespace()).collect(),
+            ChangeKind::Dashes => value.split_whitespace().collect::<Vec<_>>().join("-"),
+            ChangeKind::Underscores => value.split_whitespace().collect::<Vec<_>>().join("_"),
+            ChangeKind::Lower => value.to_lowercase(),
+            ChangeKind::Upper => value.to_uppercase(),
+            ChangeKind::NoZeros => {
+                let rest = value.trim_start_matches('0');
+                if rest.is_empty() && !value.is_empty() { "0".to_string() } else { rest.to_string() }
+            }
+            ChangeKind::Pad => format!("{}{value}", "0".repeat(n.saturating_sub(length))),
+            ChangeKind::Raw => value.to_string(),
+        }
+    }
+
+    /// What it does, in words that follow "it": "drops the first 2 characters".
+    pub fn describe(&self) -> String {
+        let n = self.count().unwrap_or(0);
+        let characters = if n == 1 { "character".to_string() } else { format!("{n} characters") };
+        let first = if n == 1 { "first character".to_string() } else { format!("first {characters}") };
+        let last = if n == 1 { "last character".to_string() } else { format!("last {characters}") };
+        let text = &self.value;
+        match self.kind {
+            ChangeKind::DropFirst => format!("drops the {first}"),
+            ChangeKind::DropLast => format!("drops the {last}"),
+            ChangeKind::KeepFirst => format!("keeps the {first}"),
+            ChangeKind::KeepLast => format!("keeps the {last}"),
+            ChangeKind::DropStart => format!("takes {text} off the start"),
+            ChangeKind::DropEnd => format!("takes {text} off the end"),
+            ChangeKind::Remove => format!("removes every {text}"),
+            ChangeKind::Before => format!("keeps what's before the first {text}"),
+            ChangeKind::After => format!("keeps what's after the last {text}"),
+            ChangeKind::Digits => "keeps only the digits".to_string(),
+            ChangeKind::NoSpaces => "removes the spaces".to_string(),
+            ChangeKind::Dashes => "turns spaces into dashes".to_string(),
+            ChangeKind::Underscores => "turns spaces into underscores".to_string(),
+            ChangeKind::Lower => "makes it lowercase".to_string(),
+            ChangeKind::Upper => "makes it uppercase".to_string(),
+            ChangeKind::NoZeros => "drops leading zeros".to_string(),
+            ChangeKind::Pad => format!("pads it with zeros to {n} digits"),
+            ChangeKind::Raw => "leaves its symbols as they are".to_string(),
+        }
+    }
+}
+
+/// Where `text` first is in `value`, whatever the case of its letters.
+fn find_text(value: &str, text: &str) -> Option<usize> {
+    // Changing only ASCII letters' case keeps every byte where it was.
+    (!text.is_empty()).then(|| value.to_ascii_lowercase().find(&text.to_ascii_lowercase())).flatten()
+}
+
+fn rfind_text(value: &str, text: &str) -> Option<usize> {
+    (!text.is_empty()).then(|| value.to_ascii_lowercase().rfind(&text.to_ascii_lowercase())).flatten()
+}
+
+/// The changes after a blank's name, `drop-first:2|upper`, in order. One Orbit doesn't know comes
+/// back as an error naming it.
+fn parse_changes(text: &str) -> Vec<Result<Change, String>> {
+    text.split('|').filter(|step| !step.trim().is_empty()).map(Change::parse).collect()
+}
+
+/// Puts `value` through `changes`, skipping any that can't be used as written.
+pub fn apply_changes(changes: &[Change], value: &str) -> String {
+    let changed = changes.iter().filter(|change| change.problem().is_none()).fold(value.to_string(), |value, change| change.apply(&value));
+    changed.trim().to_string()
+}
+
 /// The longest name a blank can have. Anything longer in braces is part of the address.
 const PARAM_NAME_MAX: usize = 40;
 
-/// Every `{…}` in `url` that names a blank, in order: where it is, its name and its default.
-/// Braces around anything else, such as `{}` or JSON, stay part of the address.
-fn placeholders(url: &str) -> Vec<(std::ops::Range<usize>, &str, Option<&str>)> {
+/// A blank, where it is in the address.
+struct Spot<'a> {
+    range: std::ops::Range<usize>,
+    name: &'a str,
+    /// As written after the `=`.
+    default: Option<&'a str>,
+    /// As written after the first `|`.
+    changes: &'a str,
+}
+
+impl Spot<'_> {
+    fn known_changes(&self) -> Vec<Change> {
+        parse_changes(self.changes).into_iter().filter_map(Result::ok).collect()
+    }
+}
+
+/// Every `{…}` in `url` that names a blank, in order: `{name}`, `{name=default}`, and either with
+/// changes after a `|`. Braces around anything else, such as `{}` or JSON, stay part of the address.
+fn placeholders(url: &str) -> Vec<Spot<'_>> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(open) = url[from..].find('{').map(|at| at + from) {
@@ -85,15 +412,16 @@ fn placeholders(url: &str) -> Vec<(std::ops::Range<usize>, &str, Option<&str>)> 
             continue;
         }
         let inner = &url[open + 1..close];
-        let (name, default) = match inner.split_once('=') {
+        let (head, changes) = inner.split_once('|').unwrap_or((inner, ""));
+        let (name, default) = match head.split_once('=') {
             Some((name, default)) => (name.trim(), Some(default)),
-            None => (inner.trim(), None),
+            None => (head.trim(), None),
         };
         let fits = !name.is_empty()
             && name.chars().count() <= PARAM_NAME_MAX
             && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'));
         if fits {
-            out.push((open..close + 1, name, default));
+            out.push(Spot { range: open..close + 1, name, default, changes });
         }
         from = close + 1;
     }
@@ -103,14 +431,51 @@ fn placeholders(url: &str) -> Vec<(std::ops::Range<usize>, &str, Option<&str>)> 
 /// The blanks in a link's address, each once, in the order they first appear.
 pub fn link_params(url: &str) -> Vec<LinkParam> {
     let mut out: Vec<LinkParam> = Vec::new();
-    for (_, name, default) in placeholders(url) {
-        if out.iter().any(|param| param.name.eq_ignore_ascii_case(name)) {
+    for spot in placeholders(url) {
+        if out.iter().any(|param| param.name.eq_ignore_ascii_case(spot.name)) {
             continue;
         }
-        let label = if name.eq_ignore_ascii_case("query") { "Search".to_string() } else { name.to_string() };
-        out.push(LinkParam { name: name.to_string(), label, default: default.map(str::to_string) });
+        let label = if spot.name.eq_ignore_ascii_case("query") { "Search".to_string() } else { spot.name.to_string() };
+        out.push(LinkParam { name: spot.name.to_string(), label, default: spot.default.map(str::to_string), changes: spot.known_changes() });
     }
     out
+}
+
+/// The address with blank `name`'s changes, everywhere it appears, made `changes`. Its name and
+/// default stay as they were written.
+pub fn with_changes(url: &str, name: &str, changes: &[Change]) -> String {
+    let mut out = String::with_capacity(url.len() + 16);
+    let mut last = 0;
+    for spot in placeholders(url).into_iter().filter(|spot| spot.name.eq_ignore_ascii_case(name)) {
+        out.push_str(&url[last..spot.range.start]);
+        out.push('{');
+        out.push_str(spot.name);
+        if let Some(default) = spot.default {
+            out.push('=');
+            out.push_str(default);
+        }
+        for change in changes {
+            out.push('|');
+            out.push_str(&change.written());
+        }
+        out.push('}');
+        last = spot.range.end;
+    }
+    out.push_str(&url[last..]);
+    out
+}
+
+/// The first change in the address that can't be used, by its blank's place in [`link_params`],
+/// and why.
+pub fn change_problem(url: &str) -> Option<(usize, String)> {
+    let params = link_params(url);
+    placeholders(url).into_iter().find_map(|spot| {
+        let at = params.iter().position(|param| param.name.eq_ignore_ascii_case(spot.name)).unwrap_or(0);
+        parse_changes(spot.changes).into_iter().find_map(|change| match change {
+            Err(key) => Some((at, format!("“{key}” in {{{}}} isn't a change Orbit knows.", spot.name))),
+            Ok(change) => change.problem().map(|problem| (at, problem)),
+        })
+    })
 }
 
 /// The first blank that has to be filled in and isn't, by its place in [`link_params`].
@@ -122,9 +487,18 @@ pub fn missing_param(url: &str, values: &[String]) -> Option<usize> {
         .map(|(at, _)| at)
 }
 
+/// What goes in one blank: what was typed for it, or its default, put through its changes.
+fn spot_value(spot: &Spot, params: &[LinkParam], values: &[String]) -> (String, Vec<Change>) {
+    let index = params.iter().position(|param| param.name.eq_ignore_ascii_case(spot.name));
+    let typed = index.and_then(|at| values.get(at)).map(|value| value.trim()).filter(|value| !value.is_empty());
+    let changes = spot.known_changes();
+    (apply_changes(&changes, typed.or(spot.default).unwrap_or("")), changes)
+}
+
 /// The address with every blank filled in: `values` in the order of [`link_params`], or a blank's
-/// default where its value is empty. Each value is percent-encoded, so it can't change the shape
-/// of the address. A space is `+` in the part after `?`, and `%20` before it.
+/// default where its value is empty, each put through the blank's changes. Each value is
+/// percent-encoded, so it can't change the shape of the address, unless it's to be left as it is.
+/// A space is `+` in the part after `?`, and `%20` before it.
 /// In a file or folder's path, blanks are filled with what was typed, as it is.
 pub fn fill_link(url: &str, values: &[String]) -> String {
     if is_path(url) {
@@ -132,19 +506,22 @@ pub fn fill_link(url: &str, values: &[String]) -> String {
     }
     let params = link_params(url);
     let spots = placeholders(url);
-    let in_blank = |at: usize| spots.iter().any(|(range, _, _)| range.contains(&at));
+    let in_blank = |at: usize| spots.iter().any(|spot| spot.range.contains(&at));
     let query_start = url.char_indices().find(|&(at, c)| c == '?' && !in_blank(at)).map(|(at, _)| at);
     let fragment_start = url.char_indices().find(|&(at, c)| c == '#' && !in_blank(at)).map_or(usize::MAX, |(at, _)| at);
     let mut out = String::with_capacity(url.len() + 16);
     let mut last = 0;
-    for (range, name, default) in &spots {
-        out.push_str(&url[last..range.start]);
-        let index = params.iter().position(|param| param.name.eq_ignore_ascii_case(name));
-        let typed = index.and_then(|at| values.get(at)).map(|value| value.trim()).filter(|value| !value.is_empty());
-        let value = typed.or(*default).unwrap_or("");
-        let plus = query_start.is_some_and(|start| range.start > start) && range.start < fragment_start;
-        out.push_str(&encode(value, plus));
-        last = range.end;
+    for spot in &spots {
+        out.push_str(&url[last..spot.range.start]);
+        let (value, changes) = spot_value(spot, &params, values);
+        if changes.iter().any(|change| change.kind == ChangeKind::Raw) {
+            // Still never a space, a quote or a control character, which would end the address.
+            out.push_str(&encode_only_unsafe(&value));
+        } else {
+            let plus = query_start.is_some_and(|start| spot.range.start > start) && spot.range.start < fragment_start;
+            out.push_str(&encode(&value, plus));
+        }
+        last = spot.range.end;
     }
     out.push_str(&url[last..]);
     out
@@ -162,12 +539,10 @@ fn fill_path(path: &str, values: &[String]) -> String {
     let params = link_params(path);
     let mut out = String::with_capacity(path.len() + 16);
     let mut last = 0;
-    for (range, name, default) in placeholders(path) {
-        out.push_str(&path[last..range.start]);
-        let index = params.iter().position(|param| param.name.eq_ignore_ascii_case(name));
-        let typed = index.and_then(|at| values.get(at)).map(|value| value.trim()).filter(|value| !value.is_empty());
-        out.push_str(typed.or(default).unwrap_or(""));
-        last = range.end;
+    for spot in placeholders(path) {
+        out.push_str(&path[last..spot.range.start]);
+        out.push_str(&spot_value(&spot, &params, values).0);
+        last = spot.range.end;
     }
     out.push_str(&path[last..]);
     out
@@ -185,14 +560,27 @@ fn encode(value: &str, space_as_plus: bool) -> String {
     out
 }
 
+/// A value left as it is, as far as an address can hold it: `/`, `?` and the like stay, and only
+/// what would break the address, such as a space or a quote, is encoded.
+fn encode_only_unsafe(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for byte in value.bytes() {
+        match byte {
+            b'!'..=b'~' if !matches!(byte, b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// The address with a stand-in in every blank, for checking its shape.
 pub fn link_probe(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     let mut last = 0;
-    for (range, _, _) in placeholders(url) {
-        out.push_str(&url[last..range.start]);
+    for spot in placeholders(url) {
+        out.push_str(&url[last..spot.range.start]);
         out.push('x');
-        last = range.end;
+        last = spot.range.end;
     }
     out.push_str(&url[last..]);
     out
@@ -256,6 +644,9 @@ pub fn check_link(link: QuickLink, links: &[QuickLink], commands: &[CustomComman
         return Err((Field::Target, "Add the address it opens.".to_string()));
     }
     let url = normal_address(typed)?;
+    if let Some((at, message)) = change_problem(&url) {
+        return Err((Field::Change(at), message));
+    }
     check_alias(&alias, &link.id, links, commands)?;
     let id = if link.id.is_empty() { fresh_id("link-", &name, |id| links.iter().any(|other| other.id == id)) } else { link.id };
     Ok(QuickLink { id, name, url, alias, open_with: link.open_with.trim().to_string() })
@@ -348,6 +739,61 @@ mod tests {
         assert_eq!(fill_link("https://s?q={query}", &["rust async".into()]), "https://s?q=rust+async", "as searches always were");
         assert_eq!(fill_link("https://x.example/{city=London}", &[String::new()]), "https://x.example/London");
         assert_eq!(fill_link("https://x.example/{a}/{A}", &["é".into()]), "https://x.example/%C3%A9/%C3%A9", "the same blank twice");
+    }
+
+    #[test]
+    fn a_blank_can_change_what_was_typed() {
+        let fill = |url: &str, value: &str| fill_link(url, &[value.to_string()]);
+        assert_eq!(fill("https://orders.example/{order|drop-first:2}", "6010712"), "https://orders.example/10712");
+        assert_eq!(fill("https://orders.example/{order|drop-start:60}", "6010712"), "https://orders.example/10712");
+        assert_eq!(fill("https://orders.example/{order|drop-start:60}", "7010712"), "https://orders.example/7010712", "only when it's there");
+        assert_eq!(fill("https://x.example/{a|drop-last:2}", "10712-B"), "https://x.example/10712");
+        assert_eq!(fill("https://x.example/{a|keep-first:4}", "2026-11-28"), "https://x.example/2026");
+        assert_eq!(fill("https://x.example/{a|keep-last:6}", "01632 960123"), "https://x.example/960123");
+        assert_eq!(fill("https://x.example/{a|drop-start:ord-}", "ORD-10712"), "https://x.example/10712", "whatever the case");
+        assert_eq!(fill("https://x.example/{a|drop-end:.PDF}", "report.pdf"), "https://x.example/report");
+        assert_eq!(fill("https://x.example/{a|remove:-}", "12-34-56"), "https://x.example/123456");
+        assert_eq!(fill("https://x.example/{a|before:@}", "ada@mail.com"), "https://x.example/ada");
+        assert_eq!(fill("https://x.example/{a|after:/}", "site.com/u/ada"), "https://x.example/ada");
+        assert_eq!(fill("https://x.example/{a|before: }", "first second"), "https://x.example/first", "a space on its own counts");
+        assert_eq!(fill("https://x.example/{a|digits}", "(020) 7946-0018"), "https://x.example/02079460018");
+        assert_eq!(fill("https://x.example/{a|no-spaces}", "AB12 3CD"), "https://x.example/AB123CD");
+        assert_eq!(fill("https://x.example/{a|dashes}", "new  york"), "https://x.example/new-york");
+        assert_eq!(fill("https://x.example/{a|underscores}", "Ada Lovelace"), "https://x.example/Ada_Lovelace");
+        assert_eq!(fill("https://x.example/{a|upper}", "abc-123"), "https://x.example/ABC-123");
+        assert_eq!(fill("https://x.example/{a|lowercase}", "ABC"), "https://x.example/abc", "Raycast's name works too");
+        assert_eq!(fill("https://x.example/{a|no-zeros}", "000451"), "https://x.example/451");
+        assert_eq!(fill("https://x.example/{a|no-zeros}", "000"), "https://x.example/0");
+        assert_eq!(fill("https://x.example/{a|pad:6}", "451"), "https://x.example/000451");
+        assert_eq!(fill("https://github.com/{repo|raw}", "owner/repo"), "https://github.com/owner/repo");
+        assert_eq!(fill("https://github.com/{repo}", "owner/repo"), "https://github.com/owner%2Frepo");
+        assert_eq!(fill("https://x.example/{a|raw}", "a b\"c"), "https://x.example/a%20b%22c", "still never a space or a quote");
+        assert_eq!(fill("https://x.example/{a | digits | drop-first:2}", "60-10712"), "https://x.example/10712", "in order");
+        assert_eq!(fill("https://x.example/{a|drop-first:9}", "é1"), "https://x.example/", "counts characters, not bytes");
+        assert_eq!(fill("https://x.example/{days=3|pad:2}", ""), "https://x.example/03", "the default too");
+        assert_eq!(fill("C:\\Orders\\{order|drop-first:2}.pdf", "6010712"), "C:\\Orders\\10712.pdf");
+        assert_eq!(fill("https://x.example/{a}/{A|upper}", "b"), "https://x.example/b/B", "each place has its own");
+    }
+
+    #[test]
+    fn changes_are_read_written_and_checked() {
+        let params = link_params("https://x.example/{order=6010712|drop-first:2|upper}");
+        assert_eq!(params[0].name, "order");
+        assert_eq!(params[0].default.as_deref(), Some("6010712"));
+        assert_eq!(params[0].changes, [Change::new(ChangeKind::DropFirst, "2"), Change::new(ChangeKind::Upper, "")]);
+        assert_eq!(params[0].changes[0].describe(), "drops the first 2 characters");
+        let url = "https://x.example/{Order=1}/{order|digits}?q={query}";
+        assert_eq!(with_changes(url, "order", &[Change::new(ChangeKind::DropFirst, "2")]), "https://x.example/{Order=1|drop-first:2}/{order|drop-first:2}?q={query}");
+        assert_eq!(with_changes(url, "ORDER", &[]), "https://x.example/{Order=1}/{order}?q={query}");
+        assert_eq!(Change::new(ChangeKind::Remove, "a|b}").written(), "remove:ab", "nothing that would end it");
+        assert_eq!(Change::new(ChangeKind::DropFirst, "").written(), "drop-first");
+        let problem = |url: &str| check_link(link("A", "", url), &[], &[]).unwrap_err();
+        assert_eq!(problem("x.example/{a}/{b|bogus}"), (Field::Change(1), "“bogus” in {b} isn't a change Orbit knows.".to_string()));
+        assert_eq!(problem("x.example/{a|drop-first}").0, Field::Change(0), "it needs a number");
+        assert_eq!(problem("x.example/{a|drop-first:two}").0, Field::Change(0));
+        assert_eq!(problem("x.example/{a|before:}").0, Field::Change(0), "it needs some text");
+        assert_eq!(check_link(link("A", "", "x.example/{a|drop-first:2}"), &[], &[]).unwrap().url, "https://x.example/{a|drop-first:2}");
+        assert_eq!(link_probe("https://x/{a|drop-first:2}"), "https://x/x");
     }
 
     #[test]
