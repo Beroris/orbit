@@ -615,3 +615,9 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner asked for darker backgrounds, then saw the slight blue in the greys and asked for it to go.
 
 **Not done.** The light theme's greys keep their slight cool cast.
+
+## App icons follow app updates
+
+**Decision.** The indexer keeps a stamp for each app icon: a packaged app's install folder, which names its version, or the time and size of the program its shortcut points at. An icon is read again when its stamp changes, and every icon is read once a day for apps that update themselves behind an unchanged program. The launcher runs the indexer every six hours as well as on Start menu changes, and drops the icons it holds when an icon file changed.
+
+**Why.** An icon used to be read only when its file was missing, and an update keeps the app's id, so updated apps kept their old icons until "Rebuild App Index". The owner found 14 of 136 out of date. Reading every icon on every run takes about five times as long (1.7 s against 0.35 s), so stamps decide instead.
