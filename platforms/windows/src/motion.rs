@@ -1,5 +1,5 @@
 //! The launcher's motion: the selection glides from row to row, a menu rises into place, one page
-//! gives way to the next, and the bottom edge follows the results.
+//! gives way to the next, the bottom edge follows the results, and the list follows the wheel.
 //!
 //! Only what the pointer does moves. The launcher opens and closes at once, and whatever a key
 //! changes is there on the next frame, with nothing gliding after it.
@@ -10,10 +10,11 @@
 //!
 //! Frames come from a small thread, `orbit-motion`, that waits for the screen's next refresh with
 //! `DwmFlush` and posts [`WM_ORBIT_TICK`]. It sleeps while nothing moves, and never leaves more than
-//! one tick waiting, so the launcher's own messages always get their turn between frames.
+//! one tick waiting, so the launcher's own messages always get their turn between frames. Orbit's
+//! forms have a clock of their own, the same kind: see [`FrameClock`].
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -34,8 +35,18 @@ pub const CROSSFADE: Duration = Duration::from_millis(100);
 /// The bottom edge following the results.
 pub const RESIZE: Duration = Duration::from_millis(150);
 
-/// The fastest frames are drawn, so a very fast screen doesn't cost more than it shows.
-const FRAME_MIN: Duration = Duration::from_micros(6_900);
+/// How tightly a list follows the wheel: it closes about two thirds of what's left every this
+/// many milliseconds. The same as Orbit's forms, so scrolling feels alike everywhere.
+pub const SCROLL_EASE_MS: f32 = 60.0;
+/// The slowest a scrolled list arrives, in DIPs a second.
+pub const SCROLL_LEAST_DIP: i32 = 160;
+/// What the frame that answers the wheel is given, as if a frame had already gone by, so the
+/// list is moving in the very frame the wheel turned.
+const SCROLL_HEAD_START: f32 = 0.006;
+
+/// Frames come no faster than this, however fast the screen: on one that draws 300 times a
+/// second, that's every one of its frames. The launcher takes under a millisecond to draw.
+const FRAME_MIN: Duration = Duration::from_micros(3_000);
 
 /// Whether Windows is set to show animations, from Settings → Accessibility → Visual effects.
 pub fn windows_animates() -> bool {
@@ -68,6 +79,18 @@ pub fn progress(start: Instant, length: Duration, now: Instant) -> f32 {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Where a glide that's at `at` should be `elapsed` seconds on, on its way to `end`. It closes
+/// on the end by a share of what's left, about two thirds every `ease_ms`, so it starts fast and
+/// eases out, and a new end bends it rather than starting it over. It never goes slower than
+/// `least` pixels a second, so the last few pixels arrive at a steady pace instead of creeping in
+/// one at a time, and it never passes the end.
+pub fn glide_step(at: f32, end: f32, elapsed: f32, ease_ms: f32, least: f32) -> f32 {
+    let left = end - at;
+    let eased = left.abs() * (1.0 - (-elapsed * 1000.0 / ease_ms.max(1.0)).exp());
+    let step = eased.max(least * elapsed);
+    if step >= left.abs() || left.abs() < 0.5 { end } else { at + step.copysign(left) }
 }
 
 /// A rectangle in fractions of a pixel, so a glide moves smoothly rather than a pixel at a time.
@@ -180,6 +203,89 @@ impl Ease {
     }
 }
 
+/// A list on its way to where the wheel scrolled it. The list itself is there at once, so keys
+/// and clicks never wait: this is how far the picture still is from there, and it closes on
+/// nothing, bending to each new turn of the wheel rather than starting over.
+#[derive(Default)]
+pub struct Slide {
+    /// What list this is. Another one, or the same one searched again, is drawn where it is.
+    key: u64,
+    /// Where the list was scrolled to when last drawn.
+    at: Option<usize>,
+    /// How far below its place the list is drawn, in pixels. Less than nothing is above it.
+    shift: f32,
+    /// The same for the selection's highlight, which isn't always the same distance: scrolling
+    /// can push it onto another row, and then it has less far to go than the rows do.
+    lift: f32,
+    /// Where the highlight's own place was when last drawn.
+    seen: Option<i32>,
+    /// The list was scrolled since the last frame, and the highlight has yet to hear of it.
+    turned: bool,
+    least: f32,
+    last: Option<Instant>,
+}
+
+impl Slide {
+    /// How far below its place to draw the list this frame, in pixels. `span` says how far apart
+    /// two scroll positions are, and `least` is the slowest it arrives, in pixels a second.
+    pub fn aim(&mut self, key: u64, scroll: usize, span: impl FnOnce(usize, usize) -> i32, now: Instant, animate: bool, least: f32) -> i32 {
+        let Some(was) = self.at.filter(|_| animate && self.key == key) else {
+            *self = Slide { key, at: Some(scroll), ..Slide::default() };
+            return 0;
+        };
+        if let Some(last) = self.last {
+            let elapsed = now.saturating_duration_since(last).as_secs_f32();
+            self.shift = glide_step(self.shift, 0.0, elapsed, SCROLL_EASE_MS, least);
+            self.lift = glide_step(self.lift, 0.0, elapsed, SCROLL_EASE_MS, least);
+        }
+        self.last = Some(now);
+        self.least = least;
+        self.turned = was != scroll;
+        if self.turned {
+            // What's drawn stays where it was, and sets off from there.
+            self.shift = glide_step(self.shift + span(was, scroll) as f32, 0.0, SCROLL_HEAD_START, SCROLL_EASE_MS, least);
+            self.at = Some(scroll);
+        }
+        self.shift.round() as i32
+    }
+
+    /// How far below its place to draw the selection's highlight, whose place this frame starts
+    /// at `top`. After a scroll it carries on from where it was, whichever row it's on now: with
+    /// its row if that's the same one, and hardly moving if the scroll pushed it onto the next.
+    pub fn carry(&mut self, top: i32) -> i32 {
+        if self.turned {
+            self.turned = false;
+            self.lift = match self.seen {
+                Some(seen) => glide_step(seen as f32 + self.lift - top as f32, 0.0, SCROLL_HEAD_START, SCROLL_EASE_MS, self.least),
+                None => self.shift,
+            };
+        }
+        self.seen = Some(top);
+        self.lift.round() as i32
+    }
+
+    /// There's no highlight this frame.
+    pub fn carry_nothing(&mut self) {
+        self.turned = false;
+        self.seen = None;
+        self.lift = 0.0;
+    }
+
+    /// How far below its place the list was last drawn.
+    pub fn shift(&self) -> i32 {
+        self.shift.round() as i32
+    }
+
+    pub fn moving(&self) -> bool {
+        self.shift != 0.0 || self.lift != 0.0
+    }
+
+    /// The list is where it's scrolled to, at once.
+    pub fn reset(&mut self) {
+        *self = Slide::default();
+    }
+}
+
 /// The last frame of one page, fading out over the first frames of the next.
 pub struct Crossfade {
     pub pixels: Vec<u32>,
@@ -207,6 +313,8 @@ pub struct Motion {
     /// The launcher's height, in pixels.
     pub height: Ease,
     pub crossfade: Option<Crossfade>,
+    /// The list, following the wheel.
+    pub scroll: Slide,
     /// What page was drawn last, to tell when another has replaced it.
     pub page: Option<u64>,
     /// The last frame drawn wasn't the final one: something was still on its way.
@@ -222,6 +330,7 @@ impl Motion {
             || self.menu_open.is_some_and(|(_, start)| start.is_some_and(|start| progress(start, MENU, now) < 1.0))
             || self.height.moving(RESIZE, now)
             || self.crossfade.as_ref().is_some_and(|fade| fade.remaining(now) > 0.0)
+            || self.scroll.moving()
     }
 
     /// Whether frames are still needed, to draw again.
@@ -245,6 +354,7 @@ impl Motion {
         self.menu_open = None;
         self.height.reset();
         self.crossfade = None;
+        self.scroll.reset();
         self.page = None;
         self.unsettled = false;
     }
@@ -258,73 +368,140 @@ pub fn key(parts: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
-// The frame clock.
+// The frame clocks.
 
-/// The window ticks go to.
-static TARGET: AtomicIsize = AtomicIsize::new(0);
-/// Frames are wanted.
-static WANTED: AtomicBool = AtomicBool::new(false);
-/// A tick has been posted and not yet handled.
-static PENDING: AtomicBool = AtomicBool::new(false);
-
-fn clock() -> &'static Thread {
-    static CLOCK: OnceLock<Thread> = OnceLock::new();
-    CLOCK.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("orbit-motion".into())
-            .spawn(run_clock)
-            .map(|handle| handle.thread().clone())
-            .unwrap_or_else(|_| std::thread::current())
-    })
+/// A clock that ticks in step with the screen: a small thread that waits for each refresh with
+/// `DwmFlush` and posts a message to a window. It sleeps while nothing wants frames, and never
+/// leaves more than one tick waiting, so the window's other messages always get their turn, and a
+/// frame that takes longer than a refresh just means the next one is skipped.
+pub struct FrameClock {
+    name: &'static str,
+    /// The least time between frames, so a very fast screen doesn't cost more than it shows.
+    floor: Duration,
+    /// The window ticks go to, and the message they are.
+    target: AtomicIsize,
+    message: AtomicU32,
+    /// Frames are wanted.
+    wanted: AtomicBool,
+    /// A tick has been posted and not yet handled.
+    pending: AtomicBool,
+    /// The thread that keeps time, once there is one.
+    thread: Mutex<Option<Thread>>,
 }
+
+/// Between frames when the compositor can't be waited on: the pace of an ordinary screen, rather
+/// than as fast as the floor allows with nothing to keep in step with.
+const UNSYNCED_FRAME: Duration = Duration::from_millis(16);
+
+/// How many frames a second Windows is composing just now, counted over a few of them. With
+/// the display asleep it's about four, and then nothing can be said about how smoothly
+/// anything moves. For the tools that time and check things moving, which nobody watches.
+pub fn composed_a_second() -> f64 {
+    let began = Instant::now();
+    let mut flushes = 0u32;
+    while flushes < 3 && began.elapsed() < Duration::from_millis(300) {
+        if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+            return 0.0;
+        }
+        flushes += 1;
+    }
+    f64::from(flushes) / began.elapsed().as_secs_f64().max(0.001)
+}
+
+/// Fewer frames a second than any display that's on shows.
+pub const DISPLAY_ASLEEP_BELOW: f64 = 20.0;
+
+impl FrameClock {
+    pub const fn new(name: &'static str, floor: Duration) -> FrameClock {
+        FrameClock { name, floor, target: AtomicIsize::new(0), message: AtomicU32::new(0), wanted: AtomicBool::new(false), pending: AtomicBool::new(false), thread: Mutex::new(None) }
+    }
+
+    /// Asks for `message` to be posted to `window` each frame until [`FrameClock::stop`]. False
+    /// if there's no thread to keep time and one can't be started, in which case nothing is
+    /// wanted and no frames will come: the next call tries again.
+    pub fn want_frames(&'static self, window: HWND, message: u32) -> bool {
+        self.target.store(window.0 as isize, Ordering::Relaxed);
+        self.message.store(message, Ordering::Relaxed);
+        let mut thread = self.thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if thread.is_none() {
+            *thread = std::thread::Builder::new().name(self.name.into()).spawn(move || self.run()).ok().map(|handle| handle.thread().clone());
+        }
+        let Some(thread) = thread.as_ref() else { return false };
+        if !self.wanted.swap(true, Ordering::AcqRel) {
+            thread.unpark();
+        }
+        true
+    }
+
+    /// No more frames are needed.
+    pub fn stop(&self) {
+        self.wanted.store(false, Ordering::Release);
+    }
+
+    /// Whether frames are being asked for.
+    pub fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Acquire)
+    }
+
+    /// A tick has been handled, so the next can be sent.
+    pub fn tick_done(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+
+    fn run(&self) {
+        let mut last = Instant::now();
+        loop {
+            while !self.wanted.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            // The next refresh, or a later one on a screen faster than frames are worth drawing.
+            loop {
+                let before = Instant::now();
+                let flushed = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
+                let now = Instant::now();
+                // If the compositor can't be waited on at all, there's no screen to keep in step
+                // with: a plain, steady pace instead, however long it took to say so.
+                if !flushed {
+                    std::thread::sleep(self.floor.max(UNSYNCED_FRAME).saturating_sub(now.duration_since(last)));
+                    break;
+                }
+                if now.duration_since(last) >= self.floor {
+                    break;
+                }
+                // Nothing being drawn can make the compositor answer at once. Don't spin on it.
+                if now.duration_since(before) < Duration::from_micros(500) {
+                    std::thread::sleep(self.floor.saturating_sub(now.duration_since(last)));
+                    break;
+                }
+            }
+            last = Instant::now();
+            if !self.wanted.load(Ordering::Acquire) || self.pending.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let window = HWND(self.target.load(Ordering::Relaxed) as *mut _);
+            if unsafe { PostMessageW(Some(window), self.message.load(Ordering::Relaxed), WPARAM(0), LPARAM(0)) }.is_err() {
+                self.pending.store(false, Ordering::Release);
+            }
+        }
+    }
+}
+
+/// The launcher's clock.
+static CLOCK: FrameClock = FrameClock::new("orbit-motion", FRAME_MIN);
 
 /// Asks for frames to be sent to `window` until [`stop`] is called.
 pub fn want_frames(window: HWND) {
-    TARGET.store(window.0 as isize, Ordering::Relaxed);
-    if !WANTED.swap(true, Ordering::AcqRel) {
-        clock().unpark();
-    }
+    let _ = CLOCK.want_frames(window, WM_ORBIT_TICK);
 }
 
 /// No more frames are needed.
 pub fn stop() {
-    WANTED.store(false, Ordering::Release);
+    CLOCK.stop();
 }
 
 /// A tick has been handled, so the next can be sent.
 pub fn tick_done() {
-    PENDING.store(false, Ordering::Release);
-}
-
-fn run_clock() {
-    let mut last = Instant::now();
-    loop {
-        while !WANTED.load(Ordering::Acquire) {
-            std::thread::park();
-        }
-        // The next refresh, or the one after on a screen faster than frames are worth drawing.
-        loop {
-            let before = Instant::now();
-            let flushed = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
-            let now = Instant::now();
-            if now.duration_since(last) >= FRAME_MIN {
-                break;
-            }
-            // Nothing being drawn can make the compositor answer at once. Don't spin on it.
-            if !flushed || now.duration_since(before) < Duration::from_micros(500) {
-                std::thread::sleep(FRAME_MIN.saturating_sub(now.duration_since(last)));
-                break;
-            }
-        }
-        last = Instant::now();
-        if !WANTED.load(Ordering::Acquire) || PENDING.swap(true, Ordering::AcqRel) {
-            continue;
-        }
-        let window = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
-        if unsafe { PostMessageW(Some(window), WM_ORBIT_TICK, WPARAM(0), LPARAM(0)) }.is_err() {
-            PENDING.store(false, Ordering::Release);
-        }
-    }
+    CLOCK.tick_done();
 }
 
 #[cfg(test)]
@@ -390,6 +567,72 @@ mod tests {
         assert_eq!(fade.remaining(start), 1.0);
         assert!(fade.remaining(start + Duration::from_millis(33)) < 0.25, "{}", fade.remaining(start + Duration::from_millis(33)));
         assert_eq!(fade.remaining(start + CROSSFADE), 0.0);
+    }
+
+    /// Rows of 44 pixels.
+    fn rows_apart(from: usize, to: usize) -> i32 {
+        (to as i32 - from as i32) * 44
+    }
+
+    #[test]
+    fn a_scrolled_list_sets_off_from_where_it_was_and_arrives() {
+        let mut slide = Slide::default();
+        let start = Instant::now();
+        assert_eq!(slide.aim(1, 0, rows_apart, start, true, 160.0), 0, "the first sight of a list is where it is");
+        let first = slide.aim(1, 2, rows_apart, start, true, 160.0);
+        assert!(first > 70 && first < 88, "two rows down, it's drawn nearly where it was, and already moving: {first}");
+        let later = slide.aim(1, 2, rows_apart, start + Duration::from_millis(60), true, 160.0);
+        assert!(later > 15 && later < 40, "about two thirds of the way after one ease: {later}");
+        assert!(slide.moving());
+        assert_eq!(slide.aim(1, 2, rows_apart, start + Duration::from_millis(500), true, 160.0), 0);
+        assert!(!slide.moving(), "and then it's there");
+    }
+
+    #[test]
+    fn another_turn_of_the_wheel_bends_a_scroll_rather_than_restarting_it() {
+        let mut slide = Slide::default();
+        let start = Instant::now();
+        slide.aim(1, 0, rows_apart, start, true, 160.0);
+        slide.aim(1, 2, rows_apart, start, true, 160.0);
+        let partway = slide.aim(1, 2, rows_apart, start + Duration::from_millis(30), true, 160.0);
+        let turned = slide.aim(1, 4, rows_apart, start + Duration::from_millis(30), true, 160.0);
+        assert!(turned > partway + 70 && turned < partway + 88, "two more rows are added to what was left: {partway} then {turned}");
+        // And back the other way, past where it started.
+        let back = slide.aim(1, 0, rows_apart, start + Duration::from_millis(30), true, 160.0);
+        assert!(back < 0, "scrolled back up, the list is above its place and comes down: {back}");
+    }
+
+    #[test]
+    fn a_key_or_another_list_puts_a_scroll_where_it_is() {
+        let mut slide = Slide::default();
+        let start = Instant::now();
+        slide.aim(1, 0, rows_apart, start, true, 160.0);
+        slide.aim(1, 2, rows_apart, start, true, 160.0);
+        assert_eq!(slide.aim(1, 3, rows_apart, start, false, 160.0), 0, "a key scrolled it");
+        assert!(!slide.moving());
+        slide.aim(1, 5, rows_apart, start, true, 160.0);
+        assert_eq!(slide.aim(2, 0, rows_apart, start, true, 160.0), 0, "another list");
+        assert!(!slide.moving());
+    }
+
+    #[test]
+    fn the_highlight_stays_with_its_row_or_stays_put() {
+        let start = Instant::now();
+        // The selected row is the same one, 88 pixels higher: the highlight rides up with it.
+        let mut slide = Slide::default();
+        slide.aim(1, 0, rows_apart, start, true, 160.0);
+        assert_eq!(slide.carry(300), 0);
+        let shift = slide.aim(1, 2, rows_apart, start, true, 160.0);
+        assert_eq!(slide.carry(300 - 88), shift, "exactly as far from its place as the rows are");
+        let shift = slide.aim(1, 2, rows_apart, start + Duration::from_millis(40), true, 160.0);
+        assert_eq!(slide.carry(300 - 88), shift, "all the way there");
+        // The selection was on the top row, which scrolled away, so it's on the new top row: the
+        // highlight's place hasn't moved, and nor does it, while the rows go by under it.
+        let mut slide = Slide::default();
+        slide.aim(1, 0, rows_apart, start, true, 160.0);
+        assert_eq!(slide.carry(70), 0);
+        assert!(slide.aim(1, 2, rows_apart, start, true, 160.0) > 0);
+        assert_eq!(slide.carry(70), 0);
     }
 
     #[test]

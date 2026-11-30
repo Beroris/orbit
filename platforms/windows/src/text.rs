@@ -441,6 +441,27 @@ pub fn draw_wrapped(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, rect
     render(engine, buffer, &block, ink, ink, rect.left as f32, rect.top as f32, rect);
 }
 
+/// How tall `text` is when wrapped as `draw_wrapped` wraps it, `width` across.
+pub fn wrapped_height(text: &str, face: &Face, width: i32) -> i32 {
+    let Some(engine) = engine() else { return 0 };
+    if text.is_empty() {
+        return 0;
+    }
+    let units: Vec<u16> = text.encode_utf16().map(|unit| if unit < 0x20 && !matches!(unit, 0x09 | 0x0A | 0x0D) { 0x20 } else { unit }).collect();
+    let Some(block) = layout(engine, &units, face, width.max(1) as f32, 100_000.0) else { return 0 };
+    unsafe {
+        if block.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).is_err() {
+            let _ = block.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        let _ = block.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    if unsafe { block.GetMetrics(&mut metrics) }.is_err() {
+        return 0;
+    }
+    metrics.height.ceil() as i32
+}
+
 /// How an editable block of text shows its selection and caret.
 pub struct EditLook {
     pub selection: Rgb,

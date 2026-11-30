@@ -383,6 +383,9 @@ pub struct App {
     /// The pointer has moved over the launcher since it opened or since the last key, so the row
     /// under it is lit. A row under a still pointer isn't being pointed at.
     pointing: bool,
+    /// What the wheel has turned short of a whole row, for the next turn to add to: a touchpad,
+    /// or a wheel that turns freely, sends a little at a time.
+    wheel_rest: i32,
     /// The row last drawn with the pointer over it.
     pub hovered_row: Option<usize>,
     /// A preview's stand-in for the pointer, which isn't there.
@@ -647,6 +650,15 @@ fn forget_drawing() {
     crate::text::forget_drawn();
     crate::symbols::forget_masks();
     crate::gfx::forget_shadows();
+}
+
+/// How many rows a notch of the wheel scrolls, from how many lines Windows says a notch is.
+fn wheel_rows(visible: usize) -> i32 {
+    let mut lines = 3u32;
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    crate::view::rows_a_notch(lines, visible)
 }
 
 /// Keys or clicks are waiting. They come before another frame, and draw one themselves.
@@ -1006,6 +1018,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let icon_capacity = if settings.low_resource_mode { 16 } else { 64 };
         let settings_animate = settings.launcher.animate;
+        crate::forms::motion::set_allowed(settings_animate);
 
         let extension_data_dir = options.data_dir.clone();
         let mut app = App {
@@ -1094,6 +1107,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             trim_after_ms: options.trim_after_ms,
             pointer_at: POINT { x: i32::MIN, y: i32::MIN },
             pointing: false,
+            wheel_rest: 0,
             hovered_row: None,
             preview_hover: None,
             footer_buttons: Vec::new(),
@@ -1332,11 +1346,22 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let delta = (wparam.0 >> 16) as i16 as i32;
-                let lines = if self.view.grid.is_some() { 1 } else { 2 };
-                self.view.scroll_by(if delta > 0 { -lines } else { lines });
-                // Scrolling is using the mouse, so what comes under the pointer is lit.
-                self.start_pointing();
-                self.redraw();
+                // A notch of the wheel is 120, and scrolls a couple of rows, or a line of tiles.
+                // A touchpad, or a wheel that turns freely, sends less at a time, and it adds up.
+                let a_notch = wheel_rows(self.view.visible_rows).min(if self.view.grid.is_some() { 1 } else { i32::MAX });
+                if (self.wheel_rest > 0) != (delta > 0) {
+                    self.wheel_rest = 0;
+                }
+                let turned = self.wheel_rest + delta * a_notch;
+                let rows = turned / 120;
+                self.wheel_rest = turned - rows * 120;
+                if rows != 0 {
+                    // The list is there at once, and its picture glides after it: see `motion::Slide`.
+                    self.view.scroll_by(-rows);
+                    // Scrolling is using the mouse, so what comes under the pointer is lit.
+                    self.start_pointing();
+                    self.redraw();
+                }
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
@@ -1957,6 +1982,8 @@ impl App {
     fn refresh_theme(&mut self) {
         // Windows' animation effects come and go with the same messages as its colours.
         self.motion_on = self.settings.launcher.animate && crate::motion::windows_animates();
+        // Orbit's forms follow the same switch, from the start.
+        crate::forms::motion::set_allowed(self.settings.launcher.animate);
         let theme = ui::resolve_theme(self.settings.appearance);
         let changed = theme != self.theme;
         self.theme = theme;
@@ -2336,6 +2363,11 @@ impl App {
             "select" => {
                 let to = (self.view.selected + 3).min(self.view.rows.len().saturating_sub(1));
                 self.view.select(to);
+            }
+            // Two rows further down, as a notch of the wheel scrolls it.
+            "wheel" => {
+                self.keyed = false;
+                self.view.scroll_by(2);
             }
             "menu" => self.open_action_menu(),
             "menu-close" => self.close_menu(),
@@ -4165,7 +4197,8 @@ impl App {
             Some(grid) => ui::grid_row_at(grid, self.view.scroll, x, y, width, self.dpi),
             // The clipboard's preview is beside its list, not part of a row.
             None if ui::is_split(&self.view.scope, &self.view.rows) && x >= ui::split_x(self.dpi) => None,
-            None => ui::row_at(y, self.dpi, &self.view.rows, self.view.scroll, self.view.visible_rows),
+            // As it's drawn, which for a moment after the wheel turns isn't yet where it's scrolled to.
+            None => ui::row_drawn_at(y, self.dpi, &self.view.rows, self.view.scroll, self.view.visible_rows, self.motion.scroll.shift()),
         }
     }
 

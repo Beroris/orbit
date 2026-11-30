@@ -80,7 +80,7 @@ const MENU_RISE_DIP: i32 = 10;
 const POPOVER_TITLE: i32 = 26;
 const POPOVER_SEARCH: i32 = 42;
 const POPOVER_GAP: i32 = 8;
-const POPOVER_DARK: Rgb = Rgb(44, 44, 49);
+const POPOVER_DARK: Rgb = Rgb(33, 33, 33);
 const POPOVER_LIGHT: Rgb = Rgb(253, 253, 254);
 const ALPHA_POPOVER_RIM: u8 = 30;
 /// The longest a menu gets before it scrolls.
@@ -121,15 +121,16 @@ const EMOJI_CACHE_MAX: usize = 240;
 /// may be borrowed.
 pub static POPOVER_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// The launcher's sheet. Lighter than the page behind it, so it stands off even a black window.
-const SURFACE_DARK: Rgb = Rgb(32, 32, 36);
+/// The launcher's sheet. In the dark it's close to black, like Orbit's own windows, and its edge
+/// and its shadow are what stand it off a dark window behind it.
+const SURFACE_DARK: Rgb = Rgb(20, 20, 20);
 const SURFACE_LIGHT: Rgb = Rgb(246, 246, 248);
 /// How much of that sheet covers the blurred desktop behind it. Enough to keep text readable over
 /// anything, and little enough that the desktop's colours still come through.
-const GLASS_ALPHA_DARK: u8 = 214;
+const GLASS_ALPHA_DARK: u8 = 224;
 const GLASS_ALPHA_LIGHT: u8 = 224;
 /// The colour Windows mixes into its blur, as 0xAABBGGRR.
-const BLUR_TINT_DARK: u32 = 0x6030_2C2C;
+const BLUR_TINT_DARK: u32 = 0x601A_1A1A;
 const BLUR_TINT_LIGHT: u32 = 0x60F8_F6F6;
 // Layers over the glass, as how much of the overlay colour shows through.
 const ALPHA_DIVIDER: u8 = 20;
@@ -145,8 +146,18 @@ const ALPHA_TILE: u8 = 14;
 const ALPHA_CELL_RIM: u8 = 60;
 const ALPHA_PILL: u8 = 12;
 const ALPHA_PILL_RIM: u8 = 16;
-const ALPHA_SHEEN: u8 = 8;
+const ALPHA_SHEEN: u8 = 4;
 const ALPHA_EDGE: u8 = 26;
+/// How far a row's title sits back towards the grey of the words beside it while the row is at
+/// rest, so that the one under the pointer and the selected one can step forward.
+const REST_STEP: f32 = 0.2;
+/// How far the words beside a title come up towards it on a row that has stepped forward.
+const LIT_STEP: f32 = 0.45;
+/// Where a list on its way somewhere stops showing the rows going up under the search box: gone
+/// above the first, whole below the second. The second is where the first section's title starts,
+/// so nothing that's at rest is ever faded.
+const LIST_FADE_FROM: i32 = INPUT_HEIGHT - 20;
+const LIST_FADE_TO: i32 = INPUT_HEIGHT + PADDING - FIRST_HEADER_LIFT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -184,23 +195,24 @@ pub struct Theme {
 const FALLBACK_ACCENT_DARK: Rgb = Rgb(96, 205, 255);
 const FALLBACK_ACCENT_LIGHT: Rgb = Rgb(0, 95, 184);
 
+/// The dark greys are pure ones, with no colour of their own: red, green and blue the same.
 const DARK: Theme = Theme {
-    background: Rgb(19, 19, 21),
-    text: Rgb(240, 240, 242),
-    secondary: Rgb(160, 160, 168),
-    tertiary: Rgb(122, 122, 130),
-    selection: Rgb(44, 44, 49),
+    background: Rgb(19, 19, 19),
+    text: Rgb(240, 240, 240),
+    secondary: Rgb(161, 161, 161),
+    tertiary: Rgb(123, 123, 123),
+    selection: Rgb(44, 44, 44),
     selection_text: Rgb(255, 255, 255),
-    divider: Rgb(44, 44, 49),
-    edge: Rgb(74, 74, 80),
+    divider: Rgb(44, 44, 44),
+    edge: Rgb(74, 74, 74),
     accent: FALLBACK_ACCENT_DARK,
-    footer: Rgb(15, 15, 17),
+    footer: Rgb(15, 15, 15),
     on_accent: Rgb(0, 0, 0),
-    keycap: Rgb(46, 46, 51),
-    keycap_on_selection: Rgb(64, 64, 70),
-    field: Rgb(35, 35, 39),
-    sidebar: Rgb(14, 14, 16),
-    card: Rgb(25, 25, 28),
+    keycap: Rgb(46, 46, 46),
+    keycap_on_selection: Rgb(64, 64, 64),
+    field: Rgb(35, 35, 35),
+    sidebar: Rgb(14, 14, 14),
+    card: Rgb(25, 25, 25),
     danger: Rgb(248, 113, 113),
     overlay: Rgb(255, 255, 255),
     high_contrast: false,
@@ -690,9 +702,60 @@ fn rows_down_to(rows: &[Row], scroll: usize, dpi: u32, bottom: i32) -> Vec<(usiz
     out
 }
 
+/// How far apart two scroll positions are, in pixels: how far up the list moves in going from
+/// one to the other, and less than nothing for going back.
+pub fn rows_span(rows: &[Row], from: usize, to: usize, dpi: u32) -> i32 {
+    let (first, last) = (from.min(to).min(rows.len()), from.max(to).min(rows.len()));
+    let apart: i32 = (first..last).map(|at| scale(row_height_dip(rows, at), dpi)).sum();
+    if to >= from { apart } else { -apart }
+}
+
+/// [`rows_down_to`] for a list drawn `shift` pixels below where it's scrolled to, on its way
+/// there: the same rows, moved, and above them the ones still on their way out under the search
+/// box. Nothing that has wholly gone under it.
+fn rows_in_motion(rows: &[Row], scroll: usize, dpi: u32, bottom: i32, shift: i32) -> Vec<(usize, i32, i32)> {
+    if shift == 0 {
+        return rows_down_to(rows, scroll, dpi, bottom);
+    }
+    let gone = scale(LIST_FADE_FROM, dpi);
+    let mut first = scroll.min(rows.len());
+    let mut top = scale(INPUT_HEIGHT + PADDING, dpi) + shift;
+    while first > 0 && top > gone {
+        first -= 1;
+        top -= scale(row_height_dip(rows, first), dpi);
+    }
+    let mut out = Vec::with_capacity(20);
+    for index in first..rows.len() {
+        let height = scale(row_height_dip(rows, index), dpi);
+        if top + height > bottom {
+            break;
+        }
+        if top + height > gone {
+            out.push((index, top, height));
+        }
+        top += height;
+    }
+    // A title with no room for anything under it says nothing.
+    if out.last().is_some_and(|&(index, _, _)| rows[index].is_header()) {
+        out.pop();
+    }
+    out
+}
+
 /// Which row is under a client-area y, if any. Section titles don't count.
+#[cfg(test)]
 pub fn row_at(y: i32, dpi: u32, rows: &[Row], scroll: usize, visible_rows: usize) -> Option<usize> {
-    row_layout(rows, scroll, dpi, visible_rows)
+    row_drawn_at(y, dpi, rows, scroll, visible_rows, 0)
+}
+
+/// The same for a list drawn `shift` pixels below where it's scrolled to, on its way there: the
+/// row that's under the pointer in the picture, which is the one a click is meant for.
+pub fn row_drawn_at(y: i32, dpi: u32, rows: &[Row], scroll: usize, visible_rows: usize, shift: i32) -> Option<usize> {
+    let list_top = scale(INPUT_HEIGHT + PADDING, dpi);
+    if y < list_top {
+        return None;
+    }
+    rows_in_motion(rows, scroll, dpi, list_top + scale(ROW_HEIGHT, dpi) * visible_rows as i32, shift)
         .into_iter()
         .find(|&(index, top, height)| y >= top && y < top + height && !rows[index].is_header())
         .map(|(index, _, _)| index)
@@ -1080,6 +1143,10 @@ struct Paint<'a> {
     divider: (Rgb, u8),
     cap_rim: Option<(Rgb, u8)>,
     thin: i32,
+    /// A row's title while the row is at rest. See [`REST_STEP`].
+    rest: Rgb,
+    /// The words beside a title, on a row that has stepped forward. See [`LIT_STEP`].
+    lit_soft: Rgb,
 }
 
 
@@ -1095,6 +1162,9 @@ struct ListState<'a> {
     highlight: Option<RECT>,
     /// The row the pointer is over.
     hover: Option<usize>,
+    /// How far below where it's scrolled to the list is drawn, in pixels, while it's on its way
+    /// there after a turn of the wheel. Nothing, once it has arrived.
+    shift: i32,
 }
 
 /// Draws the current state into the frame. Allocates what was shed while the launcher was hidden.
@@ -1166,6 +1236,16 @@ pub fn render(app: &mut App) {
         None => app.placeholder_text(),
     };
     let glass = app.glass;
+    // The wheel scrolls the list at once, and the picture follows it there: this is how far it
+    // still has to go. Only for the list itself. A menu's rows and the tiles step as they did.
+    let list_shift = if app.menu.is_none() && app.view.grid.is_none() {
+        let key = motion::key((page, &field.text, app.view.rows.len(), width));
+        let least = scale(motion::SCROLL_LEAST_DIP, dpi) as f32;
+        app.motion.scroll.aim(key, app.view.scroll, |from, to| rows_span(&app.view.rows, from, to, dpi), now, animate, least)
+    } else {
+        app.motion.scroll.reset();
+        0
+    };
     // The row under the pointer, in the menu if one is open, else in the list.
     let hover = app.pointed_row();
     app.hovered_row = hover;
@@ -1198,6 +1278,9 @@ pub fn render(app: &mut App) {
             divider: layer(theme.divider, ALPHA_DIVIDER),
             cap_rim: (!hc).then_some((theme.overlay, ALPHA_CAP_RIM)),
             thin: hairline(dpi),
+            // In high contrast each colour means what Windows says it means, so nothing is mixed.
+            rest: if hc { theme.text } else { theme.text.mix(theme.secondary, REST_STEP) },
+            lit_soft: if hc { theme.secondary } else { theme.secondary.mix(theme.text, LIT_STEP) },
         };
         let thin = paint.thin;
         let mut spots = Spots { prior: std::mem::take(&mut app.text_spots), now: Vec::new() };
@@ -1276,6 +1359,7 @@ pub fn render(app: &mut App) {
                 grid: menu.behind.grid.as_ref(),
                 highlight: None,
                 hover: None,
+                shift: 0,
             },
             None => ListState {
                 rows: &app.view.rows,
@@ -1286,6 +1370,7 @@ pub fn render(app: &mut App) {
                 grid: app.view.grid.as_ref(),
                 highlight: None,
                 hover,
+                shift: list_shift,
             },
         };
         let form = match (&app.menu, &app.form) {
@@ -1339,20 +1424,34 @@ pub fn render(app: &mut App) {
                 // The list carries on under the footer and fades out there, rather than stopping
                 // short with an empty band. Only when there's more below what can be chosen.
                 let laid = row_layout(list.rows, list.scroll, dpi, visible as usize);
-                let fade = laid.last().and_then(|&(index, top, row_h)| FooterFade::new(top + row_h, height, index + 1 < list.rows.len()));
+                // A list on its way somewhere runs on under the footer too, even at its end.
+                let more = |index: usize| index + 1 < list.rows.len() || list.shift != 0;
+                let fade = laid.last().and_then(|&(index, top, row_h)| FooterFade::new(top + row_h, height, more(index)));
                 let saved = fade.as_ref().map(|fade| buffer.save_rows(fade.from, height));
+                // And its rows going up under the search box fade out there, over what's drawn.
+                let (gone, whole) = (scale(LIST_FADE_FROM, dpi), scale(LIST_FADE_TO, dpi));
+                let above = (list.shift != 0).then(|| buffer.save_rows(0, whole));
                 // Past the bottom too, so a title near it keeps the row under it, faint as that is.
                 let reach = fade.as_ref().map_or(height, |_| height + scale(ROW_HEIGHT, dpi) * 2);
                 let split = is_split(list.scope, list.rows);
                 let list_width = if split { split_x(dpi) } else { width };
                 let target = selection_rect(&list, list_width, reach, dpi);
-                list.highlight = target.map(|target| app.motion.selection.aim(glide, target, now, animate).to_rect());
+                list.highlight = target.map(|target| {
+                    let rect = app.motion.selection.aim(glide, target, now, animate).to_rect();
+                    // After a turn of the wheel it carries on from where it was, as the rows do.
+                    let lift = app.motion.scroll.carry(rect.top);
+                    RECT { top: rect.top + lift, bottom: rect.bottom + lift, ..rect }
+                });
                 if target.is_none() {
                     app.motion.selection.reset();
+                    app.motion.scroll.carry_nothing();
                 }
                 draw_list(buffer, &paint, &list, list_width, visible, reach, &app.icons, split);
                 if let (Some(fade), Some(saved)) = (fade, saved) {
                     buffer.fade_back(fade.from, &saved, fade.from, fade.to);
+                }
+                if let Some(above) = above {
+                    buffer.fade_back_up(0, &above, gone, whole);
                 }
                 if split {
                     draw_side_panel(buffer, &paint, app.clip_preview.as_deref(), width, height);
@@ -1496,14 +1595,16 @@ fn page_key(scope: &Scope) -> u64 {
     }
 }
 
-/// Where the selected row's highlight goes in a list `width` wide, if it's one that has one.
+/// Where the selected row's highlight belongs in a list `width` wide, if it's one that has one:
+/// on its row where the list is scrolled to, wherever the list is drawn just now.
 fn selection_rect(list: &ListState, width: i32, reach: i32, dpi: u32) -> Option<RECT> {
-    row_rect(list, list.selected, width, reach, dpi)
+    row_rect(list, list.selected, width, reach, dpi, 0)
 }
 
-/// Where a row of a list `width` wide is lit, if it's one that can be.
-fn row_rect(list: &ListState, at: usize, width: i32, reach: i32, dpi: u32) -> Option<RECT> {
-    let (index, y, row_h) = rows_down_to(list.rows, list.scroll, dpi, reach).into_iter().find(|&(index, _, _)| index == at)?;
+/// Where a row of a list `width` wide is lit, if it's one that can be, with the list drawn
+/// `shift` pixels below where it's scrolled to.
+fn row_rect(list: &ListState, at: usize, width: i32, reach: i32, dpi: u32, shift: i32) -> Option<RECT> {
+    let (index, y, row_h) = rows_in_motion(list.rows, list.scroll, dpi, reach, shift).into_iter().find(|&(index, _, _)| index == at)?;
     let row = list.rows.get(index)?;
     if row.is_header() || (index == 0 && is_answer_card(list.rows)) {
         return None;
@@ -1842,7 +1943,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
     let can_mark = list.scope.can_filter() && !list.query.trim().is_empty();
 
     // Under it all, the row the pointer is over, unless that's the selected one.
-    if let Some(rect) = list.hover.filter(|&at| at != list.selected).and_then(|at| row_rect(list, at, width, reach, dpi)) {
+    if let Some(rect) = list.hover.filter(|&at| at != list.selected).and_then(|at| row_rect(list, at, width, reach, dpi, list.shift)) {
         draw_hover(buffer, paint, rect, row_radius);
     }
     // The highlight goes down first, wherever it's got to on its way to the selected row.
@@ -1856,7 +1957,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
         }
     }
 
-    for (index, y, row_h) in rows_down_to(list.rows, list.scroll, dpi, reach) {
+    for (index, y, row_h) in rows_in_motion(list.rows, list.scroll, dpi, reach, list.shift) {
         let row = &list.rows[index];
         if row.is_header() {
             let top = if index == 0 { y - scale(FIRST_HEADER_LIFT, dpi) } else { y + scale(HEADER_SPACE, dpi) };
@@ -1869,6 +1970,9 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
             continue;
         }
         let selected = index == list.selected;
+        // The row under the pointer steps forward as the selected one does: its words brighten.
+        // Not in high contrast, where each colour means what Windows says it means.
+        let lit = selected || (!hc && list.hover == Some(index));
         if selected && list.highlight.is_none() {
             buffer.fill_round_rect_alpha(row_x, y, row_width, row_h, row_radius, paint.selection.0, paint.selection.1);
             if hc {
@@ -1877,7 +1981,8 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
                 buffer.fill_round_rect(row_x + scale(3, dpi), y + (row_h - bar) / 2, scale(3, dpi), bar, scale(2, dpi) as f32, theme.accent);
             }
         }
-        let title_color = if selected { theme.selection_text } else { theme.text };
+        let title_color = if lit { theme.selection_text } else { paint.rest };
+        let soft = if lit { paint.lit_soft } else { theme.secondary };
         let icon_y = y + (row_h - icon_size) / 2;
         // A website icon that isn't there, or isn't yet, is drawn as any link is.
         let icon = match row.icon {
@@ -1923,7 +2028,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
                 if tiles {
                     draw_tile(buffer, paint, glyph, glyph_x, icon_y, icon_size, selected);
                 } else {
-                    let color = if row.accent { theme.accent } else if selected { theme.text } else { theme.secondary };
+                    let color = if row.accent { theme.accent } else if lit { theme.text } else { theme.secondary };
                     text::draw(buffer, &glyph.to_string(), &fonts.icon_row, color, rect, Align::Center);
                 }
             }
@@ -1946,7 +2051,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
             text_x
         } else {
             let width = text::width(number, &fonts.small);
-            text::draw(buffer, number, &fonts.small, theme.secondary, RECT { left: text_x, top: y, right: text_x + width, bottom: y + row_h }, Align::Left);
+            text::draw(buffer, number, &fonts.small, soft, RECT { left: text_x, top: y, right: text_x + width, bottom: y + row_h }, Align::Left);
             text_x + width + scale(NUMBER_GAP_DIP, dpi)
         };
 
@@ -1988,11 +2093,11 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
         if !row.subtitle.is_empty() && !compact {
             let subtitle_x = title_right + scale(10, dpi);
             if subtitle_x + scale(24, dpi) < text_right {
-                text::draw(buffer, &row.subtitle, &fonts.small, theme.secondary, RECT { left: subtitle_x, top: y, right: text_right, bottom: y + row_h }, Align::Left);
+                text::draw(buffer, &row.subtitle, &fonts.small, soft, RECT { left: subtitle_x, top: y, right: text_right, bottom: y + row_h }, Align::Left);
             }
         }
         if kind_width > 0 {
-            let ink = if selected { theme.secondary } else { theme.tertiary };
+            let ink = if lit { theme.secondary } else { theme.tertiary };
             text::draw(buffer, kind_text, &fonts.hint, ink, RECT { left: right_edge - kind_width, top: y, right: right_edge, bottom: y + row_h }, Align::Right);
         }
     }
@@ -2002,7 +2107,10 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
     if total > visible as usize {
         let track_height = visible * row_height;
         let thumb_height = (track_height as i64 * visible as i64 / total as i64).max(scale(16, dpi) as i64) as i32;
-        let thumb_y = list_top + ((track_height - thumb_height) as i64 * list.scroll as i64 / (total - visible as usize) as i64) as i32;
+        // It goes with the list: a row's height of the list is a row's share of its travel.
+        let rows_to_go = list.shift as f32 / row_height.max(1) as f32;
+        let along = ((list.scroll as f32 - rows_to_go) / (total - visible as usize) as f32).clamp(0.0, 1.0);
+        let thumb_y = list_top + ((track_height - thumb_height) as f32 * along).round() as i32;
         buffer.fill_round_rect_alpha(width - scale(6, dpi), thumb_y, scale(3, dpi), thumb_height, scale(2, dpi) as f32, paint.pressed.0, paint.pressed.1);
     }
 }
@@ -2233,7 +2341,7 @@ fn draw_colour(buffer: &mut Backbuffer, paint: &Paint, colour: orbit_core::colou
     buffer.shadow_round_rect(left, top + px(2), right - left, swatch_h, radius, px(10) as f32, Rgb(0, 0, 0), if paint.dark { 90 } else { 40 });
     buffer.fill_round_rect(left, top, right - left, swatch_h, radius, swatch);
     buffer.stroke_round_rect_alpha(left, top, right - left, swatch_h, radius, paint.thin as f32, theme.text, 30);
-    let on = if colour.is_light() { Rgb(20, 20, 24) } else { Rgb(255, 255, 255) };
+    let on = if colour.is_light() { Rgb(20, 20, 20) } else { Rgb(255, 255, 255) };
     let label = RECT { left: left + px(24), top: top + swatch_h - px(64), right: right - px(24), bottom: top + swatch_h - px(20) };
     text::draw(buffer, &colour.hex(), &fonts.answer, on, label, Align::Left);
 
@@ -2958,11 +3066,13 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
         let row = &view.rows[index];
         let y = at.list_top + slot as i32 * at.row_height;
         let selected = index == view.selected;
+        // As in the list: the row under the pointer steps forward as the selected one does.
+        let lit = selected || (!hc && hover == Some(index));
         if selected && highlight.is_none() {
             buffer.fill_round_rect_alpha(row_x, y, row_width, at.row_height, row_radius, paint.selection.0, paint.selection.1);
         }
         let danger = matches!(row.icon, RowIcon::Glyph(GLYPH_DELETE));
-        let ink = if danger { theme.danger } else if selected { theme.selection_text } else { theme.text };
+        let ink = if danger { theme.danger } else if lit { theme.selection_text } else { paint.rest };
         let glyph_x = row_x + scale(8, dpi);
         if let RowIcon::App(hash) = row.icon {
             let size = scale(POPOVER_ICON_DIP, dpi);
@@ -2972,7 +3082,7 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
         }
         let symbol = match row.icon {
             RowIcon::Glyph(glyph) => {
-                Some((glyph, if danger { theme.danger } else if row.accent { theme.accent } else if selected { theme.text } else { theme.secondary }))
+                Some((glyph, if danger { theme.danger } else if row.accent { theme.accent } else if lit { theme.text } else { theme.secondary }))
             }
             RowIcon::Tinted(glyph, tone) if !hc => Some((glyph, crate::rows::coloured_symbol(crate::rows::tone_colors(tone), paint.dark))),
             RowIcon::Tinted(glyph, _) => Some((glyph, if selected { theme.text } else { theme.secondary })),
@@ -2995,7 +3105,7 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
         text::draw(buffer, &row.title, &fonts.small, ink, RECT { left: text_x, top: y, right: title_right, bottom: y + at.row_height }, Align::Left);
         if !row.subtitle.is_empty() && title_right + scale(40, dpi) < text_right {
             let rect = RECT { left: title_right + scale(8, dpi), top: y, right: text_right, bottom: y + at.row_height };
-            text::draw(buffer, &row.subtitle, &fonts.hint, theme.tertiary, rect, Align::Left);
+            text::draw(buffer, &row.subtitle, &fonts.hint, if lit { theme.secondary } else { theme.tertiary }, rect, Align::Left);
         }
     }
     if view.rows.len() > shown {
@@ -3102,6 +3212,54 @@ mod tests {
         assert_eq!(row_at(top + FIRST_HEADER_HEIGHT, 96, &rows, 0, 8), Some(1));
         assert_eq!(row_at(top + FIRST_HEADER_HEIGHT + ROW_HEIGHT, 96, &rows, 0, 8), None, "on the second title");
         assert_eq!(row_at(top + FIRST_HEADER_HEIGHT + HEADER_HEIGHT + ROW_HEIGHT, 96, &rows, 0, 8), Some(3));
+    }
+
+    #[test]
+    fn a_list_on_its_way_is_the_same_list_moved() {
+        let top = INPUT_HEIGHT + PADDING;
+        let bottom = top + ROW_HEIGHT * 8;
+        let rows = plain(20);
+        assert_eq!(rows_in_motion(&rows, 4, 96, bottom, 0), rows_down_to(&rows, 4, 96, bottom), "at rest, it's the list");
+        assert_eq!(rows_span(&rows, 2, 4, 96), ROW_HEIGHT * 2);
+        assert_eq!(rows_span(&rows, 4, 2, 96), -ROW_HEIGHT * 2, "and back");
+        assert_eq!(rows_span(&rows, 4, 4, 96), 0);
+        // Scrolled two rows down a moment ago, and still a row and a half short of there: the row
+        // that was at the top is half gone under the search box, and the new top row is on its way up.
+        let shift = ROW_HEIGHT * 3 / 2;
+        let moving = rows_in_motion(&rows, 4, 96, bottom, shift);
+        let at = |index: usize| moving.iter().find(|row| row.0 == index).copied();
+        assert_eq!(at(2), Some((2, top - ROW_HEIGHT / 2, ROW_HEIGHT)), "the old top row, on its way out");
+        assert_eq!(at(4), Some((4, top + shift, ROW_HEIGHT)), "the new one, that far below its place");
+        assert!(moving[0].1 + moving[0].2 > LIST_FADE_FROM, "and nothing that's wholly gone under the search box");
+        assert!(moving.windows(2).all(|pair| pair[0].1 + pair[0].2 == pair[1].1), "with no gaps between rows");
+        assert!(moving.iter().all(|row| row.1 + row.2 <= bottom));
+        // Scrolled back up: the list is above its place, and what has wholly gone isn't drawn.
+        let back = rows_in_motion(&rows, 2, 96, bottom, -ROW_HEIGHT * 2);
+        assert_eq!(back[0].0, 3, "row 2 is wholly under the search box");
+        assert_eq!(back[1], (4, top, ROW_HEIGHT));
+        // A click goes to the row that's drawn under it.
+        assert_eq!(row_drawn_at(top + 2, 96, &rows, 4, 8, shift), Some(2));
+        assert_eq!(row_drawn_at(top + shift + 2, 96, &rows, 4, 8, shift), Some(4));
+        assert_eq!(row_drawn_at(top + 2, 96, &rows, 4, 8, 0), Some(4), "and once it's arrived, to that one");
+        assert_eq!(row_drawn_at(top - 2, 96, &rows, 4, 8, shift), None, "never to one under the search box");
+    }
+
+    #[test]
+    fn a_section_title_is_as_far_to_scroll_past_as_it_is_tall() {
+        let mut rows = plain(6);
+        rows.insert(0, Row::header("Favourites"));
+        rows.insert(3, Row::header("Suggestions"));
+        assert_eq!(rows_span(&rows, 0, 2, 96), FIRST_HEADER_HEIGHT + ROW_HEIGHT);
+        assert_eq!(rows_span(&rows, 2, 4, 96), ROW_HEIGHT + HEADER_HEIGHT);
+        assert_eq!(rows_span(&rows, 0, 2, 192), (FIRST_HEADER_HEIGHT + ROW_HEIGHT) * 2, "in pixels, at any scale");
+        assert_eq!(rows_span(&rows, 0, 99, 96), FIRST_HEADER_HEIGHT + HEADER_HEIGHT + ROW_HEIGHT * 6, "no further than the list goes");
+    }
+
+    #[test]
+    fn nothing_at_rest_is_in_the_fade_under_the_search_box() {
+        // The first section's title is the highest thing a list at rest draws.
+        assert_eq!(LIST_FADE_TO, INPUT_HEIGHT + PADDING - FIRST_HEADER_LIFT);
+        assert!(LIST_FADE_FROM < LIST_FADE_TO);
     }
 
     #[test]

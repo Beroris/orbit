@@ -41,6 +41,24 @@ pub struct SettingsPreview {
     pub empty_snippets: bool,
     pub arm_delete: bool,
     pub selfcheck: Option<PathBuf>,
+    pub unseen: bool,
+    pub bench: Option<PathBuf>,
+    /// The scale to draw at, as a percentage, instead of the screen's own. 0 leaves it alone.
+    pub scale: u32,
+}
+
+/// Moves this thread to a desktop of its own, made for it and never shown. A form there is as
+/// real as on the one in use: it paints, moves and holds the focus. But nothing appears on the
+/// screen, and nothing it does can reach the keyboard or the windows of whoever's at the PC.
+fn go_unseen() -> bool {
+    use windows::Win32::System::StationsAndDesktops::{CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop};
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    unsafe {
+        // One of its own for each run, so two at once can't take the focus from each other.
+        let name = crate::util::wide(&format!("OrbitUnseen{}", std::process::id()));
+        let Ok(desktop) = CreateDesktopW(windows::core::PCWSTR(name.as_ptr()), None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL, None) else { return false };
+        SetThreadDesktop(desktop).is_ok()
+    }
 }
 
 fn stand_in_snippets() -> Vec<DataRow> {
@@ -94,8 +112,16 @@ fn settle(milliseconds: u64) {
         }    }
 }
 
+/// Saves a picture of a window as it shows now, for looking at what the checks compared.
+#[cfg(debug_assertions)]
+pub(crate) fn save_shot(hwnd: HWND, path: &std::path::Path) {
+    if let Some((width, height, pixels)) = capture(hwnd) {
+        let _ = std::fs::write(path, encode_png(width as u32, height as u32, &pixels));
+    }
+}
+
 /// The whole window, title bar included, as top-down BGRA rows.
-fn capture(hwnd: HWND) -> Option<(i32, i32, Vec<u8>)> {
+pub(crate) fn capture(hwnd: HWND) -> Option<(i32, i32, Vec<u8>)> {
     unsafe {
         let mut rect = RECT::default();
         GetWindowRect(hwnd, &mut rect).ok()?;
@@ -220,6 +246,19 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
     // Never the real data folder. It must be named, and it's only read.
     let Some(dir) = dir else { return 2 };
     forms::set_preview(true);
+    if preview.unseen || preview.bench.is_some() {
+        // Never on the desktop in use instead: a form that shows and takes the focus belongs
+        // only where nobody is.
+        if !go_unseen() {
+            return 8;
+        }
+        forms::set_unseen(true);
+        // Only a timing run moves: what the checks look at is where things end up.
+        forms::set_preview_moves(preview.bench.is_some());
+    }
+    if preview.scale > 0 {
+        forms::set_preview_dpi(96 * preview.scale.clamp(100, 400) / 100);
+    }
     let Some(mut settings) = load(&dir) else { return 7 };
     if let Some(theme) = preview.theme {
         settings.appearance = theme;
@@ -329,6 +368,10 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
         crate::link_form::preview_submit();
     }
     settle(250);
+    if let Some(path) = &preview.bench {
+        let lines = crate::settings_win::preview_bench();
+        let _ = std::fs::write(path, lines.join("\n") + "\n");
+    }
     #[cfg(debug_assertions)]
     if let Some(path) = &preview.selfcheck {
         let lines = crate::settings_win::preview_selfcheck();

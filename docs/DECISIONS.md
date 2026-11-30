@@ -466,6 +466,8 @@ A click on the alias opens a box over it: Enter keeps it, Esc puts it back, and 
 
 **Why.** The owner asked for a search in Settings, in the top left, opened with Ctrl+F or /. Settings has ten pages, and many settings are found more easily by a word than by guessing the page.
 
+**Changed (2026-11-30).** Settings has no title now, so the box is the first thing in the page list, and what it finds is shown with plain symbols instead of coloured squares. See "Settings is quiet".
+
 ## What comes with Orbit is extensions too
 
 **Decision.** Everything, 1Password, Ente Auth, Weather, Speed Test, GitHub and AI Usage (since removed, below) are listed on the Extensions page with any from folders, each with a switch, in place of the old Integrations page and the General page's weather switch. Turning one off removes its commands from the catalog, keyword jumps and Settings' Search page, and stops anything of it that runs. GitHub and AI Usage are off until turned on. Their ids are reserved, so a folder extension can't take one. GitHub and AI Usage answer in Orbit's own process, on a thread, with the same items, actions and messages a folder extension sends, so the launcher draws and handles them the same way. Items may carry up to three meters, which AI Usage uses. Every command, built in or from a folder, can have an alias and a hotkey. For a command that opens a list, and Everything, the alias is its keyword, set on the Extensions page, the Search page or with Set alias in the launcher.
@@ -581,3 +583,35 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner asked for it. With the pointer in the middle of the screen, opening Orbit chose whatever row came up under it, so Enter didn't run the top result.
 
 **Not done.** The macOS host still selects the row under the pointer when it moves.
+
+## Settings is quiet
+
+**Decision.** Settings is drawn flat. A group of settings is rows on the page with a hairline between them and a line under its heading, not a raised card. Buttons are outlined, and a dangerous one only has red words. A drop-down is its value and a chevron until the pointer or the keyboard is on it. A page starts with its name and one line about it, with no badge. The page list has plain symbols and group names (Keyboard, Your things, Manage), no title, and the search box above it. In the dark the page is close to black and the list a step darker; in the light the page is white. Its words are drawn with DirectWrite, as the launcher's are. The forms for snippets and links, and Setup, keep the raised look.
+
+**Why.** The owner found Settings ugly beside the launcher, the feel of it more than the layout, and asked for something like Notion, Linear and Raycast.
+
+## Settings moves at the screen's refresh rate
+
+**Decision.** In Settings a hover, a focus ring and a field's outline fade. A switch's knob, the theme picker's chosen part and the page list's highlight slide. One page fades into the next over 100 ms, and the wheel glides a long page instead of stepping it. All of it is drawn once for each refresh of the screen, from the same kind of frame clock as the launcher's, and what moves is drawn between pixels so that a slow move doesn't step. Keys still act at once: a key held in the page list moves the highlight straight away, and the page is built when the key is let go. A press anywhere outside the search box leaves it. The Animations switch and Windows' animation effects turn the motion off, and then a page still changes in one piece.
+
+**Why.** The owner asked for subtle animations, and then found the first attempt not smooth enough. Measuring found why: timers that tick about 64 times a second on a 300 Hz screen, moves in whole pixels, and a page change that painted piece by piece.
+
+**Measured** (2026-11-30, 2560x1440 at 300 Hz, on a hidden desktop with the display on): frames 3.3 ms apart in fades, glides and held keys, each about 0.7 ms to draw; a page change holds the window for up to 8 ms, twice, under the fade.
+
+**Not decided.** While one page fades into the next, both pages' words show at once for about 30 ms. Fading only the new page in, or swapping at once, are the other ways.
+
+## The wheel glides the launcher's list
+
+**Decision.** Turning the wheel over the launcher scrolls its list at once and the picture glides there over about 60 ms, with the rows leaving the top fading under the search box. The highlight carries on from where it was drawn, so it stays put when the scroll pushes the selection onto the next row. Small turns add up, so a touchpad or a free-spinning wheel scrolls as far as it was turned, and a notch moves as many rows as Windows' own setting for the wheel asks for (three lines is two rows). Keys still scroll at once. A row's title rests a little back from white and comes forward under the pointer and when it's selected, and the words beside it come forward with it. The launcher's frames now come at the screen's refresh rate too.
+
+**Why.** The owner asked for scrolling and for words that brighten under the pointer. Before, every message from the wheel moved two rows whatever its size, with no motion.
+
+**Not done.** The emoji grid and the menus still scroll in steps, and the thin scrollbar can't be dragged. A real wheel hasn't been tried on a real screen yet, only unit tests and off-screen frames.
+
+## Dark greys are pure greys
+
+**Decision.** Every grey the dark theme draws has its red, green and blue the same: the launcher's sheet (#141414) and its menus, the Settings page (#131313) and its list, and their lines, selections, keycaps and grey words. The sheet and the page are also darker than they were.
+
+**Why.** The owner asked for darker backgrounds, then saw the slight blue in the greys and asked for it to go.
+
+**Not done.** The light theme's greys keep their slight cool cast.
