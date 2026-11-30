@@ -179,6 +179,10 @@ pub const TIMER_UPDATE_SETUP: usize = 13;
 /// The Start menu changed but the app list didn't, so it looks once more. See `on_index_done`.
 const TIMER_INDEX_RECHECK: usize = 14;
 const INDEX_RECHECK_MS: u32 = 15_000;
+/// Orbit can run for days, and an app can update without touching the Start menu, so the list
+/// and its icons are looked at again every few hours. The indexer decides when to re-read every icon.
+const TIMER_INDEX_PERIODIC: usize = 15;
+const INDEX_PERIODIC_MS: u32 = 6 * 60 * 60 * 1000;
 /// How long a copied password or code stays on the clipboard.
 const SECRET_CLEAR_MS: u32 = 30_000;
 /// How long the names in a password manager stay in memory after being fetched.
@@ -1195,6 +1199,9 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         if needs_index || !options.no_reindex {
             app.start_indexer(false);
         }
+        if app.preview.is_none() {
+            let _ = SetTimer(Some(main), TIMER_INDEX_PERIODIC, INDEX_PERIODIC_MS, None);
+        }
         if let Some(notice) = settings_notice {
             app.notify("Orbit", &notice);
         }
@@ -1438,7 +1445,7 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_ORBIT_INDEX_DONE => {
-                self.on_index_done(wparam.0 != 0);
+                self.on_index_done(wparam.0 as u32 as i32);
                 Some(LRESULT(0))
             }
             WM_ORBIT_INDEX_DIRTY => {
@@ -2340,7 +2347,12 @@ impl App {
             TIMER_FILES_RETRY => self.on_files_retry(),
             TIMER_UPDATE_CHECK => crate::update::on_check_timer(self.settings.check_updates),
             TIMER_UPDATE_SETUP => crate::update::on_setup_timer(),
-            TIMER_INDEX_RECHECK => {
+            TIMER_INDEX_RECHECK | TIMER_INDEX_PERIODIC => {
+                if id == TIMER_INDEX_PERIODIC {
+                    unsafe {
+                        let _ = SetTimer(Some(self.main), TIMER_INDEX_PERIODIC, INDEX_PERIODIC_MS, None);
+                    }
+                }
                 if self.shed_active {
                     self.index_owed = true;
                 } else {
@@ -7001,13 +7013,23 @@ impl App {
         self.index_running = true;
         let main = self.send;
         let _ = std::thread::Builder::new().name("orbit-index-wait".into()).stack_size(64 * 1024).spawn(move || {
-            let ok = child.wait().map(|status| status.success()).unwrap_or(false);
-            main.post(WM_ORBIT_INDEX_DONE, ok as usize, 0);
+            let code = child.wait().ok().and_then(|status| status.code()).unwrap_or(-1);
+            main.post(WM_ORBIT_INDEX_DONE, code as u32 as usize, 0);
         });
     }
 
-    fn on_index_done(&mut self, ok: bool) {
+    fn on_index_done(&mut self, code: i32) {
         self.index_running = false;
+        let ok = code == 0 || code == indexer::EXIT_ICONS_CHANGED;
+        if code == indexer::EXIT_ICONS_CHANGED {
+            // An app was updated and its icon file rewritten. The copies held in memory are
+            // dropped and read again from disk as rows ask for them.
+            self.icons.clear();
+            if self.visible {
+                self.request_visible_icons();
+                self.redraw();
+            }
+        }
         let mut changed = false;
         if ok {
             if let Some(apps) = indexer::load_index(&self.dir) {
