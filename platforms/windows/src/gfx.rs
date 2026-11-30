@@ -5,7 +5,7 @@
 use crate::util::wide;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AddFontMemResourceEx, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    AC_SRC_ALPHA, AddFontMemResourceEx, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, ANTIALIASED_QUALITY, CLEARTYPE_QUALITY, FONT_QUALITY, CLIP_DEFAULT_PRECIS,
     DRAW_TEXT_FORMAT, DT_CENTER, GdiFlush,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
@@ -217,6 +217,28 @@ impl Backbuffer {
         }
     }
 
+    /// A rounded rectangle whose edges can fall between pixels, each edge pixel covered as far as
+    /// the shape reaches into it. For something gliding, which then moves evenly rather than a
+    /// pixel at a time. On whole pixels it's the same as `fill_round_rect`.
+    pub fn fill_round_rect_at(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Rgb) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let radius = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+        let (left, right) = ((x.floor() as i32).max(0), ((x + w).ceil() as i32).min(self.width));
+        for py in (y.floor() as i32).max(0)..((y + h).ceil() as i32).min(self.height) {
+            let cy = py as f32 + 0.5 - y;
+            for px in left..right {
+                let cx = px as f32 + 0.5 - x;
+                let coverage = (0.5 - round_rect_distance(cx, cy, w, h, radius)).clamp(0.0, 1.0);
+                if coverage > 0.0 {
+                    let pixel = &mut self.row(py)[px as usize];
+                    *pixel = blend_alpha(*pixel, color, coverage);
+                }
+            }
+        }
+    }
+
     /// A filled shape with straight edges, antialiased by sampling each pixel 4 by 4. Meant for
     /// small marks, a few pixels across.
     pub fn fill_polygon_alpha(&mut self, points: &[(f32, f32)], color: Rgb, alpha: u8) {
@@ -277,6 +299,34 @@ impl Backbuffer {
             // How much of the new drawing stays, from all of it to none. Quickly at first, so what runs
             // under the footer is faint by the time its pills are drawn over it.
             let keep = (1.0 - t) * (1.0 - t).sqrt();
+            if keep >= 1.0 {
+                continue;
+            }
+            let row = self.row(y);
+            if keep <= 0.0 {
+                row.copy_from_slice(before);
+                continue;
+            }
+            for (pixel, old) in row.iter_mut().zip(before) {
+                if *pixel != *old {
+                    *pixel = mix_premultiplied(*old, *pixel, keep);
+                }
+            }
+        }
+    }
+
+    /// The same from the other side: what was there is whole above `from`, what's been drawn since
+    /// is whole below `to`, and one gives way to the other between.
+    pub fn fade_back_up(&mut self, saved_top: i32, saved: &[u32], from: i32, to: i32) {
+        let width = self.width as usize;
+        let span = (to - from).max(1) as f32;
+        let top = saved_top.clamp(0, self.height);
+        for (at, before) in saved.chunks_exact(width).enumerate() {
+            let y = top + at as i32;
+            if y >= self.height {
+                break;
+            }
+            let keep = ((y - from) as f32 / span).clamp(0.0, 1.0);
             if keep >= 1.0 {
                 continue;
             }
@@ -436,12 +486,19 @@ impl Backbuffer {
     }
 
     pub fn text(&self, text: &str, font: HFONT, color: Rgb, rect: RECT, align_right: bool) {
+        let align_to = if align_right { crate::text::Align::Right } else { crate::text::Align::Left };
+        if self.smooth_text(font, |face| crate::text::draw(self, text, face, color, rect, align_to)) {
+            return;
+        }
         let align = if align_right { DT_RIGHT } else { DT_LEFT };
         self.draw_text(text, font, color, rect, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
 
     /// Text that wraps onto more lines to fit across `rect`.
     pub fn text_wrapped(&self, text: &str, font: HFONT, color: Rgb, rect: RECT) {
+        if self.smooth_text(font, |face| crate::text::draw_wrapped(self, text, face, color, rect)) {
+            return;
+        }
         self.draw_text(text, font, color, rect, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
     }
 
@@ -459,6 +516,9 @@ impl Backbuffer {
     }
 
     pub fn text_centered(&self, text: &str, font: HFONT, color: Rgb, rect: RECT) {
+        if self.smooth_text(font, |face| crate::text::draw(self, text, face, color, rect, crate::text::Align::Center)) {
+            return;
+        }
         self.draw_text(text, font, color, rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     }
 
@@ -477,9 +537,27 @@ impl Backbuffer {
         }
     }
 
+    /// Draws with DirectWrite instead, if `font` came from `create_font_smooth`. Says whether it
+    /// did.
+    fn smooth_text(&self, font: HFONT, draw: impl FnOnce(&crate::text::Face)) -> bool {
+        SMOOTH.with(|faces| {
+            let faces = faces.borrow();
+            let Some(face) = faces.get(&(font.0 as isize)) else { return false };
+            // GDI may still owe the buffer some drawing, which has to land first.
+            unsafe {
+                let _ = GdiFlush();
+            }
+            draw(face);
+            true
+        })
+    }
+
     pub fn text_width(&self, text: &str, font: HFONT) -> i32 {
         if text.is_empty() {
             return 0;
+        }
+        if let Some(width) = smooth_width(text, font) {
+            return width;
         }
         let wide_text: Vec<u16> = text.encode_utf16().collect();
         let mut size = Default::default();
@@ -502,6 +580,13 @@ impl Backbuffer {
 
     pub fn copy_to_dc(&self, target: HDC) {
         self.copy_to_dc_at(target, 0, 0);
+    }
+
+    /// Copies only `area` of it, to the same place on `target`.
+    pub fn copy_area_to_dc(&self, target: HDC, area: RECT) {
+        unsafe {
+            let _ = BitBlt(target, area.left, area.top, area.right - area.left, area.bottom - area.top, Some(self.dc), area.left, area.top, SRCCOPY);
+        }
     }
 
     pub fn copy_to_dc_at(&self, target: HDC, x: i32, y: i32) {
@@ -961,6 +1046,42 @@ pub fn dib_to_png(dib: &[u8], path: &std::path::Path) -> bool {
 }
 
 pub fn create_font(face: &str, height_px: i32, weight: i32) -> HFONT {
+    create_font_with(face, height_px, weight, CLEARTYPE_QUALITY)
+}
+
+/// Like `create_font`, but the text `Backbuffer` draws with it goes through DirectWrite, as the
+/// launcher's does: at the font's real weight, placed where the font wants rather than snapped
+/// to whole pixels. GDI's own uses of it, such as in a text box, are smoothed in grey to sit
+/// closer to that than ClearType's coloured edges would.
+pub fn create_font_smooth(face: &str, height_px: i32, weight: i32) -> HFONT {
+    let font = create_font_with(face, height_px, weight, ANTIALIASED_QUALITY);
+    if let Some(smooth) = crate::text::Face::ui(height_px as f32, height_px as f32, weight as u32) {
+        SMOOTH.with(|faces| faces.borrow_mut().insert(font.0 as isize, smooth));
+    }
+    font
+}
+
+thread_local! {
+    /// The DirectWrite faces behind fonts made by `create_font_smooth`, by handle.
+    static SMOOTH: std::cell::RefCell<std::collections::HashMap<isize, crate::text::Face>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Whether text in `font` is drawn through DirectWrite.
+pub fn is_smooth(font: HFONT) -> bool {
+    SMOOTH.with(|faces| faces.borrow().contains_key(&(font.0 as isize)))
+}
+
+/// How wide `text` is in a smooth font, or nothing for any other.
+pub fn smooth_width(text: &str, font: HFONT) -> Option<i32> {
+    SMOOTH.with(|faces| faces.borrow().get(&(font.0 as isize)).map(|face| crate::text::width(text, face)))
+}
+
+/// How tall `text` is wrapped `width` across in a smooth font, or nothing for any other.
+pub fn smooth_wrapped_height(text: &str, font: HFONT, width: i32) -> Option<i32> {
+    SMOOTH.with(|faces| faces.borrow().get(&(font.0 as isize)).map(|face| crate::text::wrapped_height(text, face, width)))
+}
+
+fn create_font_with(face: &str, height_px: i32, weight: i32, quality: FONT_QUALITY) -> HFONT {
     let name = wide(face);
     unsafe {
         CreateFontW(
@@ -975,7 +1096,7 @@ pub fn create_font(face: &str, height_px: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET,
             OUT_TT_PRECIS,
             CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
+            quality,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(name.as_ptr()),
         )
@@ -1032,6 +1153,7 @@ fn font_face_is(font: HFONT, name: &str) -> bool {
 }
 
 pub fn delete_font(font: HFONT) {
+    SMOOTH.with(|faces| faces.borrow_mut().remove(&(font.0 as isize)));
     if !font.is_invalid() {
         unsafe {
             let _ = DeleteObject(HGDIOBJ(font.0));
@@ -1090,6 +1212,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(!dib_to_png(b"not a picture", &path));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_rounded_rectangle_between_pixels_is_the_whole_pixel_one_on_whole_pixels() {
+        let paint = |between: bool| {
+            let mut buffer = Backbuffer::new(40, 30).unwrap();
+            buffer.clear(Rgb(20, 20, 20), 255);
+            if between {
+                buffer.fill_round_rect_at(5.0, 4.0, 28.0, 20.0, 6.0, Rgb(220, 220, 220));
+            } else {
+                buffer.fill_round_rect(5, 4, 28, 20, 6.0, Rgb(220, 220, 220));
+            }
+            buffer
+        };
+        let (whole, between) = (paint(false), paint(true));
+        for y in 0..30 {
+            for x in 0..40 {
+                let (a, b) = ((pixel(&whole, x, y) >> 16) & 0xff, (pixel(&between, x, y) >> 16) & 0xff);
+                assert!(a.abs_diff(b) <= 1, "at {x},{y}: {a} and {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rounded_rectangle_between_pixels_shares_its_edge_between_two_rows() {
+        let mut buffer = Backbuffer::new(20, 20).unwrap();
+        buffer.clear(Rgb(0, 0, 0), 255);
+        // A quarter of the way into row 4, so that row is three quarters covered and row 14 a quarter.
+        buffer.fill_round_rect_at(2.0, 4.25, 16.0, 10.0, 0.0, Rgb(200, 200, 200));
+        let red = |y: i32| (pixel(&buffer, 10, y) >> 16) & 0xff;
+        assert_eq!(red(3), 0);
+        assert!(red(4).abs_diff(150) <= 2, "{}", red(4));
+        assert_eq!(red(9), 200);
+        assert!(red(14).abs_diff(50) <= 2, "{}", red(14));
+        assert_eq!(red(15), 0);
     }
 
     #[test]

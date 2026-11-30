@@ -506,9 +506,34 @@ pub fn help_rows(launcher_hint: &str, keyboard: KeyboardMode) -> Vec<Row> {
     rows
 }
 
+/// How many rows a notch of the wheel scrolls a list that shows `visible` of them, given how
+/// many lines Windows says a notch is. Its usual three lines are two rows, as rows are taller
+/// than lines, and more or fewer go in step with that. Never more than a screenful less a row, to
+/// keep the place by, which is also what "a screen at a time" comes to. Nothing if Windows says
+/// the wheel scrolls nothing.
+pub fn rows_a_notch(lines: u32, visible: usize) -> i32 {
+    if lines == 0 {
+        return 0;
+    }
+    let most = visible.saturating_sub(1).max(1) as i32;
+    ((lines.min(300) as i32 * 2 + 1) / 3).clamp(1, most)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notch_of_the_wheel_is_a_couple_of_rows() {
+        assert_eq!(rows_a_notch(3, 8), 2, "as Windows comes");
+        assert_eq!(rows_a_notch(1, 8), 1);
+        assert_eq!(rows_a_notch(2, 8), 1);
+        assert_eq!(rows_a_notch(6, 8), 4);
+        assert_eq!(rows_a_notch(0, 8), 0, "set to scroll nothing");
+        assert_eq!(rows_a_notch(u32::MAX, 8), 7, "a screen at a time, less a row");
+        assert_eq!(rows_a_notch(20, 8), 7, "and no more than that");
+        assert_eq!(rows_a_notch(3, 1), 1, "a list of one row still scrolls");
+    }
 
     fn rows(n: usize) -> Vec<Row> {
         (0..n).map(|i| Row::info(format!("row {i}"), "", GLYPH_INFO)).collect()

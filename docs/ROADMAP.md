@@ -21,6 +21,8 @@ What's built, and what's next by impact. "Tested" below means the automated suit
 | Searching Settings from the box at the top left, with Ctrl+F or / to get there | unit tested, checked by driving the hidden window with messages, and seen in off-screen frames. **Real typing, clicks and focus not tried on screen yet** | not built |
 | Less glass, rounder corners, soft shadow (layered window over a blur plate) | seen on a real screen, recorded frame by frame | not built |
 | Motion: a gliding selection, menus rising, pages cross-fading and the height easing for what the pointer does, nothing moving for keys, opening and closing at once, and the Animations switch | the pointer's motion seen on a real screen, recorded frame by frame, with the switch on and off (2026-11-12, when it also faded in and out); keys moving nothing, and opening and closing at once, not yet checked on a real screen | not built |
+| Quiet Settings look: flat rows, outlined buttons, a darker page, with fades, sliding switches, pages fading into each other and smooth scrolling at the screen's refresh rate | unit tested, 220 checks run in the real window on a hidden desktop, and frames timed there at 300 Hz; used by the owner, **no test has driven it on a visible screen** | not built |
+| The wheel gliding the launcher's list, small turns adding up, and a row's words brightening under the pointer | unit tested, seen in off-screen frames; **a real wheel not tried yet** | not built |
 | Set a hotkey from the action menu | tested | not built |
 | Keycap badges and redesigned look | checked by screenshots, before the rounder design above | not built |
 | An app's hotkey, pressed again, minimizes it | tested | not built |

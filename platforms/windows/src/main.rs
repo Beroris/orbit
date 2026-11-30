@@ -198,6 +198,26 @@ fn parse_args() -> Args {
                     preview.arm_delete = true;
                 }
             }
+            // On a desktop of its own that nobody sees, where the form really shows and moves.
+            "--preview-unseen" => {
+                if let Some(preview) = &mut args.settings_preview {
+                    preview.unseen = true;
+                }
+            }
+            // Draws at this scale, such as 200 for 200%, whatever the screen's own.
+            "--preview-scale" => {
+                let scale = iter.next().and_then(|t| t.to_string_lossy().parse().ok()).unwrap_or(0);
+                if let Some(preview) = &mut args.settings_preview {
+                    preview.scale = scale;
+                }
+            }
+            // Times page changes and scrolling there, into a text file.
+            "--preview-bench" => {
+                let path = iter.next().map(PathBuf::from);
+                if let Some(preview) = &mut args.settings_preview {
+                    preview.bench = path;
+                }
+            }
             "--preview-selfcheck" => {
                 let path = iter.next().map(PathBuf::from);
                 if let Some(preview) = &mut args.settings_preview {
@@ -305,18 +325,26 @@ fn main() {
     let mut message = MSG::default();
     unsafe {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if settings_win::eats_key_text(&message) {
-                continue;
-            }
-            // Tab and arrow navigation in the settings and snippet windows.
-            if let Some(dialog) = editor::form_for(&message) {
-                if IsDialogMessageW(dialog, &message).as_bool() {
-                    settings_win::focus_moved(dialog);
-                    continue;
-                }
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+            route(&message);
         }
+    }
+}
+
+/// Everything the app does with a message that arrives: what its loop runs for each one, and
+/// what the developer checks run to press keys the way the app really takes them.
+pub(crate) fn route(message: &MSG) {
+    unsafe {
+        if settings_win::eats_key_text(message) {
+            return;
+        }
+        // Tab and arrow navigation in the settings and snippet windows.
+        if let Some(dialog) = editor::form_for(message) {
+            if IsDialogMessageW(dialog, message).as_bool() {
+                settings_win::focus_moved(dialog);
+                return;
+            }
+        }
+        let _ = TranslateMessage(message);
+        DispatchMessageW(message);
     }
 }

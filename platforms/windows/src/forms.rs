@@ -6,11 +6,11 @@
 //! parent paints. Drop-downs are real `COMBOBOX` controls whose closed face and list rows are
 //! painted here. These windows are opened rarely, so their cost appears only when they're used.
 
-use crate::gfx::{Backbuffer, create_font, create_icon_font, delete_font};
+use crate::gfx::{Backbuffer, create_font, create_font_smooth, create_icon_font, delete_font};
 use crate::ui::Theme;
 use crate::util::wide;
 use std::cell::Cell;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{
@@ -54,10 +54,426 @@ thread_local! {
     static PREVIEW: Cell<bool> = const { Cell::new(false) };
     /// The last form shown, for the developer preview to capture.
     static LAST_FORM: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// Set with `PREVIEW` when the preview runs on a desktop of its own, which nobody sees. Its
+    /// forms are then really on that screen, with the focus, so that what they do can be checked
+    /// without anything showing or taking the keyboard.
+    static UNSEEN: Cell<bool> = const { Cell::new(false) };
+    /// Set with `UNSEEN` to let a preview's forms move as well, for timing them.
+    static PREVIEW_MOVES: Cell<bool> = const { Cell::new(false) };
+    /// The dots per inch a preview draws at instead of the screen's, to see and time other scales.
+    static PREVIEW_DPI: Cell<Option<u32>> = const { Cell::new(None) };
 }
 
 pub fn set_preview(on: bool) {
     PREVIEW.with(|cell| cell.set(on));
+}
+
+pub fn set_unseen(on: bool) {
+    UNSEEN.with(|cell| cell.set(on));
+}
+
+pub fn is_unseen() -> bool {
+    UNSEEN.with(|cell| cell.get())
+}
+
+pub fn set_preview_moves(on: bool) {
+    PREVIEW_MOVES.with(|cell| cell.set(on));
+}
+
+pub fn set_preview_dpi(dpi: u32) {
+    PREVIEW_DPI.with(|cell| cell.set(Some(dpi)));
+}
+
+pub fn preview_dpi() -> Option<u32> {
+    PREVIEW_DPI.with(|cell| cell.get())
+}
+
+/// Settings' small motions: a switch's knob sliding across, a picker's chosen part gliding to
+/// the next, and hover fills fading in. Each control paints with [`follow`], which eases from
+/// where a value was toward where it now should be, and a clock in step with the screen repaints
+/// only the controls still moving, once each time the screen draws. Nothing waits on it: the
+/// control's state changes at once, and only the picture catches up.
+pub mod motion {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Hover fills fading in or out.
+    pub const HOVER: Duration = Duration::from_millis(120);
+    /// A switch's knob, or a picker's chosen part, moving across.
+    pub const SLIDE: Duration = Duration::from_millis(150);
+    /// The sidebar's selection gliding to another page.
+    pub const GLIDE: Duration = Duration::from_millis(130);
+    /// The outline a search leaves on a row, coming and going.
+    pub const FADE: Duration = Duration::from_millis(180);
+
+    /// How long a list row's hover takes: in quickly, so a sweep down a list doesn't leave a
+    /// trail, and out at the usual pace.
+    pub fn row(lit: bool) -> Duration {
+        if lit { Duration::from_millis(60) } else { HOVER }
+    }
+
+    /// A keyboard focus ring shows at once, as Windows' own do, and fades only as it goes.
+    pub fn ring(shown: bool) -> Duration {
+        if shown { Duration::ZERO } else { HOVER }
+    }
+
+    /// Frames come no faster than this, however fast the screen: on one that draws 300 times a
+    /// second, that's every one of its frames.
+    const FRAME_MIN: Duration = Duration::from_micros(3_000);
+    /// The forms' frame clock, and the message it posts to a hidden window of theirs. One for
+    /// the whole app, posting to a window that belongs to one thread: forms are only ever made
+    /// on the main thread.
+    static CLOCK: crate::motion::FrameClock = crate::motion::FrameClock::new("orbit-form-motion", FRAME_MIN);
+    const WM_FORM_FRAME: u32 = WM_APP + 71;
+
+    struct Track {
+        hwnd: HWND,
+        key: u32,
+        from: f32,
+        to: f32,
+        start: Instant,
+        length: Duration,
+        /// Its last frame, exactly on its target, has been drawn.
+        resting: bool,
+        /// What to repaint while it moves, when it's drawn by another window, such as a text
+        /// box's field by the page it sits on: that window, and where. Otherwise `hwnd` itself.
+        area: Option<(HWND, RECT)>,
+    }
+
+    impl Track {
+        fn now(&self, at: Instant) -> f32 {
+            let t = crate::motion::progress(self.start, self.length, at);
+            self.from + (self.to - self.from) * crate::motion::ease_out(t)
+        }
+
+        fn moving(&self, at: Instant) -> bool {
+            at.saturating_duration_since(self.start) < self.length
+        }
+    }
+
+    thread_local! {
+        static TRACKS: std::cell::RefCell<Vec<Track>> = const { std::cell::RefCell::new(Vec::new()) };
+        static ALLOWED: Cell<bool> = const { Cell::new(true) };
+        /// What Windows last said about its animation effects, and when.
+        static WINDOWS_ANIMATES: Cell<Option<(bool, Instant)>> = const { Cell::new(None) };
+        /// A plain timer is standing in for the clock, which couldn't start.
+        static TIMED: Cell<bool> = const { Cell::new(false) };
+        /// The checks' way of seeing what happens when the clock can't start.
+        #[cfg(debug_assertions)]
+        static NO_CLOCK: Cell<bool> = const { Cell::new(false) };
+        /// The hidden window that frames are posted to.
+        static FRAMES: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+        /// Windows with something else to move on each frame, such as a page gliding to where
+        /// the wheel sent it: what moves it along, which says whether it's still moving.
+        static DRIVEN: std::cell::RefCell<Vec<(HWND, fn(HWND) -> bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Whether Settings moves at all: its own Animations switch, and Windows' animation effects.
+    pub fn set_allowed(allowed: bool) {
+        ALLOWED.with(|cell| cell.set(allowed));
+    }
+
+    /// Whether things move: the Animations switch, Windows' animation effects, and not a preview.
+    pub fn enabled() -> bool {
+        ALLOWED.with(|cell| cell.get()) && (!is_preview() || PREVIEW_MOVES.with(|cell| cell.get())) && windows_animates()
+    }
+
+    /// Whether Windows' own animation effects are on. Every control asks as it paints, many
+    /// times a frame, so the answer is kept for a moment rather than asked of Windows each time.
+    fn windows_animates() -> bool {
+        const KEPT_FOR: Duration = Duration::from_millis(500);
+        let now = Instant::now();
+        WINDOWS_ANIMATES.with(|cell| match cell.get() {
+            Some((on, asked)) if now.saturating_duration_since(asked) < KEPT_FOR => on,
+            _ => {
+                let on = crate::motion::windows_animates();
+                cell.set(Some((on, now)));
+                on
+            }
+        })
+    }
+
+    /// Long enough ago that a track started then has finished, and its last frame is drawn.
+    fn settled(at: Instant, length: Duration) -> Instant {
+        at.checked_sub(length + Duration::from_millis(100)).unwrap_or(at)
+    }
+
+    /// Puts `key` of `hwnd` at `value` at once, so the next change moves from there.
+    pub fn settle(hwnd: HWND, key: u32, value: f32) {
+        let at = Instant::now();
+        TRACKS.with(|tracks| {
+            let mut tracks = tracks.borrow_mut();
+            match tracks.iter_mut().find(|track| track.hwnd == hwnd && track.key == key) {
+                Some(track) => {
+                    track.from = value;
+                    track.to = value;
+                    track.start = settled(at, track.length);
+                    track.resting = true;
+                }
+                None => tracks.push(Track { hwnd, key, from: value, to: value, start: settled(at, HOVER), length: HOVER, resting: true, area: None }),
+            }
+        });
+    }
+
+    /// Forgets the motions of windows that have gone, as when a form closes.
+    pub fn prune() {
+        TRACKS.with(|tracks| tracks.borrow_mut().retain(|track| unsafe { IsWindow(Some(track.hwnd)).as_bool() }));
+    }
+
+    /// The windows whose `key` `painter` draws, and where.
+    pub fn painted_by(painter: HWND, key: u32) -> Vec<(HWND, RECT)> {
+        TRACKS.with(|tracks| {
+            tracks.borrow().iter().filter(|track| track.key == key).filter_map(|track| track.area.filter(|area| area.0 == painter).map(|area| (track.hwnd, area.1))).collect()
+        })
+    }
+
+    /// Where `key` of `hwnd` shows now, on its way to `target` over `length`. The first time
+    /// it's asked, it's at the target already, so nothing moves as a window opens.
+    pub fn follow(hwnd: HWND, key: u32, target: f32, length: Duration) -> f32 {
+        follow_with(hwnd, key, target, length, None)
+    }
+
+    /// Like `follow`, for something of `hwnd`'s that `painter` draws, in `area` of it.
+    pub fn follow_in(hwnd: HWND, key: u32, target: f32, length: Duration, painter: HWND, area: RECT) -> f32 {
+        follow_with(hwnd, key, target, length, Some((painter, area)))
+    }
+
+    /// Repaints whatever draws `hwnd`'s motions, as when what they follow has just changed.
+    pub fn repaint(hwnd: HWND) {
+        let areas: Vec<Option<(HWND, RECT)>> = TRACKS.with(|tracks| tracks.borrow().iter().filter(|track| track.hwnd == hwnd).map(|track| track.area).collect());
+        if areas.is_empty() {
+            invalidate(hwnd, None);
+        }
+        for area in areas {
+            invalidate(hwnd, area);
+        }
+    }
+
+    fn invalidate(hwnd: HWND, area: Option<(HWND, RECT)>) {
+        unsafe {
+            match area {
+                Some((painter, rect)) => {
+                    let _ = InvalidateRect(Some(painter), Some(&rect), false);
+                }
+                None => {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
+    }
+
+    fn follow_with(hwnd: HWND, key: u32, target: f32, length: Duration, area: Option<(HWND, RECT)>) -> f32 {
+        let at = Instant::now();
+        let allowed = enabled();
+        TRACKS.with(|tracks| {
+            let mut tracks = tracks.borrow_mut();
+            let found = tracks.iter().position(|track| track.hwnd == hwnd && track.key == key);
+            let Some(index) = found else {
+                tracks.push(Track { hwnd, key, from: target, to: target, start: settled(at, length), length, resting: true, area });
+                return target;
+            };
+            let track = &mut tracks[index];
+            if area.is_some() {
+                track.area = area;
+            }
+            if !allowed {
+                let area = track.area;
+                *track = Track { hwnd, key, from: target, to: target, start: settled(at, length), length, resting: true, area };
+                return target;
+            }
+            if (track.to - target).abs() > f32::EPSILON {
+                // Turning back part way carries on from where it is, rather than jumping.
+                track.from = track.now(at);
+                track.to = target;
+                track.start = at;
+                track.length = length;
+                track.resting = false;
+                // With no frames to be had, it's where it's going already.
+                if !start_frames() {
+                    track.from = target;
+                    track.resting = true;
+                }
+            }
+            track.now(at)
+        })
+    }
+
+    /// For the checks: goes without the clock, as if its thread couldn't be started.
+    #[cfg(debug_assertions)]
+    pub fn set_clock_off(off: bool) {
+        NO_CLOCK.with(|cell| cell.set(off));
+    }
+
+    /// For the checks: how long `key` of `hwnd` has been on its way, if it's moving.
+    #[cfg(debug_assertions)]
+    pub fn under_way_for(hwnd: HWND, key: u32) -> Option<Duration> {
+        TRACKS.with(|tracks| tracks.borrow().iter().find(|track| track.hwnd == hwnd && track.key == key && !track.resting).map(|track| Instant::now().saturating_duration_since(track.start)))
+    }
+
+    /// Where `key` of `hwnd` set off from and where it's going, if it has ever been followed.
+    pub fn span(hwnd: HWND, key: u32) -> Option<(f32, f32)> {
+        TRACKS.with(|tracks| tracks.borrow().iter().find(|track| track.hwnd == hwnd && track.key == key).map(|track| (track.from, track.to)))
+    }
+
+    /// Calls `step` for `hwnd` on each frame from now on, in step with the screen and with the
+    /// controls' own motions, for as long as it returns true and the window lasts. A window has
+    /// one such step at a time. False if no frames can be had, and `step` will never be called:
+    /// whatever was to move should be put where it's going at once.
+    pub fn drive(hwnd: HWND, step: fn(HWND) -> bool) -> bool {
+        if !start_frames() {
+            return false;
+        }
+        DRIVEN.with(|driven| {
+            let mut driven = driven.borrow_mut();
+            driven.retain(|entry| entry.0 != hwnd);
+            driven.push((hwnd, step));
+        });
+        true
+    }
+
+    /// Takes the time since `since` out of every motion still under way, as if it hadn't passed.
+    /// For after something that held the window up, such as laying out and drawing a whole new
+    /// page: what was moving carries on from where it was, rather than jumping on by as far as
+    /// it would have gone meanwhile.
+    pub fn hold_since(since: Instant) {
+        let held = Instant::now().saturating_duration_since(since);
+        TRACKS.with(|tracks| {
+            for track in tracks.borrow_mut().iter_mut().filter(|track| !track.resting) {
+                // Not from before it began, for one that began while the window was held up.
+                track.start = (track.start + held).min(Instant::now());
+            }
+        });
+    }
+
+    /// Whether this message is one of the frames that move things along, for timing them.
+    pub fn is_frame(message: &MSG) -> bool {
+        message.message == WM_FORM_FRAME && message.hwnd == FRAMES.with(|cell| cell.get())
+    }
+
+    /// Forgets a control's motions, as when it goes away.
+    pub fn forget(hwnd: HWND) {
+        TRACKS.with(|tracks| tracks.borrow_mut().retain(|track| track.hwnd != hwnd));
+    }
+
+    /// The hidden window frames are posted to, made the first time something moves.
+    fn frame_window() -> HWND {
+        let window = FRAMES.with(|cell| cell.get());
+        if !window.is_invalid() {
+            return window;
+        }
+        unsafe {
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(frame_proc),
+                hInstance: module.into(),
+                lpszClassName: w!("OrbitFormFrames"),
+                ..Default::default()
+            };
+            // Registered already, the second time a thread asks.
+            let _ = RegisterClassExW(&class);
+            let window = CreateWindowExW(WINDOW_EX_STYLE(0), w!("OrbitFormFrames"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(module.into()), None).unwrap_or_default();
+            FRAMES.with(|cell| cell.set(window));
+            window
+        }
+    }
+
+    unsafe extern "system" fn frame_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if message == WM_FORM_FRAME {
+            frame();
+            // Only now can the next be sent, so a frame that runs long skips one rather than
+            // leaving another queued behind it.
+            CLOCK.tick_done();
+            return LRESULT(0);
+        }
+        if message == WM_TIMER && wparam.0 == FRAME_TIMER {
+            frame();
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// The timer that stands in for the clock, and how often it ticks.
+    const FRAME_TIMER: usize = 1;
+    const FRAME_TIMER_MS: u32 = 16;
+
+    /// Has frames come from now on. False if they can't.
+    fn start_frames() -> bool {
+        if CLOCK.wanted() || TIMED.with(|cell| cell.get()) {
+            return true;
+        }
+        let window = frame_window();
+        if window.is_invalid() {
+            return false;
+        }
+        #[cfg(debug_assertions)]
+        let clock = !NO_CLOCK.with(|cell| cell.get());
+        #[cfg(not(debug_assertions))]
+        let clock = true;
+        if clock && CLOCK.want_frames(window, WM_FORM_FRAME) {
+            return true;
+        }
+        // No thread to keep time with the screen, so a plain timer does instead: not as smooth,
+        // but everything still arrives.
+        let timed = unsafe { SetTimer(Some(window), FRAME_TIMER, FRAME_TIMER_MS, None) } != 0;
+        TIMED.with(|cell| cell.set(timed));
+        timed
+    }
+
+    fn stop_frames() {
+        CLOCK.stop();
+        if TIMED.with(|cell| cell.replace(false)) {
+            unsafe {
+                let _ = KillTimer(Some(FRAMES.with(|cell| cell.get())), FRAME_TIMER);
+            }
+        }
+    }
+
+    /// One frame: whatever is driven moves on, every control still moving is repainted, and all
+    /// of it is drawn there and then, so the whole frame reaches the screen together.
+    fn frame() {
+        let driven: Vec<(HWND, fn(HWND) -> bool)> = DRIVEN.with(|driven| driven.borrow().clone());
+        let mut done = Vec::new();
+        for (hwnd, step) in driven {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() || !step(hwnd) {
+                done.push((hwnd, step as usize));
+            }
+        }
+        DRIVEN.with(|driven| driven.borrow_mut().retain(|entry| !done.contains(&(entry.0, entry.1 as usize))));
+        let at = Instant::now();
+        let mut moving: Vec<(HWND, Option<(HWND, RECT)>)> = Vec::new();
+        TRACKS.with(|tracks| {
+            let mut tracks = tracks.borrow_mut();
+            tracks.retain(|track| unsafe { IsWindow(Some(track.hwnd)).as_bool() });
+            for track in tracks.iter_mut() {
+                if track.resting {
+                    continue;
+                }
+                // One more frame after the end, so it settles exactly on its target.
+                track.resting = !track.moving(at);
+                let paint = (track.hwnd, track.area);
+                if !moving.contains(&paint) {
+                    moving.push(paint);
+                }
+            }
+        });
+        let mut painters: Vec<HWND> = Vec::new();
+        for (hwnd, area) in &moving {
+            invalidate(*hwnd, *area);
+            let painter = area.map_or(*hwnd, |area| area.0);
+            if !painters.contains(&painter) {
+                painters.push(painter);
+            }
+        }
+        for painter in painters {
+            unsafe {
+                let _ = UpdateWindow(painter);
+            }
+        }
+        if moving.is_empty() && DRIVEN.with(|driven| driven.borrow().is_empty()) {
+            stop_frames();
+        }
+    }
 }
 
 pub fn is_preview() -> bool {
@@ -70,17 +486,23 @@ pub fn last_form() -> Option<HWND> {
 
 /// Where a form's window starts: wherever Windows likes, or far off-screen in a preview.
 pub fn form_origin() -> (i32, i32) {
-    if is_preview() { (-20000, -20000) } else { (CW_USEDEFAULT, CW_USEDEFAULT) }
+    if is_unseen() {
+        (40, 40)
+    } else if is_preview() {
+        (-20000, -20000)
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    }
 }
 
 /// Extended styles for a form's window. A preview must never be able to take focus.
 pub fn form_ex_style() -> WINDOW_EX_STYLE {
-    if is_preview() { WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) }
+    if is_preview() && !is_unseen() { WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) }
 }
 
 /// Moves the keyboard focus, except in a preview.
 pub fn focus(control: HWND) {
-    if !is_preview() {
+    if !is_preview() || is_unseen() {
         unsafe {
             let _ = SetFocus(Some(control));
         }
@@ -92,6 +514,13 @@ pub fn focus(control: HWND) {
 pub fn show_form(hwnd: HWND, control: HWND) {
     LAST_FORM.with(|cell| cell.set(Some(hwnd)));
     unsafe {
+        // On a desktop nobody sees there's no foreground to take, and nothing to push aside.
+        if is_unseen() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(control));
+            return;
+        }
         if is_preview() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             return;
@@ -173,9 +602,58 @@ pub fn scroll_for_thumb(thumb_top: i32, content: i32, view: i32, inset: i32, min
     ((along * most as i64 + travel as i64 / 2) / travel as i64) as i32
 }
 
+pub use crate::motion::glide_step;
+
+/// Shows some of a window's controls and hides others, all at once. Each is a control and
+/// whether it should show. One at a time, every change makes Windows work out again what each
+/// of the others covers; together, it does that once.
+///
+/// A control hidden this way keeps the keyboard if it had it, where `ShowWindow` would have
+/// taken it away. Whoever hides one that might have it sees to that.
+pub fn show_together(changes: &[(HWND, bool)]) {
+    use windows::Win32::UI::WindowsAndMessaging::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, SWP_HIDEWINDOW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW};
+    if changes.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut batch = BeginDeferWindowPos(changes.len() as i32).ok();
+        for (control, show) in changes {
+            let Some(open) = batch else { break };
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | if *show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            batch = DeferWindowPos(open, *control, None, 0, 0, 0, 0, flags).ok();
+        }
+        if batch.is_some_and(|open| EndDeferWindowPos(open).is_ok()) {
+            return;
+        }
+        // Windows wouldn't take them together, as it won't for controls on different windows.
+        for (control, show) in changes {
+            let _ = ShowWindow(*control, if *show { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
 /// Pixels to move for a wheel turn. A notch is 120, and Windows says how many lines that is.
-pub fn wheel_pixels(delta: i32, lines_per_notch: i32, line_height: i32) -> i32 {
-    delta * lines_per_notch.max(1) * line_height / 120
+/// What a fine-grained wheel's small step moves short of a whole pixel is kept in `rest`, in
+/// 120ths of a pixel, for the next, so slow strokes still add up.
+pub fn wheel_pixels(delta: i32, lines_per_notch: i32, line_height: i32, rest: &mut i32) -> i32 {
+    let exact = delta * lines_per_notch.max(0) * line_height + *rest;
+    let pixels = exact / 120;
+    *rest = exact - pixels * 120;
+    pixels
+}
+
+/// What a notch of the wheel scrolls, as a count of lines and a line's height in pixels, from
+/// how many lines Windows says a notch is, in a view this tall. `None` when Windows says a notch
+/// scrolls nothing. Never more than as much as shows, less a line to keep the place by: a huge
+/// count is how Windows asks for a screen at a time, and many lines in a short window come to
+/// the same thing.
+pub fn wheel_notch(lines: u32, line_height: i32, view_height: i32) -> Option<(i32, i32)> {
+    let screen = (view_height - line_height).max(line_height);
+    match lines {
+        0 => None,
+        lines if (lines as i64) * (line_height as i64) < screen as i64 => Some((lines as i32, line_height)),
+        _ => Some((1, screen)),
+    }
 }
 
 /// The word a double click picks, as a start and an end: the run of word characters, of spaces or
@@ -256,6 +734,123 @@ const EM_GETSEL_MSG: u32 = 0xB0;
 const EM_SETSEL_MSG: u32 = 0xB1;
 const EM_REPLACESEL_MSG: u32 = 0xC2;
 const EDIT_KEYS_SUBCLASS: usize = 7;
+
+thread_local! {
+    /// The text box the pointer is over, by handle, or 0.
+    static FIELD_HOVER: Cell<isize> = const { Cell::new(0) };
+}
+
+const FIELD_PARENT_SUBCLASS: usize = 0x4F52_4650;
+
+/// Makes `field` the one pointed at, or none, repainting whichever changed.
+fn set_field_hover(field: Option<HWND>) {
+    let new = field.map_or(0, |field| field.0 as isize);
+    let old = FIELD_HOVER.with(|cell| cell.replace(new));
+    if old != new {
+        for changed in [old, new] {
+            if changed != 0 {
+                motion::repaint(HWND(changed as *mut _));
+            }
+        }
+    }
+}
+
+/// The text box whose field, as drawn on `parent`, is under `point` in its coordinates.
+fn field_under(parent: HWND, point: POINT) -> Option<HWND> {
+    motion::painted_by(parent, MOTION_HOVER).into_iter().find_map(|(field, rect)| {
+        let inside = point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom;
+        (inside && unsafe { IsWindowVisible(field).as_bool() && IsWindowEnabled(field).as_bool() }).then_some(field)
+    })
+}
+
+/// The text box whose field, as drawn on `parent`, is at this place on the screen.
+pub fn field_at(parent: HWND, mut on_screen: POINT) -> Option<HWND> {
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(parent, &mut on_screen);
+    }
+    field_under(parent, on_screen)
+}
+
+/// Whether the pointer is over `hwnd` itself, or over one of `others`, rather than over
+/// something on top of it or outside it, such as the part of a page scrolled out of view.
+fn pointer_over(hwnd: HWND, others: &[HWND]) -> bool {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point);
+        let under = windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(point);
+        under == hwnd || others.contains(&under)
+    }
+}
+
+/// Where the pointer is, in `hwnd`'s coordinates.
+fn cursor_in(hwnd: HWND) -> POINT {
+    let mut point = POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point);
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
+    }
+    point
+}
+
+fn track_leave(hwnd: HWND) {
+    let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+        dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    unsafe {
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+    }
+}
+
+/// On the window a text box sits on: the pointer is over the box's field in the margin around
+/// the box itself too, such as on a search box's magnifying glass or keys.
+unsafe extern "system" fn field_parent_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match message {
+            WM_MOUSEMOVE => {
+                let point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                match field_under(hwnd, point) {
+                    Some(field) => {
+                        set_field_hover(Some(field));
+                        track_leave(hwnd);
+                    }
+                    None => {
+                        let current = HWND(FIELD_HOVER.with(|cell| cell.get()) as *mut _);
+                        if !current.is_invalid() && GetParent(current).ok() == Some(hwnd) {
+                            set_field_hover(None);
+                        }
+                    }
+                }
+            }
+            // A click on the field round a box, such as a search box's magnifying glass or keys,
+            // goes into the box, ready to type at the end.
+            WM_LBUTTONDOWN => {
+                let point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                if let Some(field) = field_under(hwnd, point) {
+                    focus(field);
+                    let end = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(field).max(0) as usize;
+                    SendMessageW(field, windows::Win32::UI::Controls::EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                    return LRESULT(0);
+                }
+            }
+            // WM_MOUSELEAVE: into a text box, it's still over that box's field.
+            0x02A3 => {
+                let current = HWND(FIELD_HOVER.with(|cell| cell.get()) as *mut _);
+                let still = field_under(hwnd, cursor_in(hwnd)) == Some(current) && pointer_over(hwnd, &[current]);
+                if !current.is_invalid() && GetParent(current).ok() == Some(hwnd) && !still {
+                    set_field_hover(None);
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(field_parent_proc), FIELD_PARENT_SUBCLASS);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
 const LIST_WHEEL_SUBCLASS: usize = 8;
 
 /// Puts text where the caret is, replacing any selection, in a way Undo can take back.
@@ -313,7 +908,27 @@ unsafe extern "system" fn edit_keys_proc(hwnd: HWND, message: u32, wparam: WPARA
                     return SendMessageW(parent, message, Some(wparam), Some(lparam));
                 }
             }
+            // Pointed at, its field's border comes up a little.
+            WM_MOUSEMOVE => {
+                if FIELD_HOVER.with(|cell| cell.get()) != hwnd.0 as isize {
+                    set_field_hover(Some(hwnd));
+                }
+                track_leave(hwnd);
+            }
+            // WM_MOUSELEAVE: onto the margin of its own field, it's still pointed at.
+            0x02A3 => {
+                if FIELD_HOVER.with(|cell| cell.get()) == hwnd.0 as isize {
+                    let parent = GetParent(hwnd).unwrap_or_default();
+                    if field_under(parent, cursor_in(parent)) != Some(hwnd) || !pointer_over(parent, &[hwnd]) {
+                        set_field_hover(None);
+                    }
+                }
+            }
             WM_NCDESTROY => {
+                if FIELD_HOVER.with(|cell| cell.get()) == hwnd.0 as isize {
+                    FIELD_HOVER.with(|cell| cell.set(0));
+                }
+                motion::forget(hwnd);
                 let _ = RemoveWindowSubclass(hwnd, Some(edit_keys_proc), EDIT_KEYS_SUBCLASS);
             }
             _ => {}
@@ -387,6 +1002,8 @@ pub struct Style {
     field: HBRUSH,
     card: HBRUSH,
     pub side: HBRUSH,
+    /// Behind controls in a boxed group.
+    boxed: HBRUSH,
     /// Text boxes whose rounded field the parent paints.
     fields: Vec<HWND>,
     /// The ones of those with a magnifying glass.
@@ -408,6 +1025,25 @@ pub struct Style {
     /// A row outlined for a moment, because a search just went to it: the window it's on, and
     /// where, in that window's coordinates.
     pub flash: Option<(HWND, RECT)>,
+    /// Where the last outline was, so it can fade away there once it's taken off.
+    flash_last: Cell<Option<(HWND, RECT)>>,
+    /// The Settings window's look: groups are rows split by hairlines rather than raised cards,
+    /// buttons are outlined, drop-downs show only their value until pointed at, and type is a
+    /// size smaller. Other forms keep the raised look.
+    pub quiet: bool,
+    /// A picture drawn at the left of a boxed row, such as Orbit's own icon by its version.
+    pictures: Vec<Picture>,
+    /// Keys shown as caps at the right of an empty text box, saying how to get to it, and the
+    /// room kept for them.
+    key_hints: Vec<(HWND, String, i32)>,
+}
+
+/// Premultiplied pixels, `rect.right - rect.left` square, painted while `anchor` shows.
+struct Picture {
+    rect: RECT,
+    anchor: HWND,
+    parent: HWND,
+    pixels: Vec<u8>,
 }
 
 /// A page's coloured square, painted by the window behind it while `anchor` shows.
@@ -459,26 +1095,46 @@ struct Card {
     parent: HWND,
     /// Lines between rows, as y positions.
     lines: Vec<i32>,
+    /// In the quiet look, a group that keeps a box around it.
+    boxed: bool,
 }
+
+/// The rounded box around a boxed group in the quiet look.
+const RADIUS_BOX: i32 = 10;
+/// Room inside a boxed group.
+const BOX_PAD_DIP: i32 = 14;
 
 impl Style {
     pub fn new(theme: Theme, dpi: u32) -> Style {
+        Style::with_look(theme, dpi, false)
+    }
+
+    /// The Settings window's quieter look. See `quiet`.
+    pub fn new_quiet(theme: Theme, dpi: u32) -> Style {
+        Style::with_look(theme, dpi, true)
+    }
+
+    fn with_look(theme: Theme, dpi: u32, quiet: bool) -> Style {
         let px = |value: i32| scale(value, dpi);
+        // Body, title, labels and notes.
+        let (body, title, small, note) = if quiet { (13, 21, 11, 12) } else { (14, 22, 12, 13) };
+        let create_font = if quiet { create_font_smooth } else { create_font };
         unsafe {
             Style {
                 theme,
                 dpi,
-                font: create_font(crate::gfx::ui_face(), px(14), FW_NORMAL.0 as i32),
-                bold: create_font(crate::gfx::ui_face(), px(14), FW_SEMIBOLD.0 as i32),
-                title: create_font(crate::gfx::ui_face(), px(22), FW_SEMIBOLD.0 as i32),
-                small: create_font(crate::gfx::ui_face(), px(12), FW_NORMAL.0 as i32),
-                note: create_font(crate::gfx::ui_face(), px(13), FW_NORMAL.0 as i32),
+                font: create_font(crate::gfx::ui_face(), px(body), FW_NORMAL.0 as i32),
+                bold: create_font(crate::gfx::ui_face(), px(body), FW_SEMIBOLD.0 as i32),
+                title: create_font(crate::gfx::ui_face(), px(title), FW_SEMIBOLD.0 as i32),
+                small: create_font(crate::gfx::ui_face(), px(small), FW_NORMAL.0 as i32),
+                note: create_font(crate::gfx::ui_face(), px(note), FW_NORMAL.0 as i32),
                 icon: create_icon_font(px(16)),
                 icon_small: create_icon_font(px(11)),
                 badge: create_icon_font(px(20)),
                 field: CreateSolidBrush(theme.field.colorref()),
                 card: CreateSolidBrush(theme.card.colorref()),
                 side: CreateSolidBrush(theme.sidebar.colorref()),
+                boxed: CreateSolidBrush(theme.card.mix(theme.text, if theme.high_contrast { 0.0 } else if theme.background.0 < 128 { 0.025 } else { 0.018 }).colorref()),
                 fields: Vec::new(),
                 search_fields: Vec::new(),
                 cards: Vec::new(),
@@ -489,8 +1145,35 @@ impl Style {
                 rail: None,
                 badges: Vec::new(),
                 flash: None,
+                flash_last: Cell::new(None),
+                quiet,
+                pictures: Vec::new(),
+                key_hints: Vec::new(),
             }
         }
+    }
+
+    /// Room between a group's edge and what's in it, across.
+    fn card_pad(&self) -> i32 {
+        if self.quiet { 0 } else { self.px(CARD_PAD_DIP) }
+    }
+
+    /// The corner of a field, a drop-down or a button.
+    pub fn field_radius(&self) -> i32 {
+        self.px(if self.quiet { 7 } else { RADIUS_FIELD })
+    }
+
+    /// A hairline a step lighter than the lines between rows, around fields and buttons.
+    /// Takes the outline a search left away at once, as when another page replaces its row.
+    pub fn drop_flash(&mut self) {
+        self.flash = None;
+        if let Some((hwnd, _)) = self.flash_last.take() {
+            motion::settle(hwnd, MOTION_FLASH, 0.0);
+        }
+    }
+
+    pub fn outline(&self) -> crate::gfx::Rgb {
+        if self.theme.high_contrast { self.theme.text } else { self.theme.divider.mix(self.theme.text, if self.is_dark() { 0.07 } else { 0.06 }) }
     }
 
     /// The row of a showing card on `parent` that `y` is in: from the line above it, or the
@@ -585,19 +1268,25 @@ impl Style {
             let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
             let (pad_x, pad_y) = (self.px(8), self.px(4));
             let glass = if self.search_fields.contains(&control) { self.px(SEARCH_GLASS_DIP) } else { 0 };
-            RECT { left: origin.x - pad_x - glass, top: origin.y - pad_y, right: origin.x + width + pad_x, bottom: origin.y + height + pad_y }
+            let hint = self.key_hints.iter().find(|hint| hint.0 == control).map_or(0, |hint| hint.2);
+            RECT { left: origin.x - pad_x - glass, top: origin.y - pad_y, right: origin.x + width + pad_x + hint, bottom: origin.y + height + pad_y }
         }
     }
 
     /// True if this control sits on a card that's showing.
     fn on_card(&self, control: HWND) -> bool {
+        self.card_of(control).is_some()
+    }
+
+    /// The showing card this control sits on.
+    fn card_of(&self, control: HWND) -> Option<&Card> {
         unsafe {
-            let Ok(parent) = GetParent(control) else { return false };
+            let Ok(parent) = GetParent(control) else { return None };
             let mut rect = RECT::default();
             let _ = GetWindowRect(control, &mut rect);
             let mut middle = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(parent, &mut middle);
-            self.cards.iter().any(|card| {
+            self.cards.iter().find(|card| {
                 // A window's own coordinates mean nothing on another window's card.
                 card.parent == parent
                     && IsWindowVisible(card.anchor).as_bool()
@@ -615,7 +1304,16 @@ impl Style {
                 return (color, brush);
             }
         }
-        if self.on_card(control) { (self.theme.card, self.card) } else { (self.theme.sidebar, self.side) }
+        match self.card_of(control) {
+            Some(card) if card.boxed => (self.box_fill(), self.boxed),
+            Some(_) => (self.theme.card, self.card),
+            None => (self.theme.sidebar, self.side),
+        }
+    }
+
+    /// Inside a boxed group: a touch off the page.
+    pub fn box_fill(&self) -> crate::gfx::Rgb {
+        if self.theme.high_contrast { self.theme.card } else { self.theme.card.mix(self.theme.text, if self.is_dark() { 0.025 } else { 0.018 }) }
     }
 
     /// Paints the window: `decorate` first, then the fields. Children draw themselves on top.
@@ -625,53 +1323,100 @@ impl Style {
             let dc = BeginPaint(hwnd, &mut ps);
             let mut client = RECT::default();
             let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
-            if let Some(mut buffer) = Backbuffer::new(client.right, client.bottom) {
-                buffer.fill(self.theme.sidebar);
+            // Only the part that needs drawing is drawn and copied, which is what keeps a frame
+            // of a long page scrolling as cheap as the strip it uncovers. The picture is as big
+            // as the window all the same, so everything stays where it is, but Windows only
+            // finds memory for the rows that are touched.
+            let dirty = RECT { left: ps.rcPaint.left.max(0), top: ps.rcPaint.top.max(0), right: ps.rcPaint.right.min(client.right), bottom: ps.rcPaint.bottom.min(client.bottom) };
+            let shows = |rect: &RECT| rect.left < dirty.right && rect.right > dirty.left && rect.top < dirty.bottom && rect.bottom > dirty.top;
+            if dirty.right > dirty.left
+                && dirty.bottom > dirty.top
+                && let Some(mut buffer) = Backbuffer::new(client.right, client.bottom)
+            {
+                buffer.fill_rect(dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top, self.theme.sidebar);
                 decorate(&mut buffer);
                 for card in &self.cards {
-                    if card.parent != hwnd || !IsWindowVisible(card.anchor).as_bool() {
+                    if card.parent != hwnd || !shows(&card.rect) || !IsWindowVisible(card.anchor).as_bool() {
                         continue;
                     }
                     let (width, height) = (card.rect.right - card.rect.left, card.rect.bottom - card.rect.top);
-                    let radius = self.px(RADIUS_CARD) as f32;
                     let inset = 1.max(self.dpi as i32 / 96);
+                    if self.quiet && card.boxed {
+                        let radius = self.px(RADIUS_BOX) as f32;
+                        buffer.fill_round_rect(card.rect.left, card.rect.top, width, height, radius, self.theme.divider);
+                        buffer.fill_round_rect(card.rect.left + inset, card.rect.top + inset, width - inset * 2, height - inset * 2, radius - inset as f32, self.box_fill());
+                        continue;
+                    }
+                    if self.quiet {
+                        // A line over the group, under its heading, and a line between rows.
+                        buffer.fill_rect(card.rect.left, card.rect.top, width, inset, self.theme.divider);
+                        for line in &card.lines {
+                            buffer.fill_rect(card.rect.left, *line, width, inset, self.theme.divider);
+                        }
+                        continue;
+                    }
+                    let radius = self.px(RADIUS_CARD) as f32;
                     buffer.fill_round_rect(card.rect.left, card.rect.top, width, height, radius, self.theme.divider);
                     buffer.fill_round_rect(card.rect.left + inset, card.rect.top + inset, width - inset * 2, height - inset * 2, radius - inset as f32, self.theme.card);
-                    let pad = self.px(CARD_PAD_DIP);
+                    let pad = self.card_pad();
                     for line in &card.lines {
                         buffer.fill_rect(card.rect.left + pad, *line, width - pad * 2, inset, self.theme.divider);
                     }
                 }
                 // In the space between a row's edge and its controls, so they don't cover it.
-                if let Some((parent, rect)) = self.flash
+                // It fades in where the search went, and away again when it's done.
+                if let Some(flash) = self.flash {
+                    // A new outline fades in from nothing.
+                    if self.flash_last.get() != Some(flash) {
+                        motion::settle(flash.0, MOTION_FLASH, 0.0);
+                    }
+                    self.flash_last.set(Some(flash));
+                }
+                if let Some((parent, rect)) = self.flash_last.get()
                     && parent == hwnd
+                    && shows(&rect)
                 {
-                    let (inset, thickness) = (self.px(2), self.px(2).max(2));
-                    let (width, height) = (rect.right - rect.left - inset * 2, rect.bottom - rect.top - inset * 2);
-                    let color = if self.theme.high_contrast { self.theme.text } else { self.theme.accent };
-                    buffer.stroke_round_rect_alpha(rect.left + inset, rect.top + inset, width, height, self.px(RADIUS_CARD - 3) as f32, thickness as f32, color, 255);
+                    let shown = motion::follow_in(hwnd, MOTION_FLASH, if self.flash.is_some() { 1.0 } else { 0.0 }, motion::FADE, hwnd, rect);
+                    if shown > 0.0 {
+                        let (inset, thickness) = (self.px(2), self.px(2).max(2));
+                        let (width, height) = (rect.right - rect.left - inset * 2, rect.bottom - rect.top - inset * 2);
+                        let color = if self.theme.high_contrast { self.theme.text } else { self.theme.accent };
+                        let alpha = (shown * 255.0).round() as u8;
+                        buffer.stroke_round_rect_alpha(rect.left + inset, rect.top + inset, width, height, self.px(RADIUS_CARD - 3) as f32, thickness as f32, color, alpha);
+                    }
+                }
+                for picture in &self.pictures {
+                    if picture.parent != hwnd || !shows(&picture.rect) || !IsWindowVisible(picture.anchor).as_bool() {
+                        continue;
+                    }
+                    buffer.blit_premultiplied(picture.rect.left, picture.rect.top, picture.rect.right - picture.rect.left, &picture.pixels);
                 }
                 for badge in &self.badges {
-                    if badge.parent != hwnd || !IsWindowVisible(badge.anchor).as_bool() {
+                    if badge.parent != hwnd || !shows(&badge.rect) || !IsWindowVisible(badge.anchor).as_bool() {
                         continue;
                     }
                     draw_badge(&mut buffer, &self.theme, self.badge, badge.rect.left, badge.rect.top, badge.rect.right - badge.rect.left, badge.color, badge.glyph);
                 }
                 let focus = GetFocus();
+                let pointed_at = FIELD_HOVER.with(|cell| cell.get());
                 for control in &self.fields {
                     if GetParent(*control).ok() != Some(hwnd) || !IsWindowVisible(*control).as_bool() {
                         continue;
                     }
                     let rect = self.field_rect(*control);
+                    if !shows(&rect) {
+                        continue;
+                    }
                     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-                    let radius = self.px(RADIUS_FIELD) as f32;
-                    let border = if self.alerts.contains(control) {
-                        self.theme.danger
-                    } else if focus == *control {
-                        self.theme.accent
-                    } else {
-                        self.theme.divider
-                    };
+                    let radius = self.field_radius() as f32;
+                    // The border comes up a little when pointed at, and turns the accent colour
+                    // with the focus, fading between them rather than snapping.
+                    let lit = pointed_at == control.0 as isize && IsWindowEnabled(*control).as_bool();
+                    let lit = motion::follow_in(*control, MOTION_HOVER, if lit { 1.0 } else { 0.0 }, motion::HOVER, hwnd, rect);
+                    let lift = motion::follow_in(*control, MOTION_FOCUS, if focus == *control { 1.0 } else { 0.0 }, motion::HOVER, hwnd, rect);
+                    let rest = if self.quiet { self.outline() } else { self.theme.divider };
+                    let pointed = rest.mix(self.theme.text, if self.is_dark() { 0.2 } else { 0.16 });
+                    let border = if self.alerts.contains(control) { self.theme.danger } else { rest.mix(pointed, lit).mix(self.theme.accent, lift) };
                     buffer.fill_round_rect(rect.left, rect.top, width, height, radius, border);
                     let inset = 1.max(self.dpi as i32 / 96);
                     buffer.fill_round_rect(rect.left + inset, rect.top + inset, width - inset * 2, height - inset * 2, radius - inset as f32, self.theme.field);
@@ -679,8 +1424,18 @@ impl Style {
                         let glass = RECT { left: rect.left + self.px(4), top: rect.top, right: rect.left + self.px(8 + SEARCH_GLASS_DIP), bottom: rect.bottom };
                         buffer.symbol_centered("\u{E721}", self.icon_small, self.px(12), false, self.theme.secondary, glass);
                     }
+                    // Its keys fade out as it takes the focus, and back when it lets go.
+                    if let Some((_, keys, _)) = self.key_hints.iter().find(|hint| hint.0 == *control)
+                        && lift < 1.0
+                        && GetWindowTextLengthW(*control) == 0
+                    {
+                        let caps = crate::ui::keycaps_width(&buffer, keys, self.small, self.icon_small, self.dpi);
+                        let fill = self.theme.field.mix(self.theme.text, if self.is_dark() { 0.07 } else { 0.05 }).mix(self.theme.field, lift);
+                        let ink = self.theme.tertiary.mix(self.theme.field, lift);
+                        crate::ui::draw_keycaps(&mut buffer, keys, rect.right - self.px(6) - caps, (rect.top + rect.bottom) / 2, self.small, self.icon_small, (fill, 255), ink, self.dpi);
+                    }
                 }
-                buffer.copy_to_dc(dc);
+                buffer.copy_area_to_dc(dc, dirty);
             }
             let _ = EndPaint(hwnd, &ps);
         }
@@ -743,6 +1498,11 @@ impl Style {
                     }
                     if notification == EN_CHANGE {
                         sync_scroll_bar(control);
+                        // Its keys show only while it's empty.
+                        if self.key_hints.iter().any(|hint| hint.0 == control) {
+                            let rect = self.field_rect(control);
+                            let _ = InvalidateRect(GetParent(control).ok(), Some(&rect), false);
+                        }
                     }
                     if notification == CBN_SELCHANGE || notification == CBN_CLOSEUP || notification == CBN_DROPDOWN {
                         let _ = InvalidateRect(Some(control), None, false);
@@ -785,22 +1545,28 @@ impl Style {
         let pressed = draw.uItemState.contains(CDIS_SELECTED);
         let focused = draw.uItemState.contains(CDIS_FOCUS) && self.focus_by_keyboard;
         let text = get_text(draw.hdr.hwndFrom);
-        let radius = self.px(RADIUS_FIELD) as f32;
+        let radius = self.field_radius() as f32;
+        let control = draw.hdr.hwndFrom;
         if kind == ButtonKind::Switch {
             let disabled = draw.uItemState.contains(CDIS_DISABLED);
-            if hot && !disabled {
-                buffer.fill_round_rect(0, 0, width, height, radius, theme.selection);
+            let lit = motion::follow(control, MOTION_HOVER, if hot && !disabled { 1.0 } else { 0.0 }, motion::HOVER);
+            let fill = if self.quiet { theme.selection.mix(surface, 0.45) } else { theme.selection };
+            let row = surface.mix(fill, lit);
+            if lit > 0.0 {
+                buffer.fill_round_rect(0, 0, width, height, radius, row);
             }
-            let on = is_checked(draw.hdr.hwndFrom);
-            let (switch_width, switch_height) = (self.px(36), self.px(20));
+            let on = is_checked(control);
+            let amount = motion::follow(control, MOTION_STATE, if on { 1.0 } else { 0.0 }, motion::SLIDE);
+            let (switch_width, switch_height) = self.switch_size();
             let x = width - switch_width - self.px(8);
             let y = (height - switch_height) / 2;
-            if focused {
+            let shown = motion::follow(control, MOTION_FOCUS, if focused { 1.0 } else { 0.0 }, motion::ring(focused));
+            if shown > 0.0 {
                 let ring = self.px(2);
-                buffer.fill_round_rect(x - ring, y - ring, switch_width + ring * 2, switch_height + ring * 2, (switch_height / 2 + ring) as f32, theme.text);
-                buffer.fill_round_rect(x - ring / 2, y - ring / 2, switch_width + ring, switch_height + ring, (switch_height / 2) as f32, if hot { theme.selection } else { surface });
+                buffer.fill_round_rect(x - ring, y - ring, switch_width + ring * 2, switch_height + ring * 2, (switch_height / 2 + ring) as f32, row.mix(theme.text, shown));
+                buffer.fill_round_rect(x - ring / 2, y - ring / 2, switch_width + ring, switch_height + ring, (switch_height / 2) as f32, row);
             }
-            self.draw_switch(&mut buffer, x, y, on, disabled, surface);
+            self.draw_switch_at(&mut buffer, x, y, amount, disabled, surface);
             let name_ink = if disabled { theme.tertiary } else { theme.text };
             match self.switch_notes.iter().find(|(control, _)| *control == draw.hdr.hwndFrom) {
                 Some((_, note)) => {
@@ -823,19 +1589,39 @@ impl Style {
                 _ => (theme.keycap, theme.text),
             };
             let disabled = draw.uItemState.contains(CDIS_DISABLED);
+            if self.quiet && matches!(kind, ButtonKind::Normal | ButtonKind::Danger) && !self.is_alert(draw.hdr.hwndFrom) && !theme.high_contrast {
+                // Outlined, filling in a little when pointed at or pressed.
+                let ink = if disabled { theme.tertiary } else { ink };
+                let lit = motion::follow(control, MOTION_HOVER, if hot && !disabled { 1.0 } else { 0.0 }, motion::HOVER);
+                let fill = if disabled {
+                    surface
+                } else if pressed {
+                    theme.selection.mix(surface, 0.2)
+                } else {
+                    surface.mix(theme.selection.mix(surface, 0.45), lit)
+                };
+                let shown = motion::follow(control, MOTION_FOCUS, if focused { 1.0 } else { 0.0 }, motion::ring(focused));
+                let edge = if disabled { self.outline().mix(surface, 0.4) } else { self.outline().mix(theme.text, shown) };
+                let line = 1.max(self.dpi as i32 / 96);
+                buffer.fill_round_rect(0, 0, width, height, radius, edge);
+                buffer.fill_round_rect(line, line, width - line * 2, height - line * 2, radius - line as f32, fill);
+                buffer.text_centered(&text, self.font, ink, RECT { left: 0, top: 0, right: width, bottom: height });
+                buffer.copy_to_dc_at(draw.hdc, draw.rc.left, draw.rc.top);
+                return;
+            }
             let ink = if disabled { theme.secondary } else { ink };
+            let lit = motion::follow(control, MOTION_HOVER, if hot && !disabled { 1.0 } else { 0.0 }, motion::HOVER);
             let fill = if disabled {
                 fill.mix(surface, 0.5)
             } else if pressed {
                 fill.mix(surface, 0.25)
-            } else if hot {
-                fill.mix(theme.text, 0.1)
             } else {
-                fill
+                fill.mix(fill.mix(theme.text, 0.1), lit)
             };
-            if focused {
+            let shown = motion::follow(control, MOTION_FOCUS, if focused { 1.0 } else { 0.0 }, motion::ring(focused));
+            if shown > 0.0 {
                 let ring = 1.max(self.dpi as i32 / 96);
-                buffer.fill_round_rect(0, 0, width, height, radius, theme.text);
+                buffer.fill_round_rect(0, 0, width, height, radius, fill.mix(theme.text, shown));
                 buffer.fill_round_rect(ring, ring, width - ring * 2, height - ring * 2, radius - ring as f32, fill);
             } else {
                 buffer.fill_round_rect(0, 0, width, height, radius, fill);
@@ -845,20 +1631,38 @@ impl Style {
         buffer.copy_to_dc_at(draw.hdc, draw.rc.left, draw.rc.top);
     }
 
-    /// A switch's track and knob, 36 by 20 DIP, with its top left at `x`, `y`.
+    /// How big a switch is: 36 by 20 DIP, or 32 by 18 in the quiet look.
+    pub fn switch_size(&self) -> (i32, i32) {
+        if self.quiet { (self.px(32), self.px(18)) } else { (self.px(36), self.px(20)) }
+    }
+
+    /// A switch's track and knob, with its top left at `x`, `y`.
     pub fn draw_switch(&self, buffer: &mut Backbuffer, x: i32, y: i32, on: bool, disabled: bool, surface: crate::gfx::Rgb) {
+        let amount = if on { 1.0 } else { 0.0 };
+        self.draw_switch_at(buffer, x, y, amount, disabled, surface);
+    }
+
+    /// A switch part way from off (0) to on (1), as it slides.
+    pub fn draw_switch_at(&self, buffer: &mut Backbuffer, x: i32, y: i32, amount: f32, disabled: bool, surface: crate::gfx::Rgb) {
         let theme = &self.theme;
-        let (switch_width, switch_height) = (self.px(36), self.px(20));
-        let track = if on { theme.accent } else { theme.keycap };
-        let track = if disabled { track.mix(surface, 0.55) } else { track };
+        let (switch_width, switch_height) = self.switch_size();
+        // Off, the track is a soft step off the page rather than a dark slot.
+        let off = if self.quiet && !theme.high_contrast { surface.mix(theme.text, if self.is_dark() { 0.16 } else { 0.13 }) } else { theme.keycap };
+        let track = off.mix(theme.accent, amount);
+        // Something that can't be changed fades most of the way into the page, on or off.
+        let fade = if self.quiet { 0.7 } else { 0.55 };
+        let track = if disabled { track.mix(surface, fade) } else { track };
         buffer.fill_round_rect(x, y, switch_width, switch_height, (switch_height / 2) as f32, track);
-        let knob = switch_height - self.px(6);
-        let knob_x = if on { x + switch_width - knob - self.px(3) } else { x + self.px(3) };
+        let gap = if self.quiet { self.px(2) } else { self.px(3) };
+        let knob = switch_height - gap * 2;
+        let travel = (switch_width - knob - gap * 2) as f32;
+        // Wherever it is on its way across, between pixels too, so it slides evenly.
+        let knob_x = (x + gap) as f32 + travel * amount;
         // White reads as a switch on a light surface, where a dark knob looks heavy.
-        let plain = if on { theme.on_accent } else { theme.secondary };
+        let plain = theme.secondary.mix(theme.on_accent, amount);
         let knob_fill = if self.is_dark() || theme.high_contrast { plain } else { crate::gfx::Rgb(255, 255, 255) };
-        let knob_fill = if disabled { knob_fill.mix(surface, 0.45) } else { knob_fill };
-        buffer.fill_round_rect(knob_x, y + self.px(3), knob, knob, (knob / 2) as f32, knob_fill);
+        let knob_fill = if disabled { knob_fill.mix(surface, if self.quiet { 0.6 } else { 0.45 }) } else { knob_fill };
+        buffer.fill_round_rect_at(knob_x, (y + gap) as f32, knob as f32, knob as f32, knob as f32 / 2.0, knob_fill);
     }
 
     /// A row of an open drop-down. The closed face is painted by `combo_proc`.
@@ -893,7 +1697,7 @@ impl Drop for Style {
             if let Some((_, _, brush)) = self.rail.take() {
                 let _ = DeleteObject(brush.into());
             }
-            for brush in [self.field, self.card, self.side] {
+            for brush in [self.field, self.card, self.side, self.boxed] {
                 let _ = DeleteObject(brush.into());
             }
         }
@@ -905,6 +1709,9 @@ struct OpenCard {
     top: i32,
     first_control: usize,
     lines: Vec<i32>,
+    boxed: bool,
+    /// How far in its rows start.
+    pad: i32,
 }
 
 /// A row a form's search can find: its name, what's said under it, and where it is.
@@ -946,6 +1753,10 @@ pub struct Builder<'a> {
     last_row: Option<(HWND, HWND, i32, i32)>,
     /// The last switch, and where it started.
     last_switch: Option<(HWND, i32)>,
+    /// How far a picture moved the rows beside it.
+    picture_room: i32,
+    /// The first control made beside the picture.
+    picture_from: usize,
 }
 
 /// Space above and below a row's name, when a note runs under it.
@@ -969,6 +1780,8 @@ impl<'a> Builder<'a> {
             last_label: HWND::default(),
             last_row: None,
             last_switch: None,
+            picture_room: 0,
+            picture_from: 0,
         }
     }
 
@@ -994,13 +1807,52 @@ impl<'a> Builder<'a> {
     /// Starts a group of rows on a raised surface. The first control created inside decides when
     /// it shows.
     pub fn begin_card(&mut self) {
-        let pad = self.px(CARD_PAD_DIP);
+        let pad = self.style.card_pad();
+        self.open(pad, false);
+    }
+
+    /// Starts a group that keeps a rounded box around it in the quiet look, for something that
+    /// stands apart from the rows around it. Elsewhere it's an ordinary card.
+    pub fn begin_box(&mut self) {
+        if !self.style.quiet {
+            self.begin_card();
+            return;
+        }
+        let pad = self.px(BOX_PAD_DIP);
+        self.open(pad, true);
+    }
+
+    fn open(&mut self, pad: i32, boxed: bool) {
         self.note_for = None;
-        self.open_card = Some(OpenCard { top: self.y, first_control: self.created.len(), lines: Vec::new() });
+        self.open_card = Some(OpenCard { top: self.y, first_control: self.created.len(), lines: Vec::new(), boxed, pad });
         self.x += pad;
         self.width -= pad * 2;
-        self.y += self.px(8);
+        self.y += self.px(if boxed { 4 } else { 8 });
         self.trailing = 0;
+    }
+
+    /// A picture, `size` DIP square, at the left of the rows that follow in this group, which
+    /// move right to make room for it. Undone by `end_picture`.
+    pub fn picture(&mut self, pixels: Vec<u8>, size_dip: i32, height_dip: i32) {
+        let size = self.px(size_dip);
+        let top = self.y + (self.px(height_dip) - size) / 2 + self.px(4);
+        let rect = RECT { left: self.x, top, right: self.x + size, bottom: top + size };
+        // It shows with the first row made after it, which `end_picture` fills in.
+        self.picture_from = self.created.len();
+        self.style.pictures.push(Picture { rect, anchor: HWND::default(), parent: self.parent, pixels });
+        let room = size + self.px(12);
+        self.x += room;
+        self.width -= room;
+        self.picture_room = room;
+    }
+
+    pub fn end_picture(&mut self) {
+        if let (Some(anchor), Some(picture)) = (self.created.get(self.picture_from).copied(), self.style.pictures.last_mut()) {
+            picture.anchor = anchor;
+        }
+        self.x -= self.picture_room;
+        self.width += self.picture_room;
+        self.picture_room = 0;
     }
 
     /// A thin line between two rows of a card.
@@ -1018,23 +1870,33 @@ impl<'a> Builder<'a> {
     pub fn end_card(&mut self) {
         self.note_for = None;
         let Some(card) = self.open_card.take() else { return };
-        let pad = self.px(CARD_PAD_DIP);
-        self.y += self.px(8) - self.trailing;
+        let pad = card.pad;
+        self.y += self.px(if card.boxed { 4 } else { 8 }) - self.trailing;
         self.x -= pad;
         self.width += pad * 2;
         if let Some(anchor) = self.created.get(card.first_control) {
             let rect = RECT { left: self.x, top: card.top, right: self.x + self.width, bottom: self.y };
-            self.style.cards.push(Card { rect, anchor: *anchor, parent: self.parent, lines: card.lines });
+            self.style.cards.push(Card { rect, anchor: *anchor, parent: self.parent, lines: card.lines, boxed: card.boxed });
         }
-        self.advance(12);
+        // With no box around a group, air is what sets it apart from the next.
+        self.advance(if self.style.quiet && !card.boxed { 22 } else { 12 });
     }
 
     /// A box to search in, with a magnifying glass.
     pub fn search_box(&mut self, hint: &str, x: i32, y: i32, width: i32, id: i32) -> HWND {
+        self.search_box_keys(hint, x, y, width, id, None)
+    }
+
+    /// A box to search in, with the keys that go to it shown at its right while it's empty.
+    pub fn search_box_keys(&mut self, hint: &str, x: i32, y: i32, width: i32, id: i32, keys: Option<&str>) -> HWND {
         let pad = self.px(8);
         let glass = self.px(SEARCH_GLASS_DIP);
-        let hwnd = self.line_edit("", x + pad + glass, y + self.px(4), width - pad * 2 - glass, id);
+        let room = keys.map_or(0, |keys| Backbuffer::new(1, 1).map_or(0, |buffer| crate::ui::keycaps_width(&buffer, keys, self.style.small, self.style.icon_small, self.style.dpi)) + self.px(4));
+        let hwnd = self.line_edit("", x + pad + glass, y + self.px(4), width - pad * 2 - glass - room, id);
         self.style.search_fields.push(hwnd);
+        if let Some(keys) = keys {
+            self.style.key_hints.push((hwnd, keys.to_string(), room));
+        }
         self.hint(hwnd, hint);
         hwnd
     }
@@ -1060,6 +1922,10 @@ impl<'a> Builder<'a> {
         .unwrap_or_default();
         unsafe {
             SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            // A label in a smooth font is drawn by Orbit, the way the rest of the form's text is.
+            if class.as_wide() == w!("STATIC").as_wide() && crate::gfx::is_smooth(font) {
+                let _ = SetWindowSubclass(hwnd, Some(label_proc), LABEL_SUBCLASS, 0);
+            }
         }
         self.created.push(hwnd);
         hwnd
@@ -1077,6 +1943,9 @@ impl<'a> Builder<'a> {
         // With no characters there is no real address to hand to DrawTextW.
         if text.is_empty() {
             return 0;
+        }
+        if let Some(height) = crate::gfx::smooth_wrapped_height(text, font, width) {
+            return height;
         }
         let mut units: Vec<u16> = text.encode_utf16().collect();
         let mut rect = RECT { left: 0, top: 0, right: width, bottom: 0 };
@@ -1110,6 +1979,21 @@ impl<'a> Builder<'a> {
     /// The top of a page: its badge, its name, and a line on what it's for. Gives the name and
     /// the line.
     pub fn page_header(&mut self, title: &str, about: &str, glyph: char, color: crate::gfx::Rgb) -> (HWND, HWND) {
+        if self.style.quiet {
+            // Just the name and a line under it, with no badge.
+            let style = WINDOW_STYLE(SS_NOPREFIX.0);
+            let title_height = self.px(28);
+            let about_height = self.text_height(about, self.style.note, self.width).max(self.px(18));
+            let title_font = self.style.title;
+            let name = self.create(w!("STATIC"), title, style, (self.x, self.y, self.width, title_height), 0, title_font);
+            let note_font = self.style.note;
+            let line = self.create(w!("STATIC"), about, style, (self.x, self.y + title_height, self.width, about_height), ID_NOTE, note_font);
+            self.y += title_height + about_height;
+            self.advance(20);
+            self.found_heading.clear();
+            self.note_for = None;
+            return (name, line);
+        }
         let size = self.px(44);
         let gap = self.px(14);
         let left = self.x + size + gap;
@@ -1137,7 +2021,7 @@ impl<'a> Builder<'a> {
         self.gap(4);
         let font = self.style.bold;
         let hwnd = self.static_text(text, font, 0);
-        self.advance(8);
+        self.advance(if self.style.quiet { 4 } else { 8 });
         self.found_heading = text.to_string();
         self.note_for = None;
         hwnd
@@ -1145,9 +2029,12 @@ impl<'a> Builder<'a> {
 
     /// A plain caption for what's below it.
     pub fn caption(&mut self, text: &str) -> HWND {
-        let font = self.style.font;
+        let font = if self.style.quiet { self.style.bold } else { self.style.font };
+        if self.style.quiet {
+            self.gap(4);
+        }
         let hwnd = self.static_text(text, font, 0);
-        self.advance(6);
+        self.advance(if self.style.quiet { 4 } else { 6 });
         self.findable(text, hwnd, "");
         hwnd
     }
@@ -1176,7 +2063,7 @@ impl<'a> Builder<'a> {
     }
 
     fn note_on_switch(&mut self, switch: HWND, top: i32, text: &str) -> HWND {
-        let room = self.width + self.px(16) - self.px(8) - self.px(36 + 8 + 16);
+        let room = self.width + self.px(16) - self.px(8) - self.style.switch_size().0 - self.px(8 + 16);
         let note_height = self.text_height(text, self.style.note, room);
         let height = self.px(SWITCH_PAD_DIP) * 2 + self.px(20) + note_height;
         unsafe {
@@ -1310,6 +2197,10 @@ impl<'a> Builder<'a> {
 
     fn remember_field(&mut self, hwnd: HWND) {
         self.style.fields.push(hwnd);
+        unsafe {
+            // Once per window: the same subclass again only updates it.
+            let _ = SetWindowSubclass(self.parent, Some(field_parent_proc), FIELD_PARENT_SUBCLASS, 0);
+        }
         if self.style.is_dark() {
             unsafe {
                 let _ = SetWindowTheme(hwnd, w!("DarkMode_Explorer"), PCWSTR::null());
@@ -1415,7 +2306,9 @@ impl<'a> Builder<'a> {
         let widths = self.segments_width(items);
         let total: i32 = widths.iter().sum::<i32>() + self.px(6);
         let room = self.width * 60 / 100;
-        if (2..=5).contains(&items.len()) && total <= room && !self.style.theme.high_contrast {
+        // The quiet look keeps side-by-side choices to a few, so a row stays calm.
+        let most = if self.style.quiet { 3 } else { 5 };
+        if (2..=most).contains(&items.len()) && total <= room && !self.style.theme.high_contrast {
             return self.segmented(label, items, widths, total, selected, id);
         }
         self.drop_down(label, items, selected, id)
@@ -1476,7 +2369,7 @@ impl<'a> Builder<'a> {
             SendMessageW(hwnd, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(self.px(22) as isize)));
             SendMessageW(hwnd, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(self.px(28) as isize)));
             let surface = if self.open_card.is_some() { self.style.theme.card } else { self.style.theme.sidebar };
-            let look = Box::new(ComboLook { theme: self.style.theme, surface, font: self.style.font, chevron: self.style.icon_small, dpi: self.style.dpi });
+            let look = Box::new(ComboLook { theme: self.style.theme, surface, font: self.style.font, chevron: self.style.icon_small, dpi: self.style.dpi, quiet: self.style.quiet, hover: Cell::new(false) });
             let _ = SetWindowSubclass(hwnd, Some(combo_proc), COMBO_SUBCLASS, Box::into_raw(look) as usize);
             // The open list is a window of its own, with square corners unless it's told.
             let mut info = COMBOBOXINFO { cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
@@ -1640,6 +2533,20 @@ struct Segmented {
 }
 
 const SEGMENTED_CLASS: PCWSTR = w!("OrbitSegmented");
+
+/// Which of a control's motions: how lit it is from being pointed at, and where its state shows.
+pub const MOTION_HOVER: u32 = 0;
+pub const MOTION_STATE: u32 = 1;
+const MOTION_WIDTH: u32 = 2;
+/// How far its keyboard focus shows: a ring, or a text box's accent border.
+const MOTION_FOCUS: u32 = 3;
+/// The outline a search leaves on a row.
+const MOTION_FLASH: u32 = 4;
+/// A segmented picker's parts: each one's hover, then how chosen each is.
+const MOTION_PART_HOVER: u32 = 20;
+const MOTION_PART_CHOSEN: u32 = 60;
+/// A list's rows, each one's hover from here on.
+pub const MOTION_ROWS: u32 = 1000;
 /// Room either side of a choice's name.
 const SEGMENT_PAD_DIP: i32 = 14;
 
@@ -1721,32 +2628,55 @@ unsafe extern "system" fn segmented_proc(hwnd: HWND, message: u32, wparam: WPARA
                     let focused = GetFocus() == hwnd && style.focus_by_keyboard;
                     buffer.fill(surface);
                     let height = client.bottom;
-                    let radius = (height / 2) as f32;
-                    let track = if style.is_dark() { theme.field.mix(theme.sidebar, 0.35) } else { theme.keycap };
-                    if focused {
+                    let radius = if style.quiet { style.px(8) as f32 } else { (height / 2) as f32 };
+                    let track = if style.quiet && !theme.high_contrast {
+                        surface.mix(theme.text, if style.is_dark() { 0.05 } else { 0.045 })
+                    } else if style.is_dark() {
+                        theme.field.mix(theme.sidebar, 0.35)
+                    } else {
+                        theme.keycap
+                    };
+                    let shown = motion::follow(hwnd, MOTION_FOCUS, if focused { 1.0 } else { 0.0 }, motion::ring(focused));
+                    if shown > 0.0 {
                         let ring = 1.max(style.dpi as i32 / 96);
-                        buffer.fill_round_rect(0, 0, client.right, height, radius, theme.text);
+                        buffer.fill_round_rect(0, 0, client.right, height, radius, track.mix(theme.text, shown));
                         buffer.fill_round_rect(ring, ring, client.right - ring * 2, height - ring * 2, radius - ring as f32, track);
                     } else {
                         buffer.fill_round_rect(0, 0, client.right, height, radius, track);
+                    }
+                    // The chosen part glides from the last choice to this one, under the names.
+                    let chosen_left = inset + control.widths.iter().take(control.selected).sum::<i32>();
+                    let chosen_width = control.widths.get(control.selected).copied().unwrap_or(0);
+                    // Wherever it is on its way, between pixels too, so it glides evenly.
+                    let left = motion::follow(hwnd, MOTION_STATE, chosen_left as f32, motion::SLIDE);
+                    let width = motion::follow(hwnd, MOTION_WIDTH, chosen_width as f32, motion::SLIDE);
+                    let (top, tall) = (inset as f32, (height - inset * 2) as f32);
+                    if style.quiet && !theme.high_contrast {
+                        let lift = if style.is_dark() { surface.mix(theme.text, 0.13) } else { crate::gfx::Rgb(255, 255, 255) };
+                        let lift = if enabled { lift } else { lift.mix(track, 0.5) };
+                        if style.is_dark() {
+                            buffer.fill_round_rect_at(left, top, width, tall, radius - inset as f32, lift);
+                        } else {
+                            // A hairline keeps white on near-white from vanishing.
+                            let line = 1.max(style.dpi as i32 / 96) as f32;
+                            buffer.fill_round_rect_at(left, top, width, tall, radius - inset as f32, style.outline());
+                            buffer.fill_round_rect_at(left + line, top + line, width - line * 2.0, tall - line * 2.0, radius - inset as f32 - line, lift);
+                        }
+                    } else {
+                        let lift = if style.is_dark() { theme.keycap_on_selection } else { theme.card };
+                        let lift = if enabled { lift } else { lift.mix(track, 0.5) };
+                        buffer.fill_round_rect_at(left, top, width, tall, radius - inset as f32, lift);
                     }
                     let mut left = inset;
                     for (at, width) in control.widths.iter().enumerate() {
                         let chosen = at == control.selected;
                         let part = RECT { left, top: 0, right: left + width, bottom: height };
-                        if chosen {
-                            let lift = if style.is_dark() { theme.keycap_on_selection } else { theme.card };
-                            let lift = if enabled { lift } else { lift.mix(track, 0.5) };
-                            buffer.fill_round_rect(left, inset, *width, height - inset * 2, radius - inset as f32, lift);
-                        }
-                        let ink = if !enabled {
-                            theme.tertiary
-                        } else if chosen || control.hover == Some(at) {
-                            theme.text
-                        } else {
-                            theme.secondary
-                        };
-                        buffer.text_centered(&control.items[at], if chosen { style.bold } else { style.font }, ink, part);
+                        // A name brightens as it's pointed at or chosen, in step with the lift.
+                        let lit = motion::follow(hwnd, MOTION_PART_HOVER + at as u32, if control.hover == Some(at) { 1.0 } else { 0.0 }, motion::HOVER);
+                        let picked = motion::follow(hwnd, MOTION_PART_CHOSEN + at as u32, if chosen { 1.0 } else { 0.0 }, motion::SLIDE);
+                        let ink = if enabled { theme.secondary.mix(theme.text, lit.max(picked)) } else { theme.tertiary };
+                        let font = if chosen && !style.quiet { style.bold } else { style.font };
+                        buffer.text_centered(&control.items[at], font, ink, part);
                         left += width;
                     }
                     buffer.copy_to_dc(dc);
@@ -1819,6 +2749,7 @@ unsafe extern "system" fn segmented_proc(hwnd: HWND, message: u32, wparam: WPARA
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                motion::forget(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(control as *mut Segmented));
                 DefWindowProcW(hwnd, message, wparam, lparam)
@@ -1838,6 +2769,9 @@ struct ComboLook {
     font: HFONT,
     chevron: HFONT,
     dpi: u32,
+    /// Only the value and a chevron until pointed at, focused or open.
+    quiet: bool,
+    hover: Cell<bool>,
 }
 
 fn combo_item_text(combo: HWND, index: usize) -> String {
@@ -1868,7 +2802,32 @@ unsafe extern "system" fn combo_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
                     let px = |value: i32| scale(value, look.dpi);
                     buffer.fill(look.surface);
                     let enabled = IsWindowEnabled(hwnd).as_bool();
-                    let border = if GetFocus() == hwnd { theme.accent } else { theme.divider };
+                    if look.quiet && !theme.high_contrast {
+                        let focused = GetFocus() == hwnd;
+                        let open = SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None).0 != 0;
+                        let strong = enabled && (focused || open);
+                        let lit = motion::follow(hwnd, MOTION_HOVER, if enabled && (look.hover.get() || strong) { 1.0 } else { 0.0 }, motion::HOVER);
+                        let firm = motion::follow(hwnd, MOTION_STATE, if strong { 1.0 } else { 0.0 }, motion::HOVER);
+                        if lit > 0.0 {
+                            let fill = theme.selection.mix(look.surface, 0.4 - 0.2 * firm);
+                            buffer.fill_round_rect(0, 0, client.right, client.bottom, px(7) as f32, look.surface.mix(fill, lit));
+                        }
+                        // The value sits against its chevron, at the right, as a row's value does.
+                        let chevron = RECT { left: client.right - px(24), top: 0, right: client.right - px(6), bottom: client.bottom };
+                        let selected = SendMessageW(hwnd, CB_GETCURSEL, None, None).0;
+                        if selected >= 0 {
+                            let text = combo_item_text(hwnd, selected as usize);
+                            let ink = if enabled { theme.text } else { theme.tertiary };
+                            buffer.text(&text, look.font, ink, RECT { left: px(8), top: 0, right: chevron.left, bottom: client.bottom }, true);
+                        }
+                        let ink = if enabled { theme.secondary } else { theme.tertiary };
+                        buffer.text_centered("", look.chevron, ink, chevron);
+                        buffer.copy_to_dc(dc);
+                        let _ = EndPaint(hwnd, &ps);
+                        return LRESULT(0);
+                    }
+                    let lift = motion::follow(hwnd, MOTION_FOCUS, if GetFocus() == hwnd { 1.0 } else { 0.0 }, motion::HOVER);
+                    let border = theme.divider.mix(theme.accent, lift);
                     let inset = 1.max(look.dpi as i32 / 96);
                     buffer.fill_round_rect(0, 0, client.right, client.bottom, px(RADIUS_FIELD) as f32, border);
                     let fill = if enabled { theme.field } else { theme.field.mix(look.surface, 0.5) };
@@ -1891,6 +2850,22 @@ unsafe extern "system" fn combo_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return result;
+            }
+            WM_MOUSEMOVE if look.quiet && !look.hover.get() => {
+                look.hover.set(true);
+                let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            // WM_MOUSELEAVE
+            0x02A3 if look.quiet => {
+                look.hover.set(false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             // A closed drop-down would change its value on a wheel turn. Scroll the page instead.
             WM_MOUSEWHEEL if SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None).0 == 0 => {
@@ -1977,16 +2952,70 @@ pub fn set_text_only(hwnd: HWND, text: &str) {
     }
 }
 
+const LABEL_SUBCLASS: usize = 0x4F52_4C42;
+
+/// Paints a label through DirectWrite. Its colours and background come from the parent, as a
+/// plain label's would, by asking it with `WM_CTLCOLORSTATIC`.
+unsafe extern "system" fn label_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match message {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut paint);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if let Some(mut buffer) = Backbuffer::new(client.right.max(1), client.bottom.max(1)) {
+                    let parent = GetParent(hwnd).unwrap_or_default();
+                    SetTextColor(buffer.dc, COLORREF(0));
+                    SetBkColor(buffer.dc, COLORREF(0xFFFFFF));
+                    let _ = SendMessageW(parent, WM_CTLCOLORSTATIC, Some(WPARAM(buffer.dc.0 as usize)), Some(LPARAM(hwnd.0 as isize)));
+                    let from = |color: COLORREF| crate::gfx::Rgb((color.0 & 0xFF) as u8, ((color.0 >> 8) & 0xFF) as u8, ((color.0 >> 16) & 0xFF) as u8);
+                    let (ink, surface) = (from(GetTextColor(buffer.dc)), from(GetBkColor(buffer.dc)));
+                    buffer.fill(surface);
+                    let font = HFONT(SendMessageW(hwnd, WM_GETFONT, None, None).0 as *mut _);
+                    let length = GetWindowTextLengthW(hwnd);
+                    let mut units = vec![0u16; length as usize + 1];
+                    let copied = GetWindowTextW(hwnd, &mut units);
+                    let text = String::from_utf16_lossy(&units[..copied.max(0) as usize]);
+                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    if style & SS_CENTERIMAGE.0 != 0 {
+                        buffer.text(&text, font, ink, client, false);
+                    } else {
+                        buffer.text_wrapped(&text, font, ink, client);
+                    }
+                    buffer.copy_to_dc(dc);
+                }
+                let _ = EndPaint(hwnd, &paint);
+                LRESULT(0)
+            }
+            WM_SETTEXT | WM_ENABLE => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                result
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(label_proc), LABEL_SUBCLASS);
+                DefSubclassProc(hwnd, message, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
 /// How tall this text is at this width, in the control's own font.
 pub fn text_height_in(control: HWND, text: &str, width: i32) -> i32 {
     if text.is_empty() {
         return 0;
     }
+    let font = HFONT(unsafe { SendMessageW(control, WM_GETFONT, None, None) }.0 as *mut _);
+    if let Some(height) = crate::gfx::smooth_wrapped_height(text, font, width) {
+        return height;
+    }
     let mut units: Vec<u16> = text.encode_utf16().collect();
     let mut rect = RECT { left: 0, top: 0, right: width, bottom: 0 };
     unsafe {
         let dc = GetDC(Some(control));
-        let font = HFONT(SendMessageW(control, WM_GETFONT, None, None).0 as *mut _);
         let previous = SelectObject(dc, font.into());
         DrawTextW(dc, &mut units, &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(dc, previous);
@@ -2097,8 +3126,9 @@ impl Style {
         let theme = &self.theme;
         let px = |value: i32| self.px(value);
         buffer.fill(theme.card);
-        if selected || hover.is_some() {
-            let fill = if selected { theme.selection } else { theme.selection.mix(theme.card, 0.5) };
+        let lit = motion::follow_in(item.hwndItem, MOTION_ROWS + item.itemID, if hover.is_some() { 1.0 } else { 0.0 }, motion::row(hover.is_some()), item.hwndItem, item.rcItem);
+        if selected || lit > 0.0 {
+            let fill = if selected { theme.selection } else { theme.card.mix(theme.selection.mix(theme.card, 0.5), lit) };
             buffer.fill_round_rect(0, px(2), width, height - px(4), px(RADIUS_SELECTION) as f32, fill);
         }
         let size = px(32);
@@ -2152,12 +3182,15 @@ impl Style {
             buffer.text_centered(text, self.small, ink, RECT { left: span.0, top, right: span.1, bottom: top + tall });
         };
         // A row's actions show when it's being pointed at or is what the keyboard acts on.
-        if armed || selected || hover.is_some() {
-            button(&mut buffer, edit, "Edit", theme.text, hover == Some(ListPart::Edit));
+        // They fade with the row's hover.
+        let shown = if armed || selected { 1.0 } else { lit };
+        if shown > 0.0 {
+            let under = if selected { theme.selection } else { theme.card.mix(theme.selection.mix(theme.card, 0.5), lit) };
+            button(&mut buffer, edit, "Edit", under.mix(theme.text, shown), hover == Some(ListPart::Edit));
             if armed {
                 self.draw_armed_action(&mut buffer, delete, height);
             } else {
-                button(&mut buffer, delete, "Delete", theme.secondary, hover == Some(ListPart::Delete));
+                button(&mut buffer, delete, "Delete", under.mix(theme.secondary, shown), hover == Some(ListPart::Delete));
             }
         }
         buffer.copy_to_dc_at(item.hDC, item.rcItem.left, item.rcItem.top);
@@ -2215,6 +3248,48 @@ mod tests {
 
     fn deleted_from(text: &str, caret: usize) -> usize {
         word_start(&units(text), caret)
+    }
+
+    /// Runs a glide from 0 to `end` at `fps` frames a second, and gives every place it was.
+    fn glide(end: f32, fps: f32, ease_ms: f32, least: f32) -> Vec<f32> {
+        let mut places = vec![0.0f32];
+        while *places.last().unwrap() != end && places.len() < 10_000 {
+            places.push(glide_step(*places.last().unwrap(), end, 1.0 / fps, ease_ms, least));
+        }
+        places
+    }
+
+    #[test]
+    fn a_glide_arrives_without_passing_its_end_or_turning_back() {
+        for end in [300.0f32, -300.0, 7.0, 0.4] {
+            for fps in [60.0f32, 144.0, 300.0] {
+                let places = glide(end, fps, 60.0, 160.0);
+                assert_eq!(*places.last().unwrap(), end, "to {end} at {fps}");
+                for pair in places.windows(2) {
+                    assert!((pair[1] - pair[0]) * end.signum() > 0.0, "turned back: {pair:?}");
+                    assert!(pair[1].abs() <= end.abs(), "passed the end: {pair:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_glide_takes_about_as_long_whatever_the_frame_rate() {
+        let seconds = |fps: f32| (glide(300.0, fps, 60.0, 160.0).len() - 1) as f32 / fps;
+        let (slow, fast) = (seconds(60.0), seconds(300.0));
+        assert!((slow - fast).abs() < 0.03, "{slow} and {fast}");
+        assert!(fast < 0.35, "{fast}");
+    }
+
+    #[test]
+    fn a_glide_starts_fast_and_never_creeps() {
+        let places = glide(300.0, 300.0, 60.0, 160.0);
+        let steps: Vec<f32> = places.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(steps[0] > 10.0, "{}", steps[0]);
+        // Never slower than the least speed, but for the last step, which is whatever is left.
+        for step in &steps[..steps.len() - 1] {
+            assert!(*step >= 160.0 / 300.0 - 0.001, "{step}");
+        }
     }
 
     #[test]
@@ -2331,9 +3406,25 @@ mod tests {
 
     #[test]
     fn a_wheel_notch_follows_the_windows_setting() {
-        assert_eq!(wheel_pixels(120, 3, 20), 60);
-        assert_eq!(wheel_pixels(-120, 3, 20), -60);
-        assert_eq!(wheel_pixels(30, 3, 20), 15, "fine-grained wheels move a little");
+        let mut rest = 0;
+        assert_eq!(wheel_pixels(120, 3, 20, &mut rest), 60);
+        assert_eq!(wheel_pixels(-120, 3, 20, &mut rest), -60);
+        assert_eq!(wheel_pixels(30, 3, 20, &mut rest), 15, "fine-grained wheels move a little");
+        assert_eq!((wheel_pixels(1, 1, 20, &mut rest), wheel_pixels(5, 1, 20, &mut rest)), (0, 1), "slow strokes add up");
+        let mut rest = 0;
+        assert_eq!(wheel_pixels(120, 0, 20, &mut rest), 0, "a wheel set to scroll nothing scrolls nothing");
+    }
+
+    #[test]
+    fn a_wheel_notch_is_never_more_than_a_screen() {
+        assert_eq!(wheel_notch(0, 40, 600), None, "set to scroll nothing");
+        assert_eq!(wheel_notch(3, 40, 600), Some((3, 40)));
+        assert_eq!(wheel_notch(u32::MAX, 40, 600), Some((1, 560)), "a screen at a time, less a line");
+        assert_eq!(wheel_notch(30, 40, 600), Some((1, 560)), "thirty lines are more than shows");
+        assert_eq!(wheel_notch(14, 40, 600), Some((1, 560)), "and so are exactly as many as show");
+        assert_eq!(wheel_notch(13, 40, 600), Some((13, 40)));
+        assert_eq!(wheel_notch(3, 40, 100), Some((1, 60)), "a short window");
+        assert_eq!(wheel_notch(3, 40, 30), Some((1, 40)), "one shorter than a line still moves by a line");
     }
 
     #[test]

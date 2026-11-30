@@ -25,7 +25,7 @@ use orbit_core::settings::{Appearance, IconStyle};
 use orbit_core::{Action, Builtin, Settings};
 use orbit_hotkeys::chord::{is_reserved_on_windows, is_usable_global};
 use orbit_hotkeys::{Chord, HyperMode, Mods, TapBehavior};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,7 +33,7 @@ use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST,
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    EnableWindow, GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
     VK_F2, VK_LBUTTON, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -101,7 +101,15 @@ const WINDOW_MIN_WIDTH_DIP: i32 = 640;
 const WINDOW_HEIGHT_DIP: i32 = 720;
 /// The message area at the foot of the page list.
 const STATUS_DIP: i32 = 96;
-const PAGE_ROW_DIP: i32 = 36;
+const PAGE_ROW_DIP: i32 = 30;
+/// Room above a page that starts a group in the page list, for the group's name.
+const PAGE_GROUP_DIP: i32 = 28;
+/// The page list's groups: the page each starts at, and its name. General and Search come first,
+/// with no name over them.
+const PAGE_GROUPS: [(usize, &str); 3] = [(PAGE_HOTKEYS, "Keyboard"), (PAGE_CLIPBOARD, "Your things"), (PAGE_EXTENSIONS, "Manage")];
+/// Where the search box sits at the top of the page list, and how far below it the pages start.
+const RAIL_TOP_DIP: i32 = 12;
+const RAIL_PAD_DIP: i32 = 10;
 const HOTKEY_ROW_DIP: i32 = 40;
 const PICKER_ROW_DIP: i32 = 36;
 const PICKER_ICON_DIP: i32 = 22;
@@ -212,10 +220,30 @@ const STATUS_TIMER: usize = 2;
 const ARM_TIMER: usize = 3;
 /// Takes away the outline round a setting that a search went to.
 const FLASH_TIMER: usize = 4;
+/// Once, a moment after the window opens, for what the first change of page would wait for.
+const WARM_TIMER: usize = 5;
+const WARM_AFTER_MS: u32 = 120;
+/// How long after a held key last moved the page list's selection the page it's on can be
+/// made: long enough for the selection to have all but arrived there, since making the page
+/// stops it for a moment wherever it is.
+const TURN_TIMER: usize = 6;
+const TURN_AFTER_MS: u32 = 70;
+/// How long a held key can go without moving the selection before it's taken as let go. The
+/// slowest a keyboard repeats is every 400 ms. A key's release can go missing, as when the
+/// screen locks with it down, and the page mustn't wait for ever for it.
+const TURN_GIVES_UP_MS: u32 = 1000;
 const FLASH_MS: u32 = 1800;
-/// Moves an extension's accordion along as it opens or closes.
-const UNFOLD_TIMER: usize = 5;
-const UNFOLD_FRAME_MS: u32 = 10;
+/// How quickly a glide closes on where it's going: in this long it covers about two thirds of
+/// the way left, so it eases out and a second turn of the wheel carries on without a jolt. A
+/// touchpad's or a free-spinning wheel's fine steps follow the fingers more tightly.
+const SCROLL_EASE_MS: f32 = 60.0;
+const SCROLL_FINE_EASE_MS: f32 = 14.0;
+/// The slowest a glide goes, in DIP a second, so its last few pixels arrive at a steady pace
+/// rather than creeping in one at a time. With it, a notch of a wheel settles in about 170 ms.
+const SCROLL_LEAST_DIP: i32 = 160;
+/// How long the last page's picture takes to fade away over the new one, fastest at first: the
+/// same as the launcher's own change from one view to the next.
+const PAGE_FADE: std::time::Duration = crate::motion::CROSSFADE;
 /// How long typing has to pause before a text box saves.
 const TEXT_SAVE_DELAY_MS: u32 = 500;
 const SAVED_MS: u32 = 2200;
@@ -327,6 +355,13 @@ struct ExtControls {
 const ID_GITHUB: i32 = 153;
 /// GitHub's tool was installed, or its sign-in window closed. A message to say may come with it.
 const WM_SETTINGS_GITHUB: u32 = WM_APP + 52;
+/// The page someone chose is laid out and can be drawn.
+const WM_SETTINGS_PAGE_READY: u32 = WM_APP + 56;
+/// The key that was held down in the page list has been let go, or the list has lost the
+/// keyboard with it still down.
+const WM_SETTINGS_TURN: u32 = WM_APP + 57;
+/// The control that had the keyboard was hidden with its page.
+const WM_SETTINGS_FOCUS: u32 = WM_APP + 58;
 
 thread_local! {
     static GITHUB_BUSY: Cell<bool> = const { Cell::new(false) };
@@ -1044,8 +1079,9 @@ fn set_ext_open(s: &mut State, e: usize, open: bool) {
             unfold.started -= std::time::Duration::from_secs_f32(unfold_resume(from, open) * ms / 1000.0);
         }
         s.unfolding.push(unfold);
-        unsafe {
-            SetTimer(Some(window_of(s)), UNFOLD_TIMER, UNFOLD_FRAME_MS, None);
+        // With no frames to be had, they're all open or shut at once.
+        if !start_frames(s) {
+            s.unfolding.clear();
         }
     }
     // Its row's words, which a screen reader hears, say whether it's open.
@@ -1069,16 +1105,10 @@ fn toggle_ext_open(s: &mut State, e: usize) {
     set_ext_open(s, e, open);
 }
 
-/// Whether Windows is set to show animations, as Settings → Accessibility → Visual effects says.
+/// Whether things move: the Animations switch and Windows' animation effects, as every motion
+/// in here.
 fn animations_on() -> bool {
-    if forms::is_preview() {
-        return false;
-    }
-    let mut on = windows::core::BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-    }
-    on.as_bool()
+    forms::motion::enabled()
 }
 
 /// A frame of the extensions sliding open or shut: each command's row as tall as it shows, the
@@ -1091,11 +1121,6 @@ fn step_unfold(s: &mut State) {
     s.unfolding = going;
     let finished_closing = done.iter().any(|u| !u.opening);
     let opening: Vec<usize> = s.unfolding.iter().chain(&done).filter(|u| u.opening).map(|u| u.entry).collect();
-    if s.unfolding.is_empty() {
-        unsafe {
-            let _ = KillTimer(Some(window_of(s)), UNFOLD_TIMER);
-        }
-    }
     if finished_closing {
         // Their rows go, which sizes the table too.
         refresh_table(s, t);
@@ -1122,6 +1147,10 @@ fn step_unfold(s: &mut State) {
 /// Scrolls the page down as far as an opening extension's last command, but never so far that its
 /// own row goes off the top.
 fn follow_unfold(s: &mut State, e: usize) {
+    // Only its own page is its to scroll. Another can be showing before it has finished opening.
+    if s.page != PAGE_EXTENSIONS {
+        return;
+    }
     let t = TABLE_EXTENSIONS;
     let rows = &s.tables[t].rows;
     let Some(first) = rows.iter().position(|row| *row == SearchRow::Extension(e)) else { return };
@@ -1333,6 +1362,37 @@ fn unfolding_place(s: &State, t: usize, at: usize) -> Option<(f32, usize, usize)
     Some((unfold.shown(), at - head - 1, count))
 }
 
+thread_local! {
+    /// How tall each row is to be in the two lists whose rows differ: what the search found,
+    /// and the extensions. A list asks as each row is added, which is while whatever is filling
+    /// it has the window's state. So the heights are worked out first and left here, and the
+    /// answer takes nothing of the window's.
+    ///
+    /// A list only ever asks about a row as it's added, so this is read then and at no other
+    /// time, and everything that adds a row leaves that row's height first: `refresh_table`
+    /// and `refresh_find` for all of them, `retext_table_row` for the one it puts back.
+    /// Between those it can be out of date, as while an extension slides open.
+    static ROW_HEIGHTS: RefCell<[Vec<u32>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+}
+const HEIGHTS_FOUND: usize = 0;
+const HEIGHTS_EXTENSIONS: usize = 1;
+
+/// Leaves the heights of the rows a list is about to be given where it can ask for them.
+fn set_row_heights(list: usize, heights: Vec<u32>) {
+    ROW_HEIGHTS.with(|all| all.borrow_mut()[list] = heights);
+}
+
+/// The same for one row that's about to be put back.
+fn set_row_height(list: usize, at: usize, height: u32) {
+    ROW_HEIGHTS.with(|all| {
+        let heights = &mut all.borrow_mut()[list];
+        if heights.len() <= at {
+            heights.resize(at + 1, height);
+        }
+        heights[at] = height;
+    });
+}
+
 /// How tall a row is, in DIP, when it's all showing.
 fn table_row_dip(s: &State, t: usize, at: usize) -> i32 {
     if t == TABLE_SEARCH {
@@ -1366,6 +1426,11 @@ fn refresh_table(s: &mut State, t: usize) {
     let hover = was_hover.and_then(|(row, cell)| find(row).map(|at| (at, cell)));
     let keep = was_chosen.and_then(find);
     s.tables[t].hover = hover;
+    // Rows have moved, so their hovers start again where they are now.
+    forms::motion::forget(list);
+    if t == TABLE_EXTENSIONS {
+        set_row_heights(HEIGHTS_EXTENSIONS, (0..s.tables[t].rows.len()).map(|at| table_row_px(s, t, at) as u32).collect());
+    }
     unsafe {
         SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
         SendMessageW(list, LB_RESETCONTENT, None, None);
@@ -1479,6 +1544,11 @@ fn retext_table_row(s: &State, t: usize, at: usize) {
     }
     let list = s.tables[t].list;
     let text = wide(&search_row_text(s, t, at));
+    if t == TABLE_EXTENSIONS {
+        // The list asks how tall the row is as it's put back. As tall as it is now: a slide
+        // may have changed that since the table was filled.
+        set_row_height(HEIGHTS_EXTENSIONS, at, table_row_px(s, t, at) as u32);
+    }
     unsafe {
         let chosen = SendMessageW(list, LB_GETCURSEL, None, None).0;
         SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
@@ -1762,13 +1832,8 @@ fn draw_table_item(s: &mut State, t: usize, item: &DRAWITEMSTRUCT) {
                 let (top, bottom) = (if first { 0 } else { -radius * 2 }, if last { height } else { height + radius * 2 });
                 buffer.fill_round_rect(0, top, width, bottom - top, radius as f32, ground);
             }
-            let surface = if chosen {
-                theme.selection
-            } else if hover.is_some() {
-                theme.selection.mix(ground, 0.5)
-            } else {
-                ground
-            };
+            let lit = forms::motion::follow_in(table.list, forms::MOTION_ROWS + at as u32, if hover.is_some() { 1.0 } else { 0.0 }, forms::motion::row(hover.is_some()), table.list, item.rcItem);
+            let surface = if chosen { theme.selection } else { ground.mix(theme.selection.mix(ground, 0.5), lit) };
             if surface != ground {
                 buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, surface);
             }
@@ -2329,6 +2394,26 @@ struct State {
     /// How tall each page's controls run, as laid out.
     page_heights: Vec<i32>,
     scroll: i32,
+    /// While the page glides to `scroll`: exactly where it is, and when it got there.
+    scroll_glide: Option<(f32, std::time::Instant)>,
+    /// How tightly the glide follows, as `SCROLL_EASE_MS`.
+    scroll_ease: f32,
+    /// A new page showing: when the last one's picture started to fade away over it, the
+    /// window that shows the picture, and the picture.
+    page_fade: Option<std::time::Instant>,
+    veil: HWND,
+    veil_shot: Option<Backbuffer>,
+    /// How strong the veil's picture last showed, out of 255.
+    veil_alpha: u8,
+    /// The new page is laid out under the picture and waits to be drawn, before the fade starts.
+    fade_waits: bool,
+    /// What had the keyboard when the window was last left, to give it back.
+    focus_kept: HWND,
+    /// Where the page window really is, which trails `scroll` during a glide.
+    scroll_shown: i32,
+    /// What small wheel steps, as from a touchpad, have moved short of a whole pixel, in
+    /// 120ths of a pixel, so slow strokes still add up.
+    wheel_rest: i32,
     /// Where on the thumb the pointer took hold of it, while dragging.
     thumb_grab: Option<i32>,
     /// The control the page last scrolled to show.
@@ -2421,6 +2506,14 @@ fn follow_icon_style(s: &State) {
 
 fn show_page(state: &mut State, page: usize) {
     end_flash(state);
+    // Its row is gone with the page, so its outline goes at once rather than fading over another.
+    state.style.drop_flash();
+    // And whatever page a held key was on its way to: this is the page now.
+    if PAGE_TURN.with(|turn| turn.take()).is_some() {
+        unsafe {
+            let _ = KillTimer(Some(window_of(state)), TURN_TIMER);
+        }
+    }
     state.page = page;
     let table = match page {
         PAGE_SEARCH => Some(TABLE_SEARCH),
@@ -2430,19 +2523,46 @@ fn show_page(state: &mut State, page: usize) {
     if let Some(t) = table.filter(|t| !state.tables[*t].filled) {
         refresh_table(state, t);
     }
+    // Only the controls that change, shown and hidden in one go: one at a time, each makes
+    // Windows work out again what every other one covers, which took longer than drawing them.
+    let mut changes = Vec::new();
     for (i, controls) in state.pages.iter().enumerate() {
         for control in controls {
             let hidden_by_mode = if state.text_mode { state.list_controls.contains(control) } else { state.text_controls.contains(control) };
             let show = i == page && !hidden_by_mode;
-            unsafe {
-                let _ = ShowWindow(*control, if show { SW_SHOW } else { SW_HIDE });
+            let shown = unsafe { GetWindowLongPtrW(*control, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
+            if show != shown {
+                changes.push((*control, show));
             }
         }
     }
+    forms::show_together(&changes);
     lay_out_page(state);
     // Text box fields are painted by the page, so they change with it too.
     unsafe {
         let _ = InvalidateRect(Some(state.content), None, false);
+        // A control hidden with the rest keeps the keyboard if it had it, as when a page is
+        // left by Enter on a row of its own list, and keys would go on to something nobody
+        // can see. It's moved on once this has let go of the window's state: moving it tells
+        // the controls and the window there and then.
+        let keyboard = GetFocus();
+        if IsChild(state.content, keyboard).as_bool() && !IsWindowVisible(keyboard).as_bool() {
+            let _ = PostMessageW(Some(window_of(state)), WM_SETTINGS_FOCUS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The keyboard was on a control that's been hidden with its page. It goes to the first thing
+/// on the page showing now that can use it, or to the page list if there's nothing. Only if
+/// it's still on something hidden: whatever changed the page may have put it somewhere since.
+/// Given the window, and not its state, of which nothing is held while the keyboard moves.
+fn keyboard_off_hidden(root: HWND) {
+    let Some((content, to)) = state(root).map(|s| (s.content, first_stop(s, s.page).unwrap_or(s.list))) else { return };
+    unsafe {
+        let keyboard = GetFocus();
+        if IsChild(content, keyboard).as_bool() && !IsWindowVisible(keyboard).as_bool() {
+            forms::focus(to);
+        }
     }
 }
 
@@ -2461,7 +2581,9 @@ fn page_height(s: &State) -> i32 {
 /// Sizes the moving window to the page and goes back to its top.
 fn lay_out_page(s: &mut State) {
     let view = view_height(s);
+    stop_glide(s);
     s.scroll = 0;
+    s.scroll_shown = 0;
     s.thumb_grab = None;
     let mut bounds = RECT::default();
     unsafe {
@@ -2471,22 +2593,372 @@ fn lay_out_page(s: &mut State) {
     }
 }
 
+/// Stops a glide where it is, without moving the page.
+fn stop_glide(s: &mut State) -> bool {
+    s.scroll_glide.take().is_some()
+}
+
+/// Scrolls the page there smoothly, carrying on from wherever it is if it's already gliding.
+/// `scroll` says where it's going at once, so a second turn of the wheel adds to the first, and
+/// the glide bends towards the new end rather than starting over.
+fn glide_to(s: &mut State, wanted: i32) {
+    glide_with(s, wanted, SCROLL_EASE_MS);
+}
+
+fn glide_with(s: &mut State, wanted: i32, ease: f32) {
+    if !animations_on() {
+        scroll_to(s, wanted);
+        return;
+    }
+    let scroll = forms::clamp_scroll(wanted, page_height(s), view_height(s));
+    if scroll == s.scroll && s.scroll_glide.is_none() {
+        return;
+    }
+    if s.scroll_glide.is_none() {
+        s.scroll_glide = Some((s.scroll_shown as f32, std::time::Instant::now()));
+    }
+    s.scroll = scroll;
+    s.scroll_ease = ease;
+    if !start_frames(s) {
+        scroll_to(s, wanted);
+    }
+}
+
+/// Moves a glide on to where it should be by now. True if the page moved, and wants drawing.
+fn step_glide(s: &mut State) -> bool {
+    let Some((at, last)) = s.scroll_glide else { return false };
+    let now = std::time::Instant::now();
+    let elapsed = now.saturating_duration_since(last).as_secs_f32();
+    let least = forms::scale(SCROLL_LEAST_DIP, s.style.dpi) as f32;
+    let at = forms::glide_step(at, s.scroll as f32, elapsed, s.scroll_ease, least);
+    s.scroll_glide = if at == s.scroll as f32 { None } else { Some((at, now)) };
+    let y = forms::clamp_scroll(at.round() as i32, page_height(s), view_height(s));
+    if y == s.scroll_shown {
+        return false;
+    }
+    s.scroll_shown = y;
+    unsafe {
+        let _ = SetWindowPos(s.content, None, 0, -y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        // Only the thumb's gutter is the view's own to draw.
+        let mut client = RECT::default();
+        let _ = GetClientRect(s.view, &mut client);
+        let gutter = RECT { left: client.right - forms::scale(SCROLL_GUTTER_DIP, s.style.dpi), ..client };
+        let _ = InvalidateRect(Some(s.view), Some(&gutter), false);
+    }
+    true
+}
+
 fn scroll_to(s: &mut State, wanted: i32) {
     let scroll = forms::clamp_scroll(wanted, page_height(s), view_height(s));
-    if scroll == s.scroll {
+    // A glide stops where it is told to be instead.
+    let gliding = stop_glide(s);
+    if scroll == s.scroll && !gliding && scroll == s.scroll_shown {
         return;
     }
     s.scroll = scroll;
+    s.scroll_shown = scroll;
     unsafe {
         let _ = SetWindowPos(s.content, None, 0, -scroll, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         let _ = InvalidateRect(Some(s.view), None, false);
     }
 }
 
+/// Frames for whatever's moving on the page, from the forms' clock: in step with the screen, and
+/// with the controls' own fades and slides. False if there are none to be had, and whatever
+/// was to move has to be put where it's going instead.
+fn start_frames(s: &State) -> bool {
+    forms::motion::drive(window_of(s), frame_of)
+}
+
+fn frame_of(root: HWND) -> bool {
+    let Some((view, more, moved)) = state(root).map(|s| {
+        let (more, moved) = frame(s);
+        (s.view, more, moved)
+    }) else {
+        return false;
+    };
+    if moved {
+        draw_now(view);
+    }
+    more
+}
+
+/// A frame: everything moving moves on. Whether anything still is, and whether the page moved
+/// and wants drawing.
+fn frame(s: &mut State) -> (bool, bool) {
+    if !s.unfolding.is_empty() {
+        step_unfold(s);
+    }
+    step_page_fade(s);
+    let moved = step_glide(s);
+    (s.scroll_glide.is_some() || s.page_fade.is_some() || !s.unfolding.is_empty(), moved)
+}
+
+/// Draws the page now, in this frame, rather than whenever the window next gets round to it.
+/// Drawing asks for the window's state, so whoever calls this must have let go of it first:
+/// it takes the page's window rather than the state for that reason.
+fn draw_now(view: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(view), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+}
+
+/// How strong the last page's picture is over the new one, this long after it began to fade,
+/// out of 255.
+fn fade_strength(started: std::time::Instant) -> u8 {
+    let t = crate::motion::progress(started, PAGE_FADE, std::time::Instant::now());
+    (255.0 * (1.0 - crate::motion::ease_out_quart(t))).round() as u8
+}
+
+/// Gives the veil a picture and how strongly to show it, both in one go, so the screen never
+/// has one without the other.
+fn fill_veil(veil: HWND, shot: &Backbuffer, strength: u8) -> bool {
+    let size = SIZE { cx: shot.width, cy: shot.height };
+    let from = POINT::default();
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: 0 };
+    unsafe { UpdateLayeredWindow(veil, None, None, Some(&size), Some(shot.dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok() }
+}
+
+/// Changes only how strongly the veil shows the picture it has.
+fn fade_veil(veil: HWND, strength: u8) -> bool {
+    let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: strength, AlphaFormat: 0 };
+    unsafe { UpdateLayeredWindow(veil, None, None, None, None, None, COLORREF(0), Some(&blend), ULW_ALPHA).is_ok() }
+}
+
+/// The page as it shows now, to stay over the one chosen instead until that's drawn, and then
+/// fade away. `None` if it can't be taken.
+fn page_picture(s: &State) -> Option<Backbuffer> {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(s.view, &mut client);
+        let (width, height) = (client.right, client.bottom);
+        if width < 1 || height < 1 {
+            return None;
+        }
+        let shot = Backbuffer::new(width, height)?;
+        let dc = GetDC(Some(s.view));
+        let copied = BitBlt(shot.dc, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY).is_ok();
+        ReleaseDC(Some(s.view), dc);
+        if !copied {
+            return None;
+        }
+        // Part way through another change, the page before that one still shows through, and it
+        // isn't part of what the window itself holds. It goes in as strongly as it last showed,
+        // so the picture is exactly what's on the screen.
+        if let Some(earlier) = &s.veil_shot
+            && earlier.width == width
+            && earlier.height == height
+        {
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: s.veil_alpha, AlphaFormat: 0 };
+            let _ = AlphaBlend(shot.dc, 0, 0, width, height, earlier.dc, 0, 0, width, height, blend);
+        }
+        Some(shot)
+    }
+}
+
+/// Does, once and while nothing's happening, what the first change of page would otherwise
+/// stop for: the first copy of the page off the screen, which is the slow one. On a large
+/// window it measured 15 ms, against 2 to 3 for every one after.
+fn warm_up(s: &State) {
+    let _ = page_picture(s);
+}
+
+/// Lays the page's picture over the page, solid, so that whatever changes underneath can't be
+/// seen until it's all drawn. False if there's no picture, or nothing to hold it.
+fn raise_veil(s: &mut State) -> bool {
+    let Some(shot) = page_picture(s) else { return false };
+    unsafe {
+        if s.veil.is_invalid() {
+            // Made without a word to the windows it sits in: they're told of a new child there
+            // and then otherwise, and they take the window's state, which this has.
+            s.veil = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY, w!("OrbitSettingsVeil"), None, WS_CHILD | WS_DISABLED, 0, 0, 0, 0, Some(s.view), None, None, None).unwrap_or_default();
+            if s.veil.is_invalid() {
+                return false;
+            }
+        }
+        // In place over the page first, then its picture, whole and solid at once: over nothing
+        // if it wasn't showing, and in place of the picture it had if it was, with no moment
+        // between when the page underneath could be seen.
+        let _ = SetWindowPos(s.veil, Some(HWND_TOP), 0, 0, shot.width, shot.height, SWP_NOACTIVATE);
+        if !fill_veil(s.veil, &shot, 255) {
+            drop_veil(s);
+            return false;
+        }
+        let _ = ShowWindow(s.veil, SW_SHOWNA);
+    }
+    s.veil_shot = Some(shot);
+    s.veil_alpha = 255;
+    s.page_fade = None;
+    true
+}
+
+/// Takes the last page's picture away at once.
+fn drop_veil(s: &mut State) {
+    s.page_fade = None;
+    s.fade_waits = false;
+    s.veil_shot = None;
+    s.veil_alpha = 0;
+    if !s.veil.is_invalid() {
+        unsafe {
+            let _ = ShowWindow(s.veil, SW_HIDE);
+        }
+    }
+}
+
+/// A page someone chose takes the last one's place softly: the last page's picture stays over
+/// it while it's laid out and drawn, whole, and then fades away. The new page is there
+/// underneath from the start, ready for clicks and keys; only the picture catches up.
+///
+/// It's laid out here and drawn by `page_ready`, the next thing the window does, once whoever
+/// asked for the change has let go of the window's state.
+fn change_page(s: &mut State, page: usize) {
+    change_page_with(s, page, |_| {});
+}
+
+/// The same, with `arrange` to put the new page as it should first be seen, such as scrolled to
+/// one of its settings, before any of it is drawn.
+fn change_page_with(s: &mut State, page: usize, arrange: impl FnOnce(&mut State)) {
+    let began = std::time::Instant::now();
+    let veiled = page != s.page && raise_veil(s);
+    show_page(s, page);
+    arrange(s);
+    // Whatever else was moving waited while all that was done, such as the selection on its way
+    // down the page list. It carries on from where it was, rather than leaping on by as far as
+    // it would have gone meanwhile.
+    forms::motion::hold_since(began);
+    if veiled {
+        s.fade_waits = true;
+        let asked = unsafe { PostMessageW(Some(window_of(s)), WM_SETTINGS_PAGE_READY, WPARAM(0), LPARAM(0)) }.is_ok();
+        if !asked {
+            // Nothing will come to draw it and start the fade, so the picture goes at once.
+            drop_veil(s);
+        }
+    }
+}
+
+/// Draws the page that waits under the last one's picture, whole, and then starts the picture
+/// fading. Nothing of the window's is held while it draws, since drawing asks for it again.
+fn page_ready(root: HWND) {
+    let Some(view) = state(root).filter(|s| s.fade_waits).map(|s| s.view) else { return };
+    let began = std::time::Instant::now();
+    draw_now(view);
+    // Whatever was moving waited for that too, and sets off again with the fade.
+    forms::motion::hold_since(began);
+    let Some(s) = state(root) else { return };
+    if !std::mem::take(&mut s.fade_waits) || s.veil_shot.is_none() {
+        return;
+    }
+    if animations_on() {
+        // From now, so that however long drawing took, the fade is seen from its start.
+        s.page_fade = Some(std::time::Instant::now());
+        if start_frames(s) {
+            return;
+        }
+    }
+    // With nothing moving, the picture just goes: the new page is there whole, all at once.
+    drop_veil(s);
+}
+
+/// The page list's selection has had time to arrive where a held key took it. Its page shows
+/// now if the key has been let go, or the selection has nowhere further to go. Otherwise it
+/// waits for the key, however slowly that repeats, and gives up only once the key can't still
+/// be repeating.
+///
+/// It's given the window, and not its state: putting the list's selection back has the list
+/// draw it there and then, and drawing takes the state. So only what's needed is read from it
+/// first, and nothing of it is held while the list is told.
+fn page_turn_due(root: HWND) {
+    let Some(turn) = PAGE_TURN.with(|turn| turn.get()) else { return };
+    let Some((list, shows)) = state(root).map(|s| (s.list, s.page)) else { return };
+    unsafe {
+        if turn.broken_off {
+            // The page that shows stays, and the selection comes back to it.
+            PAGE_TURN.with(|turn| turn.set(None));
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(shows)), None);
+            return;
+        }
+        let rows = SendMessageW(list, LB_GETCOUNT, None, None).0;
+        let at_an_end = turn.page == 0 || turn.page as isize + 1 >= rows;
+        let waited = turn.moved.elapsed().as_millis() as u32;
+        if !turn.let_go && !at_an_end && waited < TURN_GIVES_UP_MS {
+            SetTimer(Some(root), TURN_TIMER, TURN_GIVES_UP_MS - waited, None);
+            return;
+        }
+    }
+    settle_page(root);
+}
+
+/// Shows the page a held key ran the page list's selection to. If the keyboard has gone into
+/// the page that shows meanwhile, as when something on it is pressed, that page stays and the
+/// selection comes back to it. Given the window for the same reason as `page_turn_due`.
+fn settle_page(root: HWND) {
+    PAGE_TURN.with(|turn| turn.set(None));
+    let Some((list, content, shows)) = state(root).map(|s| (s.list, s.content, s.page)) else { return };
+    unsafe {
+        if IsChild(content, GetFocus()).as_bool() {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(shows)), None);
+            return;
+        }
+        let page = SendMessageW(list, LB_GETCURSEL, None, None).0.max(0) as usize;
+        if page != shows
+            && let Some(s) = state(root)
+        {
+            change_page(s, page);
+        }
+    }
+}
+
+/// Tab, out of the page list and into the page, while the page a held key ran to is still to
+/// come: it comes first, so Tab lands on it and not on the page being left. Shift+Tab goes the
+/// other way, to the search box, and leaves the list as anything else does.
+fn turn_before_tab(root: HWND) {
+    let Some(list) = state(root).map(|s| s.list) else { return };
+    unsafe {
+        if GetFocus() != list || GetKeyState(VK_SHIFT.0 as i32) < 0 {
+            return;
+        }
+        let _ = KillTimer(Some(root), TURN_TIMER);
+    }
+    settle_page(root);
+}
+
+fn step_page_fade(s: &mut State) {
+    let Some(started) = s.page_fade else { return };
+    if std::time::Instant::now().saturating_duration_since(started) >= PAGE_FADE {
+        drop_veil(s);
+        return;
+    }
+    let strength = fade_strength(started);
+    if strength == s.veil_alpha {
+        return;
+    }
+    // Only its strength, which is all that changes and costs next to nothing. Windows' own
+    // account of that call doesn't promise it, so if it's refused the picture goes again too.
+    let shown = fade_veil(s.veil, strength) || s.veil_shot.as_ref().is_some_and(|shot| fill_veil(s.veil, shot, strength));
+    if shown {
+        s.veil_alpha = strength;
+    } else {
+        // It can't be faded, so it goes at once rather than staying over the page.
+        drop_veil(s);
+    }
+}
+
+/// The last page's picture, fading away over the new one. It lets the pointer through to the
+/// page, and draws nothing itself: its picture is handed to Windows whole, by `fill_veil`.
+unsafe extern "system" fn veil_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match message {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
 /// Where the thumb is now, as top and height. `None` when the page fits.
 fn thumb(s: &State) -> Option<(i32, i32)> {
     let px = |value: i32| forms::scale(value, s.style.dpi);
-    forms::thumb_geometry(s.scroll, page_height(s), view_height(s), px(THUMB_INSET_DIP), px(THUMB_MIN_DIP))
+    forms::thumb_geometry(s.scroll_shown, page_height(s), view_height(s), px(THUMB_INSET_DIP), px(THUMB_MIN_DIP))
 }
 
 /// Scrolls the page so this control can be seen, if it's on the page.
@@ -2502,7 +2974,7 @@ fn reveal_control(s: &mut State, control: HWND) {
         let height = rect.bottom - rect.top;
         let margin = forms::scale(16, s.style.dpi);
         let wanted = forms::reveal_scroll(s.scroll, top_left.y, top_left.y + height, page_height(s), view_height(s), margin);
-        scroll_to(s, wanted);
+        glide_to(s, wanted);
     }
 }
 
@@ -2549,20 +3021,38 @@ fn reveal_list_row(s: &mut State, list: HWND) {
         let _ = ScreenToClient(s.content, &mut top_left);
         let margin = forms::scale(16, s.style.dpi);
         let wanted = forms::reveal_scroll(s.scroll, top_left.y, top_left.y + row.bottom - row.top, page_height(s), view_height(s), margin);
-        scroll_to(s, wanted);
+        glide_to(s, wanted);
     }
 }
 
 /// The window pages scroll inside. All it draws is the scroll thumb, in its right-hand gutter.
 unsafe extern "system" fn view_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        // Letting go of the mouse gives it up, whatever has become of the drag that took it: a
+        // page arriving under a held thumb forgets the drag, and the mouse would stay with this
+        // window. Before the window's state is taken, since giving the mouse up is told to
+        // this window there and then (`WM_CAPTURECHANGED`), and that takes it.
+        if message == WM_LBUTTONUP {
+            if GetCapture() == hwnd {
+                let _ = ReleaseCapture();
+            }
+            return LRESULT(0);
+        }
+        // The window's state is only taken for what's handled below. Everything else this is
+        // sent, some of it there and then by whatever has the state already (a child made, this
+        // window placed), goes straight on.
+        if message == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if !matches!(message, WM_PAINT | WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_CAPTURECHANGED) {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         let Some(s) = state(GetAncestor(hwnd, GA_ROOT)) else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
         let px = |value: i32| forms::scale(value, s.style.dpi);
         let y_of = |lparam: LPARAM| ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
         match message {
-            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
@@ -2574,7 +3064,8 @@ unsafe extern "system" fn view_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
                     buffer.fill(theme.sidebar);
                     if let Some((top, height)) = thumb(s) {
                         let width = px(THUMB_WIDTH_DIP);
-                        let color = if s.thumb_grab.is_some() { theme.secondary } else { theme.tertiary };
+                        let held = forms::motion::follow(hwnd, 0, if s.thumb_grab.is_some() { 1.0 } else { 0.0 }, forms::motion::HOVER);
+                        let color = theme.tertiary.mix(theme.secondary, held);
                         buffer.fill_round_rect((gutter - width) / 2, top, width, height, width as f32 / 2.0, color);
                     }
                     buffer.copy_to_dc_at(dc, client.right - gutter, 0);
@@ -2582,14 +3073,25 @@ unsafe extern "system" fn view_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
+            // Held by its thumb, the page goes only where the thumb takes it.
+            WM_MOUSEWHEEL if s.thumb_grab.is_some() => LRESULT(0),
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut lines = 3u32;
                 let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut lines as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
-                // "One screen at a time" comes through as a huge number.
-                let line_count = if lines > 100 { 15 } else { lines as i32 };
-                let wanted = s.scroll - forms::wheel_pixels(delta, line_count, px(WHEEL_LINE_DIP));
-                scroll_to(s, wanted);
+                // Windows can be told that a notch scrolls nothing at all, or a screen at a time.
+                let Some((per_notch, line)) = forms::wheel_notch(lines, px(WHEEL_LINE_DIP), view_height(s)) else { return LRESULT(0) };
+                // Every step glides from where the last was going. A touchpad's or a free-spinning
+                // wheel's fine steps follow more tightly, since the fingers already make them smooth.
+                // Whatever didn't make a whole pixel waits for the next step.
+                let pixels = forms::wheel_pixels(delta, per_notch, line, &mut s.wheel_rest);
+                let ease = if delta % 120 == 0 { SCROLL_EASE_MS } else { SCROLL_FINE_EASE_MS };
+                let wanted = s.scroll - pixels;
+                // At either end, nothing waits to carry on past it.
+                if forms::clamp_scroll(wanted, page_height(s), view_height(s)) != wanted {
+                    s.wheel_rest = 0;
+                }
+                glide_with(s, wanted, ease);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -2609,12 +3111,6 @@ unsafe extern "system" fn view_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
                 if let Some(grab) = s.thumb_grab {
                     let wanted = forms::scroll_for_thumb(y_of(lparam) - grab, page_height(s), view_height(s), px(THUMB_INSET_DIP), px(THUMB_MIN_DIP));
                     scroll_to(s, wanted);
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if s.thumb_grab.is_some() {
-                    let _ = ReleaseCapture();
                 }
                 LRESULT(0)
             }
@@ -2664,6 +3160,7 @@ fn register_page_classes(module: HMODULE) {
     for (name, proc) in [
         (w!("OrbitSettingsView"), view_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
         (w!("OrbitSettingsPage"), content_proc),
+        (w!("OrbitSettingsVeil"), veil_proc),
         (w!("OrbitRecorder"), recorder_proc),
     ] {
         let class = WNDCLASSEXW {
@@ -2730,6 +3227,7 @@ fn fill_managed(s: &mut State, index: usize, rows: Vec<ManagedRow>) {
     list.armed = None;
     list.hover = None;
     list.rows = rows;
+    forms::motion::forget(list.hwnd);
     unsafe {
         let chosen = SendMessageW(list.hwnd, LB_GETCURSEL, None, None).0;
         SendMessageW(list.hwnd, LB_RESETCONTENT, None, None);
@@ -3204,6 +3702,14 @@ fn select_page(state: &mut State, page: usize) {
     show_page(state, page);
 }
 
+/// Goes to a page as choosing it in the list does, the last page fading into it.
+fn turn_to_page(s: &mut State, page: usize) {
+    unsafe {
+        SendMessageW(s.list, LB_SETCURSEL, Some(WPARAM(page)), None);
+    }
+    change_page(s, page);
+}
+
 /// One thing a new hotkey can run.
 struct ActionOption {
     name: String,
@@ -3268,6 +3774,7 @@ fn refresh_hotkey_list(state: &mut State) {
     state.hotkey_rows.clear();
     state.hotkey_armed = None;
     state.hotkey_hover = None;
+    forms::motion::forget(list);
     let query = get_text(state.controls.action_search);
     let searching = !query.trim().is_empty();
     let mut texts: Vec<String> = Vec::new();
@@ -3600,6 +4107,14 @@ fn swallow_after_recording(s: &mut State, message: u32, lparam: LPARAM) -> bool 
 
 /// For the message loop, because a dialog's handling would act on this before the control sees it.
 pub fn eats_key_text(message: &MSG) -> bool {
+    let eaten = key_text_eaten(message);
+    // Whatever that did may have asked for the keyboard to go somewhere. It goes now, with
+    // the window's state let go, and before the message goes on to its window.
+    move_focus();
+    eaten
+}
+
+fn key_text_eaten(message: &MSG) -> bool {
     match message.message {
         WM_SYSCHAR => {
             let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return false };
@@ -3616,6 +4131,13 @@ pub fn eats_key_text(message: &MSG) -> bool {
             // Enter that opened a form mustn't go on to save it, still empty.
             if held_enter && (is_of_class(root, "OrbitLinkForm") || is_of_class(root, "OrbitSnippet")) {
                 return true;
+            }
+            // Before the window's state is taken here, since showing a page takes it.
+            if key == VK_TAB.0
+                && PAGE_TURN.with(|turn| turn.get()).is_some()
+                && let Some(window) = CURRENT.with(|c| c.get())
+            {
+                turn_before_tab(window);
             }
             let Some(s) = settings_of(message.hwnd) else { return false };
             if key == VK_TAB.0 || (VK_LEFT.0..=VK_DOWN.0).contains(&key) {
@@ -3648,11 +4170,163 @@ pub fn eats_key_text(message: &MSG) -> bool {
             if let Some(s) = settings_of(message.hwnd) {
                 set_focus_rings(s, false);
                 end_just_added(s);
+                leave_find(s, message);
+            }
+            false
+        }
+        // Any other press leaves the search box too: the other buttons, a double click's second
+        // press, and the window's title bar, which looks like part of the page.
+        press if is_press(press) => {
+            if let Some(s) = settings_of(message.hwnd) {
+                leave_find(s, message);
             }
             false
         }
         _ => false,
     }
+}
+
+/// Whether a message is a mouse button going down on a window: any button, a double click's
+/// second press, and on the title bar and edges as well as inside.
+fn is_press(message: u32) -> bool {
+    matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONDBLCLK
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONDBLCLK
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONDBLCLK
+            | WM_NCLBUTTONDOWN
+            | WM_NCLBUTTONDBLCLK
+            | WM_NCRBUTTONDOWN
+            | WM_NCRBUTTONDBLCLK
+            | WM_NCMBUTTONDOWN
+            | WM_NCMBUTTONDBLCLK
+            | WM_NCXBUTTONDOWN
+            | WM_NCXBUTTONDBLCLK
+    )
+}
+
+thread_local! {
+    /// Where the keyboard is to go once whatever asked has let go of the window's state.
+    /// Moving it tells the control that loses it, the one that gains it and the window itself,
+    /// all there and then, and each of them takes the state.
+    static FOCUS_WANTED: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// Asks for the keyboard to go to a control, or to the window, once the key or press being
+/// handled has let go of the window's state. `eats_key_text` moves it, so this is only for
+/// what that calls.
+fn want_focus(control: HWND) {
+    FOCUS_WANTED.with(|wanted| wanted.set(Some(control)));
+}
+
+/// Moves the keyboard to where it was asked to go, if anywhere. Only for something that holds
+/// nothing of the window's.
+fn move_focus() {
+    if let Some(control) = FOCUS_WANTED.with(|wanted| wanted.take()) {
+        forms::focus(control);
+    }
+}
+
+/// Notes what has the keyboard, if it's something in the window, to give it back later. If
+/// nothing has it any more, as once the window's been minimised, that's whatever the app's loop
+/// last saw with it. What was noted before stays if the keyboard went somewhere else.
+fn keep_focus(s: &mut State) {
+    unsafe {
+        let focus = GetFocus();
+        let had = if focus.is_invalid() { s.last_focus } else { focus };
+        if IsChild(window_of(s), had).as_bool() {
+            s.focus_kept = had;
+        }
+    }
+}
+
+/// Gives the keyboard back to what had it when the window was left, once: after that there's
+/// nothing kept, so a later press that leaves a box isn't undone. False if there's nothing to
+/// give it to. Given the window, and not its state, which it only takes to read what was kept:
+/// the control that gets the keyboard and the window are told there and then, and take it.
+fn give_focus_back(root: HWND) -> bool {
+    let Some(kept) = state(root).map(|s| std::mem::take(&mut s.focus_kept)) else { return false };
+    unsafe {
+        if IsChild(root, kept).as_bool() && IsWindowVisible(kept).as_bool() && IsWindowEnabled(kept).as_bool() {
+            let _ = SetFocus(Some(kept));
+            return true;
+        }
+    }
+    false
+}
+
+/// Coming back to the window, the keyboard goes back to where it was, as it does in a dialog
+/// box. Left to itself, Windows gives it to the window and nothing in it, and typing carries
+/// on into nowhere. True if that's seen to, and the message is done with. For `settings_proc`
+/// before it takes the window's state.
+fn keyboard_returns(root: HWND, message: u32, wparam: WPARAM) -> bool {
+    if state(root).is_none() {
+        return false;
+    }
+    unsafe {
+        match message {
+            // Not while it's still minimised: then it comes with the keyboard, below. And if
+            // something in the window has the keyboard already, it keeps it, where Windows
+            // would otherwise hand it to the window itself.
+            WM_ACTIVATE => (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE && (wparam.0 >> 16) & 0xFFFF == 0 && (give_focus_back(root) || IsChild(root, GetFocus()).as_bool()),
+            // Brought back from being minimised, the window is told it's active while it's
+            // still small, and is handed the keyboard itself once it's back.
+            WM_SETFOCUS => !IsIconic(root).as_bool() && give_focus_back(root),
+            _ => false,
+        }
+    }
+}
+
+/// A press anywhere but the search box leaves it, as on a web page, so its outline and keys go
+/// back to rest. Whatever was pressed can still take the focus for itself. The box is the text
+/// and the field drawn round it, magnifier and all. The keyboard goes to the window itself,
+/// once the press has let go of the window's state: see `want_focus`.
+fn leave_find(s: &State, press: &MSG) {
+    unsafe {
+        if GetFocus() != s.find || press.hwnd == s.find || forms::field_at(window_of(s), press_point(press)) == Some(s.find) || on_window_button(s, press) {
+            return;
+        }
+    }
+    want_focus(window_of(s));
+}
+
+/// Whether a press is a click on one of the window's own buttons, to minimise or close it.
+/// That isn't a press somewhere else in the window: the window is going away, and a minimised
+/// one comes back as it was left, the keyboard still where it was. Only the left button
+/// presses them. Any other there does nothing, and is a press somewhere else like the rest.
+fn on_window_button(s: &State, press: &MSG) -> bool {
+    let root = window_of(s);
+    if press.hwnd != root || !matches!(press.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) {
+        return false;
+    }
+    // With a frame of Windows' own, as a preview has, its buttons say what they are.
+    if matches!(press.message, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK) {
+        return matches!((press.wParam.0 & 0xFFFF) as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE);
+    }
+    let mut at = press_point(press);
+    let mut client = RECT::default();
+    unsafe {
+        let _ = ScreenToClient(root, &mut at);
+        let _ = GetClientRect(root, &mut client);
+    }
+    caption_button_at(s.style.dpi, client.right, at.x, at.y).is_some()
+}
+
+/// Where a press was, on the screen. One on the title bar or an edge says so itself, and one
+/// inside a window says where in that window.
+fn press_point(press: &MSG) -> POINT {
+    let mut point = POINT { x: (press.lParam.0 & 0xFFFF) as i16 as i32, y: ((press.lParam.0 >> 16) & 0xFFFF) as i16 as i32 };
+    if !(WM_NCLBUTTONDOWN..=WM_NCXBUTTONDBLCLK).contains(&press.message) {
+        unsafe {
+            let _ = ClientToScreen(press.hwnd, &mut point);
+        }
+    }
+    point
 }
 
 fn is_text_area(control: HWND) -> bool {
@@ -3894,7 +4568,7 @@ fn act_on_hotkey_row(s: &mut State, at: usize) {
             }
         }
         Some(row @ (HotkeyRow::Hyper(_) | HotkeyRow::Direct(_))) => start_hotkey_record(s, RecordTarget::Row(row)),
-        Some(HotkeyRow::HyperHeader) if !is_checked(s.controls.hyper_on) => select_page(s, PAGE_HYPER),
+        Some(HotkeyRow::HyperHeader) if !is_checked(s.controls.hyper_on) => turn_to_page(s, PAGE_HYPER),
         _ => {}
     }
 }
@@ -4242,6 +4916,14 @@ fn short_path(path: &str, limit: usize) -> String {
 /// The launcher's shortcut: shows the keys, and listens for new ones when asked.
 unsafe extern "system" fn recorder_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
+        // The wheel goes on to the page, which takes the window's state to scroll, so before
+        // this takes it.
+        if message == WM_MOUSEWHEEL {
+            return match GetParent(hwnd) {
+                Ok(parent) => SendMessageW(parent, message, Some(wparam), Some(lparam)),
+                Err(_) => LRESULT(0),
+            };
+        }
         let Some(s) = state(GetAncestor(hwnd, GA_ROOT)) else {
             return DefWindowProcW(hwnd, message, wparam, lparam);
         };
@@ -4277,12 +4959,6 @@ unsafe extern "system" fn recorder_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     stop_launcher_record(s);
                 }
                 let _ = InvalidateRect(Some(hwnd), None, false);
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                if let Ok(parent) = GetParent(hwnd) {
-                    return SendMessageW(parent, message, Some(wparam), Some(lparam));
-                }
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR if s.swallow_keys && swallow_after_recording(s, message, lparam) => LRESULT(0),
@@ -4494,7 +5170,7 @@ fn save_and_close(s: &mut State, hwnd: HWND) {
     match save_now(s) {
         Some(problem) if !s.close_warned => {
             s.close_warned = true;
-            select_page(s, PAGE_HOTKEYS);
+            turn_to_page(s, PAGE_HOTKEYS);
             set_status(s.controls.text_error, &format!("{problem} Close again to leave this text unsaved."));
         }
         _ => unsafe {
@@ -4600,6 +5276,7 @@ fn show_hotkey_problems(s: &mut State) {
 
 /// A switch that other settings depend on has changed, or has just been set.
 fn apply_dependents(s: &mut State) {
+    forms::motion::set_allowed(is_checked(s.controls.animate));
     for at in 0..s.dependents.len() {
         let on = is_checked(s.dependents[at].0);
         for index in 0..s.dependents[at].1.len() {
@@ -4733,8 +5410,19 @@ fn resize_on_page(s: &mut State, control: HWND, height: i32) {
 /// The page's height changed: sizes the moving window to suit, and stays where it was.
 fn refit_page(s: &mut State) {
     let view = view_height(s);
-    let scroll = forms::clamp_scroll(s.scroll, page_height(s), view);
-    s.scroll = scroll;
+    s.scroll = forms::clamp_scroll(s.scroll, page_height(s), view);
+    // A glide carries on from where the page shows, as an extension unfolds under it, kept within
+    // the page's new length so it can't run past the end. It always closes on its end from
+    // where it is, so it never steps back.
+    let scroll = if s.scroll_glide.is_some() { forms::clamp_scroll(s.scroll_shown, page_height(s), view) } else { s.scroll };
+    let furthest = forms::clamp_scroll(i32::MAX, page_height(s), view) as f32;
+    if let Some((at, _)) = s.scroll_glide.as_mut() {
+        *at = (*at).clamp(0.0, furthest);
+    }
+    if scroll == s.scroll {
+        stop_glide(s);
+    }
+    s.scroll_shown = scroll;
     let mut bounds = RECT::default();
     unsafe {
         let _ = GetWindowRect(s.content, &mut bounds);
@@ -5078,6 +5766,7 @@ fn refresh_find(s: &mut State) {
     let query = get_text(s.find);
     let searching = !query.trim().is_empty();
     s.find_rows = find_settings(&s.findable, &query);
+    set_row_heights(HEIGHTS_FOUND, (0..s.find_rows.len()).map(|row| find_row_layout(s, row).height as u32).collect());
     unsafe {
         let list = s.find_list;
         SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
@@ -5156,22 +5845,58 @@ fn go_to_found(s: &mut State, row: usize, take_focus: bool) {
     let Some(entry) = s.find_rows.get(row).and_then(|at| s.findable.get(*at)) else { return };
     let (page, anchor) = (entry.page, entry.anchor);
     disarm_button(s);
-    select_page(s, page);
-    let Some(anchor) = anchor else { return };
-    if !unsafe { IsWindowVisible(anchor) }.as_bool() {
-        return;
-    }
-    let rect = row_of(s, anchor);
-    scroll_to(s, rect.top - forms::scale(48, s.style.dpi));
-    s.style.flash = Some((s.content, rect));
     unsafe {
-        let _ = InvalidateRect(Some(s.content), None, false);
-        SetTimer(Some(window_of(s)), FLASH_TIMER, FLASH_MS, None);
+        SendMessageW(s.list, LB_SETCURSEL, Some(WPARAM(page)), None);
     }
-    if take_focus && let Some(control) = control_in_row(s, page, anchor, rect) {
-        set_focus_rings(s, true);
-        forms::focus(control);
+    // Where the setting is on its page, once that page is the one showing.
+    let place = |s: &State| anchor.filter(|anchor| unsafe { IsWindowVisible(*anchor) }.as_bool()).map(|anchor| row_of(s, anchor));
+    let outline = |s: &mut State, rect: RECT| {
+        s.style.flash = Some((s.content, rect));
+        unsafe {
+            let _ = InvalidateRect(Some(s.content), None, false);
+            SetTimer(Some(window_of(s)), FLASH_TIMER, FLASH_MS, None);
+        }
+    };
+    let lead = forms::scale(48, s.style.dpi);
+    let mut found = None;
+    if page == s.page {
+        // Already on its page, which glides to it, or to its top if the page itself was found.
+        match place(s) {
+            Some(rect) => {
+                glide_to(s, rect.top - lead);
+                outline(s, rect);
+                found = Some(rect);
+            }
+            None if anchor.is_none() => glide_to(s, 0),
+            None => {}
+        }
+    } else {
+        // The last page fades into this one, already scrolled to the setting.
+        change_page_with(s, page, |s| {
+            if let Some(rect) = place(s) {
+                scroll_to(s, rect.top - lead);
+                outline(s, rect);
+                found = Some(rect);
+            }
+        });
     }
+    if take_focus {
+        let control = match (anchor, found) {
+            (Some(anchor), Some(rect)) => control_in_row(s, page, anchor, rect),
+            // A page found by name: the first thing on it the keyboard can use.
+            (None, _) => first_stop(s, page),
+            _ => None,
+        };
+        if let Some(control) = control {
+            set_focus_rings(s, true);
+            want_focus(control);
+        }
+    }
+}
+
+/// The first thing on a page that the keyboard can use.
+fn first_stop(s: &State, page: usize) -> Option<HWND> {
+    s.pages.get(page)?.iter().copied().find(|control| unsafe { GetWindowLongPtrW(*control, GWL_STYLE) & WS_TABSTOP.0 as isize != 0 && IsWindowVisible(*control).as_bool() && IsWindowEnabled(*control).as_bool() })
 }
 
 fn end_flash(s: &mut State) {
@@ -5195,10 +5920,16 @@ fn find_key(s: &mut State, control: HWND, key: u16, repeat: bool) -> bool {
                     go_to_found(s, row, true);
                 }
             }
-            // Esc clears the search first, and only then closes the window.
-            k if k == VK_ESCAPE.0 && !repeat && !get_text(s.find).is_empty() => {
-                set_text(s.find, "");
-                refresh_find(s);
+            // Esc clears the search first, then leaves the box for the page list, and only from
+            // there closes the window.
+            k if k == VK_ESCAPE.0 && !repeat => {
+                if get_text(s.find).is_empty() {
+                    set_focus_rings(s, true);
+                    want_focus(s.list);
+                } else {
+                    set_text(s.find, "");
+                    refresh_find(s);
+                }
             }
             _ => return false,
         }
@@ -5241,7 +5972,7 @@ struct FindRowLayout {
 
 fn find_row_layout(s: &State, row: usize) -> FindRowLayout {
     let px = |value: i32| forms::scale(value, s.style.dpi);
-    let left = px(10) + px(PAGE_BADGE_DIP) + px(10);
+    let left = px(10) + px(PAGE_BADGE_DIP) + px(8);
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(s.find_list, &mut client);
@@ -5263,14 +5994,13 @@ fn draw_find_item(s: &State, item: &DRAWITEMSTRUCT) {
     buffer.fill(rail_color(theme));
     if let Some(entry) = s.find_rows.get(item.itemID as usize).and_then(|at| s.findable.get(*at)) {
         if item.itemState.0 & ODS_SELECTED.0 != 0 {
-            let fill = if theme.high_contrast { theme.selection } else if theme.background.0 < 128 { theme.selection.mix(rail_color(theme), 0.15) } else { theme.card };
-            buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, fill);
+            buffer.fill_round_rect(0, px(1), width, height - px(2), px(forms::RADIUS_ROW) as f32, rail_selection(theme));
         }
         let layout = find_row_layout(s, item.itemID as usize);
         let size = px(PAGE_BADGE_DIP);
-        let color = PAGE_COLORS.get(entry.page).copied().unwrap_or(theme.secondary);
         let glyph = PAGES.get(entry.page).map_or(GLYPH_SEARCH, |page| page.1);
-        forms::draw_badge(&mut buffer, theme, style.icon_small, px(10), (height - size) / 2, size, color, glyph);
+        let area = RECT { left: px(10), top: 0, right: px(10) + size, bottom: height };
+        buffer.symbol_centered(&glyph.to_string(), style.icon_small, px(13), false, theme.tertiary, area);
         let page = PAGES.get(entry.page).map_or("", |page| page.0);
         // Under a page: what it's for. Under a setting: where it is.
         let place = match (entry.anchor, entry.heading.is_empty()) {
@@ -5299,6 +6029,28 @@ unsafe extern "system" fn find_list_proc(hwnd: HWND, message: u32, wparam: WPARA
             let _ = RemoveWindowSubclass(hwnd, Some(find_list_proc), FIND_LIST_SUBCLASS);
             return DefSubclassProc(hwnd, message, wparam, lparam);
         }
+        // The wheel, before this takes the window's state: handed on, the page takes it to
+        // scroll, and scrolled here, the list has its rows drawn there and then.
+        if message == WM_MOUSEWHEEL {
+            // Rows differ in height, so it overflows if they add up to more than it shows.
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let count = SendMessageW(hwnd, LB_GETCOUNT, None, None).0.max(0) as usize;
+            let total: i32 = (0..count).map(|at| SendMessageW(hwnd, LB_GETITEMHEIGHT, Some(WPARAM(at)), None).0 as i32).sum();
+            if total <= client.bottom {
+                // Nothing to scroll here, so the page does, as it does over the page list.
+                return match GetParent(hwnd) {
+                    Ok(parent) => SendMessageW(parent, message, Some(wparam), Some(lparam)),
+                    Err(_) => LRESULT(0),
+                };
+            }
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let top = SendMessageW(hwnd, LB_GETTOPINDEX, None, None).0 as i32;
+            let rows = (delta.abs() / 120).max(1) * 2;
+            let next = if delta > 0 { top - rows } else { top + rows }.clamp(0, count.saturating_sub(1) as i32);
+            SendMessageW(hwnd, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None);
+            return LRESULT(0);
+        }
         let Some(s) = state(GetAncestor(hwnd, GA_ROOT)) else { return DefSubclassProc(hwnd, message, wparam, lparam) };
         match message {
             WM_ERASEBKGND if s.find_rows.is_empty() => LRESULT(1),
@@ -5315,26 +6067,6 @@ unsafe extern "system" fn find_list_proc(hwnd: HWND, message: u32, wparam: WPARA
                     buffer.copy_to_dc(dc);
                 }
                 let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                // Rows differ in height, so it overflows if they add up to more than it shows.
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                let count = SendMessageW(hwnd, LB_GETCOUNT, None, None).0.max(0) as usize;
-                let total: i32 = (0..count).map(|at| SendMessageW(hwnd, LB_GETITEMHEIGHT, Some(WPARAM(at)), None).0 as i32).sum();
-                if total <= client.bottom {
-                    // Nothing to scroll here, so the page does, as it does over the page list.
-                    return match GetParent(hwnd) {
-                        Ok(parent) => SendMessageW(parent, message, Some(wparam), Some(lparam)),
-                        Err(_) => LRESULT(0),
-                    };
-                }
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let top = SendMessageW(hwnd, LB_GETTOPINDEX, None, None).0 as i32;
-                let rows = (delta.abs() / 120).max(1) * 2;
-                let next = if delta > 0 { top - rows } else { top + rows }.clamp(0, count.saturating_sub(1) as i32);
-                SendMessageW(hwnd, LB_SETTOPINDEX, Some(WPARAM(next as usize)), None);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -5360,28 +6092,258 @@ fn draw_page_item(s: &State, item: &DRAWITEMSTRUCT) {
     buffer.fill(rail_color(theme));
     let Some((name, glyph)) = PAGES.get(item.itemID as usize) else { return };
     let chosen = item.itemState.0 & ODS_SELECTED.0 != 0;
-    if chosen {
-        buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, if theme.high_contrast { theme.selection } else if theme.background.0 < 128 { theme.selection.mix(rail_color(theme), 0.15) } else { theme.card });
+    let list = item.hwndItem;
+    let radius = px(forms::RADIUS_ROW) as f32;
+    // A page that starts a group has the group's name over it, in the same row.
+    let group = page_group(item.itemID as usize);
+    let top = if group.is_some() { height - px(PAGE_ROW_DIP) } else { 0 };
+    // Pointed at, a row fills in softly.
+    let hovered = PAGE_HOVER.with(|cell| cell.get()) == Some(item.itemID as usize);
+    let lit = forms::motion::follow_in(list, PAGE_HOVER_KEY + item.itemID, if hovered { 1.0 } else { 0.0 }, forms::motion::row(hovered), list, item.rcItem);
+    if lit > 0.0 {
+        let fill = rail_color(theme).mix(rail_selection(theme), 0.55 * lit);
+        buffer.fill_round_rect(0, top + px(1), width, height - top - px(2), radius, fill);
     }
+    // The selection glides from the page it was on to this one, across the rows between, so each
+    // row draws whatever part of it passes over.
+    if let Some((glide_top, glide_bottom, ring)) = page_selection_glide(list, style.dpi, style.focus_by_keyboard) {
+        let (from, to) = (glide_top - item.rcItem.top as f32, glide_bottom - item.rcItem.top as f32);
+        if to > 0.0 && from < height as f32 {
+            let fill = rail_selection(theme);
+            if ring > 0.0 {
+                // With the keyboard on the list, a line round it, as round anything with the focus.
+                let line = 1.max(style.dpi as i32 / 96) as f32;
+                buffer.fill_round_rect_at(0.0, from, width as f32, to - from, radius, fill.mix(theme.text, ring));
+                buffer.fill_round_rect_at(line, from + line, width as f32 - line * 2.0, to - from - line * 2.0, radius - line, fill);
+            } else {
+                buffer.fill_round_rect_at(0.0, from, width as f32, to - from, radius, fill);
+            }
+        }
+    } else if chosen {
+        buffer.fill_round_rect(0, top + px(1), width, height - top - px(2), radius, rail_selection(theme));
+    }
+    if let Some(group) = group {
+        let label = RECT { left: px(10), top: px(6), right: width - px(6), bottom: height - px(PAGE_ROW_DIP) };
+        buffer.text(group, style.small, theme.tertiary, label, false);
+    }
+    // Plain symbols, the text's colour when chosen and quieter otherwise.
     let size = px(PAGE_BADGE_DIP);
-    let color = PAGE_COLORS.get(item.itemID as usize).copied().unwrap_or(theme.secondary);
-    forms::draw_badge(&mut buffer, theme, style.icon_small, px(10), (height - size) / 2, size, color, *glyph);
-    let text = RECT { left: px(10) + size + px(10), top: 0, right: width - px(6), bottom: height };
-    buffer.text(name, style.font, theme.text, text, false);
+    let area = RECT { left: px(8), top, right: px(8) + size, bottom: height };
+    // The page's name brightens as the selection arrives, and dims as it leaves.
+    let picked = forms::motion::follow_in(list, PAGE_CHOSEN_KEY + item.itemID, if chosen { 1.0 } else { 0.0 }, forms::motion::GLIDE, list, item.rcItem);
+    buffer.symbol_centered(&glyph.to_string(), style.icon_small, px(13), false, theme.tertiary.mix(theme.text, picked), area);
+    let text = RECT { left: px(8) + size + px(6), top, right: width - px(6), bottom: height };
+    buffer.text(name, style.font, theme.secondary.mix(theme.text, picked), text, false);
     buffer.copy_to_dc_at(item.hDC, item.rcItem.left, item.rcItem.top);
+}
+
+thread_local! {
+    /// The page row the pointer is over.
+    static PAGE_HOVER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The key the page list is handling, if it's one being held down rather than just pressed.
+    static PAGE_KEY_HELD: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+    /// The page a held key has run the selection to, until it shows.
+    static PAGE_TURN: std::cell::Cell<Option<Turn>> = const { std::cell::Cell::new(None) };
+}
+
+/// A page that a key held down in the page list has run the selection to, and that hasn't been
+/// made yet. Kept beside the window's state rather than in it, so that the list can note what
+/// it hears of the key and the keyboard, which can happen while something else has the state.
+#[derive(Clone, Copy)]
+struct Turn {
+    /// The page the selection is on.
+    page: usize,
+    /// The key that's held.
+    key: u16,
+    /// Whether the list has since seen that key let go. Its own messages say so, rather than
+    /// the state of the keyboard: they're the same thing while the list has the keyboard, and
+    /// the messages come in order with everything else.
+    let_go: bool,
+    /// Whether the list lost the keyboard with the key still down, which breaks the choosing
+    /// off: the page that shows stays.
+    broken_off: bool,
+    /// When the selection last moved.
+    moved: std::time::Instant,
+}
+
+/// The page list's motions: its selection's top and bottom and the line round it, then each
+/// row's hover.
+const PAGE_GLIDE_TOP: u32 = 10;
+const PAGE_GLIDE_BOTTOM: u32 = 11;
+const PAGE_RING_KEY: u32 = 12;
+const PAGE_HOVER_KEY: u32 = 100;
+const PAGE_CHOSEN_KEY: u32 = 200;
+
+/// Where the page list's selection shows, top and bottom in the list, on its way to the chosen
+/// page. Between pixels too, so it glides evenly. And how strongly the line round it shows,
+/// which is there while the list has the focus from the `keyboard`.
+fn page_selection_glide(list: HWND, dpi: u32, keyboard: bool) -> Option<(f32, f32, f32)> {
+    let px = |value: i32| forms::scale(value, dpi);
+    let chosen = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    if chosen < 0 {
+        return None;
+    }
+    let mut rect = RECT::default();
+    unsafe { SendMessageW(list, LB_GETITEMRECT, Some(WPARAM(chosen as usize)), Some(LPARAM(&mut rect as *mut RECT as isize))) };
+    let top = (rect.bottom - px(PAGE_ROW_DIP) + px(1)) as f32;
+    let bottom = (rect.bottom - px(1)) as f32;
+    // While it glides, only the rows it passes over are drawn again: from wherever it has been
+    // on the way to where it's going.
+    let reach = |key: u32, to: f32| {
+        let (from, was) = forms::motion::span(list, key).unwrap_or((to, to));
+        (from.min(was).min(to), from.max(was).max(to))
+    };
+    let band = RECT { left: 0, top: reach(PAGE_GLIDE_TOP, top).0.floor() as i32 - 1, right: rect.right, bottom: reach(PAGE_GLIDE_BOTTOM, bottom).1.ceil() as i32 + 1 };
+    let glide = forms::motion::GLIDE;
+    let top = forms::motion::follow_in(list, PAGE_GLIDE_TOP, top, glide, list, band);
+    let bottom = forms::motion::follow_in(list, PAGE_GLIDE_BOTTOM, bottom, glide, list, band);
+    let focused = keyboard && unsafe { GetFocus() } == list;
+    let ring = forms::motion::follow_in(list, PAGE_RING_KEY, if focused { 1.0 } else { 0.0 }, forms::motion::ring(focused), list, band);
+    Some((top, bottom, ring))
+}
+
+const PAGE_LIST_SUBCLASS: usize = 0x4F52_504C;
+
+/// Follows the pointer over the page list, for its hover.
+unsafe extern "system" fn page_list_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        match message {
+            WM_MOUSEMOVE => {
+                let found = SendMessageW(hwnd, LB_ITEMFROMPOINT, None, Some(lparam)).0 as u32;
+                let row = if found >> 16 == 0 { Some((found & 0xFFFF) as usize) } else { None };
+                let last = PAGE_HOVER.with(|cell| cell.replace(row));
+                if last != row {
+                    invalidate_page_rows(hwnd, [last, row]);
+                }
+                let mut track = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut track);
+            }
+            // WM_MOUSELEAVE
+            0x02A3 => {
+                let last = PAGE_HOVER.with(|cell| cell.replace(None));
+                invalidate_page_rows(hwnd, [last, None]);
+            }
+            // The line round the chosen page comes and goes with the focus.
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                // Left with the key still down, the choosing was broken off: the selection goes
+                // back to the page that shows. Not from here, though. A list draws its selection
+                // as it's set, and whatever moved the keyboard may be part way through something
+                // of the window's. The window does it from its own next message, and from the
+                // timer if that can't be sent.
+                if message == WM_KILLFOCUS
+                    && let Some(turn) = PAGE_TURN.with(|turn| turn.get())
+                    && !turn.let_go
+                {
+                    PAGE_TURN.with(|cell| cell.set(Some(Turn { broken_off: true, ..turn })));
+                    if let Ok(root) = GetParent(hwnd) {
+                        let _ = PostMessageW(Some(root), WM_SETTINGS_TURN, WPARAM(0), LPARAM(0));
+                    }
+                }
+                let chosen = SendMessageW(hwnd, LB_GETCURSEL, None, None).0;
+                invalidate_page_rows(hwnd, [usize::try_from(chosen).ok(), None]);
+            }
+            // The window is told the selection moved while the list handles the key, and needs
+            // to know there whether the key is being held: see `LBN_SELCHANGE`.
+            WM_KEYDOWN => {
+                PAGE_KEY_HELD.with(|held| held.set(is_repeat(lparam).then_some(wparam.0 as u16)));
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                PAGE_KEY_HELD.with(|held| held.set(None));
+                return result;
+            }
+            // Let go: the page the selection ran to shows. Now, if the selection has had time
+            // to arrive; and if not, the timer brings it when it has.
+            WM_KEYUP | WM_SYSKEYUP => {
+                if let Some(turn) = PAGE_TURN.with(|turn| turn.get())
+                    && turn.key == wparam.0 as u16
+                {
+                    PAGE_TURN.with(|cell| cell.set(Some(Turn { let_go: true, ..turn })));
+                    if turn.moved.elapsed() >= std::time::Duration::from_millis(TURN_AFTER_MS as u64)
+                        && let Ok(root) = GetParent(hwnd)
+                    {
+                        let _ = PostMessageW(Some(root), WM_SETTINGS_TURN, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            WM_NCDESTROY => {
+                PAGE_TURN.with(|turn| turn.set(None));
+                PAGE_HOVER.with(|cell| cell.set(None));
+                forms::motion::forget(hwnd);
+                let _ = RemoveWindowSubclass(hwnd, Some(page_list_proc), PAGE_LIST_SUBCLASS);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Has just these rows of the page list drawn again, rather than all of it.
+fn invalidate_page_rows(list: HWND, rows: [Option<usize>; 2]) {
+    for row in rows.into_iter().flatten() {
+        let mut rect = RECT::default();
+        unsafe {
+            if SendMessageW(list, LB_GETITEMRECT, Some(WPARAM(row)), Some(LPARAM(&mut rect as *mut RECT as isize))).0 != LB_ERR as isize {
+                let _ = InvalidateRect(Some(list), Some(&rect), false);
+            }
+        }
+    }
+}
+
+/// The name of the group a page starts, if it starts one.
+fn page_group(page: usize) -> Option<&'static str> {
+    PAGE_GROUPS.iter().find(|group| group.0 == page).map(|group| group.1)
+}
+
+/// How tall a page's row in the page list is, in DIP.
+fn page_row_dip(page: usize) -> i32 {
+    PAGE_ROW_DIP + if page_group(page).is_some() { PAGE_GROUP_DIP } else { 0 }
+}
+
+/// The chosen row in the page list.
+fn rail_selection(theme: &crate::ui::Theme) -> crate::gfx::Rgb {
+    if theme.high_contrast { theme.selection } else { rail_color(theme).mix(theme.text, if theme.background.0 < 128 { 0.075 } else { 0.06 }) }
+}
+
+/// Settings' own colours over the launcher's: in the dark a page close to black, the colour the
+/// launcher's sheet shows as, with groups drawn on the page itself and each a small step up from
+/// it. The dark greys are pure ones, like the launcher's. High contrast keeps Windows' colours
+/// exactly.
+fn quiet_theme(theme: crate::ui::Theme) -> crate::ui::Theme {
+    use crate::gfx::Rgb;
+    if theme.high_contrast {
+        return theme;
+    }
+    let dark = theme.background.0 < 128;
+    let page = if dark { Rgb(19, 19, 19) } else { Rgb(255, 255, 255) };
+    crate::ui::Theme {
+        sidebar: page,
+        card: page,
+        divider: if dark { Rgb(34, 34, 34) } else { Rgb(234, 234, 237) },
+        selection: if dark { Rgb(38, 38, 38) } else { Rgb(237, 237, 240) },
+        field: if dark { Rgb(23, 23, 23) } else { Rgb(255, 255, 255) },
+        keycap: if dark { Rgb(37, 37, 37) } else { Rgb(240, 240, 243) },
+        keycap_on_selection: if dark { Rgb(50, 50, 50) } else { Rgb(226, 226, 231) },
+        secondary: if dark { Rgb(153, 153, 153) } else { Rgb(100, 100, 108) },
+        tertiary: if dark { Rgb(113, 113, 113) } else { Rgb(140, 140, 148) },
+        ..theme
+    }
 }
 
 /// Room at the foot of the page list for the version, under any message.
 const FOOT_DIP: i32 = 40;
 
-/// The side rail's colour: a step off the page's, as a sidebar is.
+/// The side rail's colour: a step darker than the page in dark, and a whisper of grey in light.
 fn rail_color(theme: &crate::ui::Theme) -> crate::gfx::Rgb {
     if theme.high_contrast {
         theme.sidebar
     } else if theme.background.0 < 128 {
-        theme.sidebar.mix(theme.card, 0.6)
+        theme.sidebar.mix(crate::gfx::Rgb(0, 0, 0), 0.2)
     } else {
-        theme.sidebar.mix(theme.text, 0.035)
+        theme.sidebar.mix(theme.text, 0.028)
     }
 }
 
@@ -5397,6 +6359,16 @@ fn caption_buttons(dpi: u32, width: i32) -> [RECT; 2] {
 
 fn caption_button_at(dpi: u32, width: i32, x: i32, y: i32) -> Option<usize> {
     caption_buttons(dpi, width).iter().position(|place| x >= place.left && x < place.right && y >= place.top && y < place.bottom)
+}
+
+/// Which of them a mouse message is on, going by where the message itself says the pointer
+/// was. That can be off the window, while it has the mouse.
+fn caption_button_of(root: HWND, dpi: u32, lparam: LPARAM) -> Option<usize> {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(root, &mut client);
+    }
+    caption_button_at(dpi, client.right, (lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
 fn redraw_caption(hwnd: HWND, dpi: u32) {
@@ -5421,11 +6393,11 @@ fn paint_chrome(s: &State, buffer: &mut Backbuffer, width: i32, height: i32) {
     let line = 1.max(style.dpi as i32 / 96);
     buffer.fill_rect(0, 0, rail, height, rail_color(theme));
     buffer.fill_rect(rail - line, 0, line, height, theme.divider);
-    buffer.text("Settings", style.title, theme.text, RECT { left: px(22), top: px(10), right: rail - px(8), bottom: px(TOPBAR_DIP + 2) }, false);
     let version = format!("Orbit {}", env!("CARGO_PKG_VERSION"));
-    buffer.text(&version, style.small, theme.tertiary, RECT { left: px(24), top: height - px(FOOT_DIP - 6), right: rail - px(8), bottom: height - px(10) }, false);
+    buffer.text(&version, style.small, theme.tertiary, RECT { left: px(20), top: height - px(FOOT_DIP - 6), right: rail - px(8), bottom: height - px(10) }, false);
     for (at, place) in caption_buttons(style.dpi, width).iter().enumerate() {
-        let hover = s.caption_hover == Some(at);
+        // While one of them is pressed, only that one answers to the mouse.
+        let hover = s.caption_hover == Some(at) && s.caption_press.is_none_or(|pressed| pressed == at);
         let pressed = hover && s.caption_press == Some(at);
         let closing = at == 1 && hover && !theme.high_contrast;
         if hover {
@@ -5555,6 +6527,8 @@ fn draw_hotkey_item(s: &mut State, item: &DRAWITEMSTRUCT) {
     let searching = matches!(row, HotkeyRow::Match(_));
     let chosen = item.itemState.0 & ODS_SELECTED.0 != 0 && (focused || searching);
     let hover = s.hotkey_hover.filter(|h| h.0 == at).map(|h| h.1);
+    let lit = forms::motion::follow_in(s.controls.hotkey_list, forms::MOTION_ROWS + at as u32, if hover.is_some() { 1.0 } else { 0.0 }, forms::motion::row(hover.is_some()), s.controls.hotkey_list, item.rcItem);
+    let hover_fill = theme.card.mix(theme.selection.mix(theme.card, 0.5), lit);
     if row.is_header() {
         let hyper_off = matches!(row, HotkeyRow::HyperHeader) && !is_checked(s.controls.hyper_on);
         let (text, ink) = match row {
@@ -5563,8 +6537,8 @@ fn draw_hotkey_item(s: &mut State, item: &DRAWITEMSTRUCT) {
             _ => ("Shortcuts", theme.secondary),
         };
         // The one heading that does something looks like it.
-        if hyper_off && hover.is_some() {
-            buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, theme.selection.mix(theme.card, 0.5));
+        if hyper_off && lit > 0.0 {
+            buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, hover_fill);
         }
         buffer.text(text, style.small, ink, RECT { left: px(8), top: height / 3, right: width - px(8), bottom: height }, false);
         buffer.copy_to_dc_at(item.hDC, item.rcItem.left, item.rcItem.top);
@@ -5577,8 +6551,8 @@ fn draw_hotkey_item(s: &mut State, item: &DRAWITEMSTRUCT) {
     };
     if chosen || listening {
         buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, theme.selection);
-    } else if hover.is_some() {
-        buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, theme.selection.mix(theme.card, 0.5));
+    } else if lit > 0.0 {
+        buffer.fill_round_rect(0, px(2), width, height - px(4), px(forms::RADIUS_SELECTION) as f32, hover_fill);
     }
     let (tile_x, tile_y) = (px(8), (height - tile_size) / 2);
     match pixels {
@@ -5699,22 +6673,20 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
             // Sent while the lists are created, before the window has any state.
             let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
             let id = item.CtlID as i32;
-            // What the search found: each row as tall as its name needs, as it's added.
-            if id == ID_FIND_LIST {
-                if let Some(s) = state(hwnd) {
-                    item.itemHeight = find_row_layout(s, item.itemID as usize).height as u32;
-                    return LRESULT(1);
-                }
-            }
-            // An extension's row is taller than a command's under it.
-            if id == ID_EXT_LIST {
-                if let Some(s) = state(hwnd) {
-                    item.itemHeight = table_row_px(s, TABLE_EXTENSIONS, item.itemID as usize) as u32;
-                    return LRESULT(1);
-                }
+            // What the search found, each row as tall as its name needs, and the extensions,
+            // whose rows are taller than the commands under them. Whatever is adding the row has
+            // the window's state, and left its height where this can be answered without it.
+            let differing = match id {
+                ID_FIND_LIST => Some(HEIGHTS_FOUND),
+                ID_EXT_LIST => Some(HEIGHTS_EXTENSIONS),
+                _ => None,
+            };
+            if let Some(height) = differing.and_then(|list| ROW_HEIGHTS.with(|all| all.borrow()[list].get(item.itemID as usize).copied())) {
+                item.itemHeight = height;
+                return LRESULT(1);
             }
             let dip = if id == ID_PAGES {
-                PAGE_ROW_DIP
+                page_row_dip(item.itemID as usize)
             } else if id == ID_FIND_LIST {
                 FIND_ROW_DIP
             } else if (ID_SNIPPET_LIST..=ID_COMMAND_LIST).contains(&id) {
@@ -5726,6 +6698,77 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
             };
             item.itemHeight = forms::scale(dip, OPEN_DPI.with(|dpi| dpi.get())) as u32;
             return LRESULT(1);
+        }
+        // A list says so as each of its rows goes, which is while whatever is emptying it has
+        // the window's state. There's nothing to do for one.
+        if message == WM_DELETEITEM {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        // Before the window's state is taken: this draws, and drawing takes it.
+        if message == WM_SETTINGS_PAGE_READY {
+            page_ready(hwnd);
+            return LRESULT(0);
+        }
+        // The same for these: they can put the page list's selection back, and a list draws
+        // its selection there and then.
+        if message == WM_SETTINGS_TURN || (message == WM_TIMER && wparam.0 == TURN_TIMER) {
+            let _ = KillTimer(Some(hwnd), TURN_TIMER);
+            page_turn_due(hwnd);
+            return LRESULT(0);
+        }
+        // And for these, when they give the keyboard back to the control that had it: that
+        // control and this window are both told there and then.
+        if (message == WM_ACTIVATE || message == WM_SETFOCUS) && keyboard_returns(hwnd, message, wparam) {
+            return LRESULT(0);
+        }
+        // And for moving the keyboard off a control that was hidden with its page.
+        if message == WM_SETTINGS_FOCUS {
+            keyboard_off_hidden(hwnd);
+            return LRESULT(0);
+        }
+        // And for pressing one of the window's own buttons, and letting go. Taking the mouse
+        // and giving it up are told there and then to whichever window had it, this one
+        // included, so what's needed is read from the state first and none of it is held.
+        //
+        // Which button, if any, goes by where the press and the let-go each say they were,
+        // and not by where the pointer was last seen to be: a move needn't have come between.
+        if message == WM_LBUTTONDOWN
+            && let Some(dpi) = state(hwnd).and_then(|s| {
+                let on = caption_button_of(hwnd, s.style.dpi, lparam);
+                if on.is_some() {
+                    s.caption_hover = on;
+                }
+                s.caption_press = on;
+                on.map(|_| s.style.dpi)
+            })
+        {
+            SetCapture(hwnd);
+            redraw_caption(hwnd, dpi);
+            return LRESULT(0);
+        }
+        // Letting go gives the mouse up whenever this window has it, whatever has become of
+        // the press. Nothing but these buttons takes it for this window.
+        if message == WM_LBUTTONUP && GetCapture() == hwnd {
+            let pressed = state(hwnd).and_then(|s| {
+                let over = caption_button_of(hwnd, s.style.dpi, lparam);
+                s.caption_hover = over;
+                s.caption_press.take().map(|pressed| (pressed, over, s.style.dpi))
+            });
+            let _ = ReleaseCapture();
+            if let Some((pressed, over, dpi)) = pressed {
+                redraw_caption(hwnd, dpi);
+                if over == Some(pressed) {
+                    let command = if pressed == 0 { SC_MINIMIZE } else { SC_CLOSE };
+                    let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+                }
+            }
+        }
+        // And for the wheel from over the rail, where the page still scrolls: it's handed to
+        // the view there and then, and the view takes the window's state to scroll.
+        if message == WM_MOUSEWHEEL
+            && let Some(view) = state(hwnd).map(|s| s.view)
+        {
+            return SendMessageW(view, message, Some(wparam), Some(lparam));
         }
         if let Some(s) = state(hwnd) {
             match message {
@@ -5741,14 +6784,13 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     let _ = ScreenToClient(hwnd, &mut point);
                     let mut client = RECT::default();
                     let _ = GetClientRect(hwnd, &mut client);
-                    let on_strip = point.y >= 0 && point.y < forms::scale(TOPBAR_DIP, s.style.dpi);
+                    // The page list has its search at the top, so only the page's part drags.
+                    let on_strip = point.y >= 0 && point.y < forms::scale(TOPBAR_DIP, s.style.dpi) && (point.x >= forms::scale(SIDEBAR_DIP, s.style.dpi) || point.y < forms::scale(RAIL_TOP_DIP - 2, s.style.dpi));
                     let on_button = caption_button_at(s.style.dpi, client.right, point.x, point.y).is_some();
                     return LRESULT(if on_strip && !on_button { HTCAPTION as isize } else { HTCLIENT as isize });
                 }
                 WM_MOUSEMOVE => {
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(hwnd, &mut client);
-                    let hover = caption_button_at(s.style.dpi, client.right, (lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+                    let hover = caption_button_of(hwnd, s.style.dpi, lparam);
                     if hover != s.caption_hover {
                         s.caption_hover = hover;
                         redraw_caption(hwnd, s.style.dpi);
@@ -5759,34 +6801,40 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                         let _ = TrackMouseEvent(&mut track);
                     }
                 }
+                // A button that's pressed stays pressed while the mouse is away from it, as any
+                // button does: it only looks pressed with the mouse on it, coming back to it
+                // carries on, and letting go anywhere else does nothing.
                 WM_MOUSELEAVE => {
                     s.caption_tracking = false;
-                    if s.caption_hover.take().is_some() || s.caption_press.take().is_some() {
+                    if s.caption_hover.take().is_some() {
                         redraw_caption(hwnd, s.style.dpi);
                     }
                 }
-                WM_LBUTTONUP => {
-                    let pressed = s.caption_press.take();
-                    if pressed.is_some() {
-                        let _ = ReleaseCapture();
+                // The mouse was taken from a button that's pressed, as when another window comes
+                // forward. The press is over.
+                WM_CAPTURECHANGED => {
+                    if s.caption_press.take().is_some() {
                         redraw_caption(hwnd, s.style.dpi);
                     }
-                    if pressed.is_some() && pressed == s.caption_hover {
-                        let command = if pressed == Some(0) { SC_MINIMIZE } else { SC_CLOSE };
-                        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0));
+                }
+                // One of the window's own buttons pressed or let go was seen to above, before
+                // this took the window's state.
+                WM_LBUTTONUP => {}
+                WM_LBUTTONDOWN => clicked_away(s),
+                // Leaving the window, what has the keyboard is noted, to give it back on coming
+                // back: see `keyboard_returns`, which has done that by now if there was any to do.
+                WM_ACTIVATE => {
+                    if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                        keep_focus(s);
                     }
                 }
+                // Minimising takes the keyboard away from whatever had it, and the window may
+                // never be told it's been left, so it's noted as that happens: before, when the
+                // window is asked to, and after, however it came about.
+                WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_MINIMIZE => keep_focus(s),
+                WM_SIZE if wparam.0 == SIZE_MINIMIZED as usize => keep_focus(s),
                 // Controls take their size from the screen when they're made, so a new screen means
                 // making them again, once the window has stopped moving.
-                WM_LBUTTONDOWN => {
-                    if let Some(button) = s.caption_hover {
-                        s.caption_press = Some(button);
-                        SetCapture(hwnd);
-                        redraw_caption(hwnd, s.style.dpi);
-                        return LRESULT(0);
-                    }
-                    clicked_away(s)
-                }
                 WM_ENTERSIZEMOVE => s.moving = true,
                 WM_DISPLAYCHANGE => screen_picker::refresh(s.controls.screen),
                 WM_EXITSIZEMOVE => {
@@ -5822,8 +6870,6 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 WM_CTLCOLORLISTBOX if HWND(lparam.0 as *mut _) == s.list || HWND(lparam.0 as *mut _) == s.find_list => {
                     return LRESULT(s.style.rail_brush().unwrap_or(s.style.side).0 as isize);
                 }
-                // From over the page list: the page still scrolls.
-                WM_MOUSEWHEEL => return SendMessageW(s.view, message, Some(wparam), Some(lparam)),
                 _ => {}
             }
             // Handled messages that also need to reach the `match` below return `None` here.
@@ -5858,9 +6904,30 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                         }
                     }
                     ID_PAGES if notification == LBN_SELCHANGE => {
-                        let page = SendMessageW(s.list, LB_GETCURSEL, None, None).0.max(0) as usize;
                         disarm_button(s);
-                        show_page(s, page);
+                        let page = SendMessageW(s.list, LB_GETCURSEL, None, None).0.max(0) as usize;
+                        match PAGE_KEY_HELD.with(|held| held.get()) {
+                            // A key held down runs the selection down the list, and making each
+                            // page it passes would stop it at every one. The page is the one the
+                            // selection is on when the key is let go: see `page_turn_due`. A key
+                            // still held at the end of the list says the same row again, which
+                            // is nothing new.
+                            Some(key) if page != s.page => {
+                                if PAGE_TURN.with(|turn| turn.get()).map(|turn| turn.page) != Some(page) {
+                                    PAGE_TURN.with(|turn| turn.set(Some(Turn { page, key, let_go: false, broken_off: false, moved: std::time::Instant::now() })));
+                                    SetTimer(Some(hwnd), TURN_TIMER, TURN_AFTER_MS, None);
+                                }
+                            }
+                            held => {
+                                PAGE_TURN.with(|turn| turn.set(None));
+                                let _ = KillTimer(Some(hwnd), TURN_TIMER);
+                                // Pressed or clicked, the page turns at once. Held, and back on
+                                // the page that shows, there's nothing to do.
+                                if held.is_none() {
+                                    change_page(s, page);
+                                }
+                            }
+                        }
                     }
                     // Enter presses a button that has the focus, as it would in a keyboard-first app.
                     // Otherwise it just means "that's it", in a window that has no main button.
@@ -6018,19 +7085,17 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 }
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == UNFOLD_TIMER => {
-                match state(hwnd) {
-                    Some(s) => step_unfold(s),
-                    None => {
-                        let _ = KillTimer(Some(hwnd), UNFOLD_TIMER);
-                    }
-                }
-                LRESULT(0)
-            }
             WM_TIMER if wparam.0 == FLASH_TIMER => {
                 let _ = KillTimer(Some(hwnd), FLASH_TIMER);
                 if let Some(s) = state(hwnd) {
                     end_flash(s);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == WARM_TIMER => {
+                let _ = KillTimer(Some(hwnd), WARM_TIMER);
+                if let Some(s) = state(hwnd) {
+                    warm_up(s);
                 }
                 LRESULT(0)
             }
@@ -6274,7 +7339,7 @@ fn add_extension(s: &mut State, hwnd: HWND) {
 /// replaced, or else the one with the pointer. A preview uses the system's and has no work area.
 fn screen_to_open_on() -> (u32, Option<RECT>) {
     if forms::is_preview() {
-        return (unsafe { GetDpiForSystem() }, None);
+        return (forms::preview_dpi().unwrap_or_else(|| unsafe { GetDpiForSystem() }), None);
     }
     unsafe {
         let mut point = POINT::default();
@@ -6299,6 +7364,8 @@ fn screen_to_open_on() -> (u32, Option<RECT>) {
 const WM_SETTINGS_CANDIDATES: u32 = WM_APP + 50;
 
 pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf, apps: &[crate::indexer::AppEntry]) {
+    // Motions of a window that has closed are of no more use.
+    forms::motion::prune();
     let start_page = START_PAGE.with(|page| page.replace(PAGE_GENERAL));
     if let Some(existing) = CURRENT.with(|c| c.get()) {
         if start_page != PAGE_GENERAL {
@@ -6389,7 +7456,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             let margins = windows::Win32::UI::Controls::MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
             let _ = windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
-        let mut style = Box::new(Style::new(context.theme, dpi));
+        let mut style = Box::new(Style::new_quiet(quiet_theme(context.theme), dpi));
         style.apply_to_window(hwnd);
         style.set_rail(hwnd, rail_color(&style.theme));
         style.focus_by_keyboard = false;
@@ -6420,9 +7487,12 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         let mut b = Builder::new(hwnd, &mut style, left, top, column);
 
         // The search sits under the title, and what it finds takes the page list's place.
-        let find = b.search_box("Search settings", px(12), px(TOPBAR_DIP + 2), px(SIDEBAR_DIP - 24), ID_FIND);
-        let rail_list = (px(12), px(TOPBAR_DIP + 2 + FIND_BOX_DIP + FIND_GAP_DIP), px(SIDEBAR_DIP - 24), px(PAGE_ROW_DIP * PAGES.len() as i32));
-        let list = b.owner_list(rail_list, 0, ID_PAGES);
+        let find = b.search_box_keys("Search", px(RAIL_PAD_DIP), px(RAIL_TOP_DIP), px(SIDEBAR_DIP - RAIL_PAD_DIP * 2), ID_FIND, Some("/"));
+        let rail_height: i32 = (0..PAGES.len()).map(page_row_dip).sum();
+        let rail_list = (px(RAIL_PAD_DIP), px(RAIL_TOP_DIP + FIND_BOX_DIP + FIND_GAP_DIP), px(SIDEBAR_DIP - RAIL_PAD_DIP * 2), px(rail_height));
+        let list = b.variable_list(rail_list, ID_PAGES);
+        let _ = SetWindowSubclass(list, Some(page_list_proc), PAGE_LIST_SUBCLASS, 0);
+        forms::motion::set_allowed(settings.launcher.animate);
         for (name, _) in PAGES {
             let text = wide(name);
             SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
@@ -6472,6 +7542,22 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
 
         // General
         b.page_header("General", PAGE_ABOUT[PAGE_GENERAL], PAGES[PAGE_GENERAL].1, PAGE_COLORS[PAGE_GENERAL]);
+        // Which Orbit this is, in a box of its own with its icon.
+        b.begin_box();
+        let logo = b.px(32);
+        let icon = crate::tray::load_app_icon(logo, logo);
+        let logo_pixels = Backbuffer::icon_pixels(icon, logo);
+        let _ = DestroyIcon(icon);
+        if let Some(pixels) = &logo_pixels {
+            b.picture(pixels.clone(), 32, 38);
+        }
+        let (text, label, can_press) = crate::update::row();
+        let (update_status, update_button) = b.titled_action(&format!("Orbit {}", env!("CARGO_PKG_VERSION")), &text, label, ID_UPDATE, ButtonKind::Normal);
+        let _ = EnableWindow(update_button, can_press);
+        if logo_pixels.is_some() {
+            b.end_picture();
+        }
+        b.end_card();
         b.heading("Startup and updates");
         b.begin_card();
         let login = b.switch("Start Orbit when I sign in", settings.launch_at_login, 0);
@@ -6479,10 +7565,6 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.line();
         let check_updates = b.switch("Check for updates", settings.check_updates, 0);
         b.note("Once a day, Orbit asks GitHub whether there's a new version, and sends nothing about you. A new version downloads in the background and installs when you say so.");
-        b.line();
-        let (text, label, can_press) = crate::update::row();
-        let (update_status, update_button) = b.titled_action(&format!("Orbit {}", env!("CARGO_PKG_VERSION")), &text, label, ID_UPDATE, ButtonKind::Normal);
-        let _ = EnableWindow(update_button, can_press);
         b.end_card();
 
         b.heading("Appearance");
@@ -7040,6 +8122,16 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             content,
             page_heights,
             scroll: 0,
+            scroll_glide: None,
+            scroll_ease: SCROLL_EASE_MS,
+            page_fade: None,
+            veil: HWND::default(),
+            veil_shot: None,
+            veil_alpha: 0,
+            fade_waits: false,
+            focus_kept: HWND::default(),
+            scroll_shown: 0,
+            wheel_rest: 0,
             thumb_grab: None,
             last_focus: HWND::default(),
             lists: vec![
@@ -7111,6 +8203,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         if early {
             let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         }
+        SetTimer(Some(hwnd), WARM_TIMER, WARM_AFTER_MS, None);
     }
 }
 
@@ -7334,12 +8427,198 @@ pub fn preview_arm_first_link() {
     }
 }
 
+/// Times the real window doing what a person makes it do, going from page to page and scrolling,
+/// by timing every message it handles on the way. For `--preview-bench`, on a desktop nobody
+/// sees. Each line is one thing done: how long the change itself took, when everything had been
+/// painted, the frames that moved it and what was painted.
+pub fn preview_bench() -> Vec<String> {
+    use std::time::{Duration, Instant};
+    #[derive(Default)]
+    struct Tally {
+        /// When each frame came, and how long it took, in milliseconds.
+        frames: Vec<(f64, f64)>,
+        /// Frames that came after something else held the window up, by their place in
+        /// `frames`: the gap before each isn't one between two frames.
+        held_up: Vec<usize>,
+        paints: std::collections::BTreeMap<String, (usize, f64)>,
+        other: f64,
+        /// Drawing the chosen page: all of it, and the longest of them.
+        drawn: (f64, f64),
+        longest: (f64, String),
+        idle_at: Option<f64>,
+        last_paint: f64,
+    }
+    let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
+    let class_of = |hwnd: HWND| unsafe {
+        let mut name = [0u16; 64];
+        let length = GetClassNameW(hwnd, &mut name);
+        String::from_utf16_lossy(&name[..length.max(0) as usize])
+    };
+    // Handles messages for `length`, timing each one.
+    let run = |tally: &mut Tally, length: Duration, since: Instant| unsafe {
+        let until = Instant::now() + length;
+        let mut message = MSG::default();
+        // Whatever was done before this was called held the window up too.
+        tally.held_up.push(tally.frames.len());
+        while Instant::now() < until {
+            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                tally.idle_at.get_or_insert(ms(since));
+                MsgWaitForMultipleObjects(None, false, 1, QS_ALLINPUT);
+                continue;
+            }
+            let started = Instant::now();
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+            let took = ms(started);
+            let what = if forms::motion::is_frame(&message) {
+                tally.frames.push((ms(since) - took, took));
+                "frame".to_string()
+            } else if message.message == WM_PAINT {
+                let class = class_of(message.hwnd);
+                let entry = tally.paints.entry(class.clone()).or_default();
+                entry.0 += 1;
+                entry.1 += took;
+                tally.last_paint = ms(since);
+                format!("paint {class}")
+            } else if message.message == WM_SETTINGS_PAGE_READY {
+                tally.drawn = (tally.drawn.0 + took, tally.drawn.1.max(took));
+                "page drawn".to_string()
+            } else {
+                tally.other += took;
+                format!("message {:#x} {}", message.message, class_of(message.hwnd))
+            };
+            if took > 1.0 && !forms::motion::is_frame(&message) {
+                tally.held_up.push(tally.frames.len());
+            }
+            if took > tally.longest.0 {
+                tally.longest = (took, what);
+            }
+        }
+    };
+    let report = |name: &str, handler: f64, tally: &Tally| {
+        let gaps: Vec<f64> = tally.frames.windows(2).enumerate().filter(|(at, _)| !tally.held_up.contains(&(at + 1))).map(|(_, pair)| pair[1].0 - pair[0].0).collect();
+        let mean = |values: &[f64]| if values.is_empty() { 0.0 } else { values.iter().sum::<f64>() / values.len() as f64 };
+        let most = |values: &[f64]| values.iter().copied().fold(0.0, f64::max);
+        let took: Vec<f64> = tally.frames.iter().map(|frame| frame.1).collect();
+        let span = tally.frames.last().map_or(0.0, |last| last.0) - tally.frames.first().map_or(0.0, |first| first.0);
+        let painted: f64 = tally.paints.values().map(|paint| paint.1).sum();
+        let count: usize = tally.paints.values().map(|paint| paint.0).sum();
+        let mut classes: Vec<_> = tally.paints.iter().collect();
+        classes.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+        let classes: Vec<String> = classes.iter().take(5).map(|(class, (count, took))| format!("{class} {count}x {took:.1}")).collect();
+        format!(
+            "{name}: change {handler:.1} ms + drawn {:.1} ms (longest {:.1}); idle at {:.1}; last paint at {:.1}; frames {} over {span:.0} ms (gap mean {:.1} max {:.1}; took mean {:.2} max {:.2}); paints {count} = {painted:.1} ms [{}]; other {:.1} ms; longest {:.1} ms ({})",
+            tally.drawn.0,
+            tally.drawn.1,
+            tally.idle_at.unwrap_or(-1.0),
+            tally.last_paint,
+            tally.frames.len(),
+            mean(&gaps),
+            most(&gaps),
+            mean(&took),
+            most(&took),
+            classes.join(", "),
+            tally.other,
+            tally.longest.0,
+            tally.longest.1,
+        )
+    };
+    let mut out = Vec::new();
+    let Some(root) = CURRENT.with(|c| c.get()) else { return vec!["no window".to_string()] };
+    let Some(s) = state(root) else { return vec!["no state".to_string()] };
+    let (list, view) = (s.list, s.view);
+    let composed = crate::motion::composed_a_second();
+    out.push(format!("motion {}; window visible {}; Windows composing {composed:.0} frames a second", if forms::motion::enabled() { "on" } else { "off" }, unsafe { IsWindowVisible(root).as_bool() }));
+    if composed < crate::motion::DISPLAY_ASLEEP_BELOW {
+        out.push("THE DISPLAY IS ASLEEP. Frames come as Windows composes them, so the frames and gaps below say nothing about a display that's on. The \"change\" and \"drawn\" times still hold.".to_string());
+    }
+    // Twice round the pages: the first visit to a page fills its lists, the second doesn't.
+    for round in ["first", "again"] {
+        for page in (0..PAGES.len()).chain([0]) {
+            let mut tally = Tally::default();
+            let since = Instant::now();
+            unsafe {
+                SendMessageW(list, LB_SETCURSEL, Some(WPARAM(page)), None);
+                SendMessageW(root, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | ID_PAGES as usize)), Some(LPARAM(list.0 as isize)));
+            }
+            let handler = ms(since);
+            run(&mut tally, Duration::from_millis(400), since);
+            out.push(report(&format!("to {} ({round})", PAGES[page].0), handler, &tally));
+        }
+    }
+    // Pages chosen one after another, each before the last has finished fading in.
+    {
+        let mut tally = Tally::default();
+        let since = Instant::now();
+        let mut longest = 0.0f64;
+        for page in [3, 5, 1, 7, 0] {
+            let started = Instant::now();
+            unsafe {
+                SendMessageW(list, LB_SETCURSEL, Some(WPARAM(page)), None);
+                SendMessageW(root, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | ID_PAGES as usize)), Some(LPARAM(list.0 as isize)));
+            }
+            longest = longest.max(ms(started));
+            run(&mut tally, Duration::from_millis(40), since);
+        }
+        run(&mut tally, Duration::from_millis(300), since);
+        out.push(report("five pages, 40 ms apart", longest, &tally));
+    }
+    // A key held down the page list, repeating as fast as Windows repeats one, and then as
+    // slowly as a keyboard set to ten a second.
+    for (gap, name) in [(33, "a key held down the page list"), (100, "a key held down it, repeating slowly")] {
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+            SendMessageW(root, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | ID_PAGES as usize)), Some(LPARAM(list.0 as isize)));
+            let _ = SetFocus(Some(list));
+        }
+        run(&mut Tally::default(), Duration::from_millis(300), Instant::now());
+        let mut tally = Tally::default();
+        let since = Instant::now();
+        for step in 0..9 {
+            let flags: u32 = 1 | if step > 0 { 1 << 30 } else { 0 };
+            unsafe {
+                let _ = PostMessageW(Some(list), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(flags as isize));
+            }
+            run(&mut tally, Duration::from_millis(gap), since);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(list), WM_KEYUP, WPARAM(VK_DOWN.0 as usize), LPARAM(0xC000_0001u32 as isize));
+        }
+        run(&mut tally, Duration::from_millis(400), since);
+        out.push(report(name, 0.0, &tally));
+    }
+    {
+        // Back to the first page, which is long enough to scroll.
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+            SendMessageW(root, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | ID_PAGES as usize)), Some(LPARAM(list.0 as isize)));
+        }
+        run(&mut Tally::default(), Duration::from_millis(300), Instant::now());
+    }
+    // Six notches of the wheel down the first page, close together, then back up.
+    for (name, notch) in [("wheel down", -120i16), ("wheel up", 120i16)] {
+        let mut tally = Tally::default();
+        let since = Instant::now();
+        for _ in 0..6 {
+            unsafe {
+                SendMessageW(view, WM_MOUSEWHEEL, Some(WPARAM((notch as u16 as usize) << 16)), None);
+            }
+            run(&mut tally, Duration::from_millis(30), since);
+        }
+        run(&mut tally, Duration::from_millis(500), since);
+        out.push(report(name, 0.0, &tally));
+    }
+    out
+}
+
 /// Drives the real window with real messages, without focus or the real pointer, and says what
 /// happened. Only in development builds. Each line starts with PASS or FAIL.
 #[cfg(debug_assertions)]
 pub fn preview_selfcheck() -> Vec<String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardState, SetKeyboardState, VK_BACK};
     let mut out = Vec::new();
+    // What couldn't be checked this time, and why. Each line starts with SKIP.
+    let mut skipped = Vec::new();
     let Some(root) = CURRENT.with(|c| c.get()) else { return vec!["FAIL no window".to_string()] };
     let Some(s) = state(root) else { return vec!["FAIL no state".to_string()] };
     let mut check = |name: &str, ok: bool, detail: String| out.push(format!("{} {name} ({detail})", if ok { "PASS" } else { "FAIL" }));
@@ -7356,6 +8635,8 @@ pub fn preview_selfcheck() -> Vec<String> {
         }
     };
     unsafe {
+        // Opening does nothing for pages that haven't been looked at.
+        check("a table isn't filled until its page shows", s.page == PAGE_GENERAL && s.tables.iter().all(|table| !table.filled), format!("page {}", s.page));
         // The Search page: aliases and hotkeys, changed in its rows.
         select_page(s, PAGE_SEARCH);
         set_text(s.tables[TABLE_SEARCH].filter, "");
@@ -7606,6 +8887,8 @@ pub fn preview_selfcheck() -> Vec<String> {
         let at = s.scroll;
         SendMessageW(root, WM_MOUSEWHEEL, Some(notch_up), None);
         check("wheel over the main window scrolls the page back", s.scroll < at, format!("scroll {}", s.scroll));
+        let landed = s.scroll;
+        scroll_to(s, landed);
         let mut position = RECT::default();
         let _ = GetWindowRect(s.content, &mut position);
         let mut point = POINT { x: position.left, y: position.top };
@@ -7627,6 +8910,15 @@ pub fn preview_selfcheck() -> Vec<String> {
         check("dragging past the end stops at the end", s.scroll == forms::max_scroll(page_height(s), view_height(s)), format!("scroll {}", s.scroll));
         SendMessageW(s.view, WM_LBUTTONUP, Some(WPARAM(0)), Some(at(5000)));
         check("letting go ends the drag", s.thumb_grab.is_none(), String::new());
+        // A page that arrives while the thumb is held forgets the drag. Letting go still gives
+        // the mouse back, or every click after would go to the strip the thumb is in.
+        SendMessageW(s.view, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at(top + height / 2)));
+        let held = s.thumb_grab.is_some() && GetCapture() == s.view;
+        select_page(s, PAGE_DATA);
+        select_page(s, PAGE_GENERAL);
+        let forgotten = s.thumb_grab.is_none();
+        SendMessageW(s.view, WM_LBUTTONUP, Some(WPARAM(0)), Some(at(top + height / 2)));
+        check("letting go after a page arrived under a held thumb gives the mouse back", held && forgotten && GetCapture() != s.view, format!("held {held}, drag forgotten {forgotten}, the mouse with {:?}", GetCapture()));
         scroll_to(s, 0);
 
         // A list with nothing to scroll passes the wheel on.
@@ -7634,6 +8926,18 @@ pub fn preview_selfcheck() -> Vec<String> {
         let list = s.lists[LIST_SNIPPETS].hwnd;
         SendMessageW(list, WM_MOUSEWHEEL, Some(notch_down), None);
         check("wheel over a short list scrolls the page", s.scroll > 0 || page_height(s) <= view_height(s), format!("scroll {}", s.scroll));
+        scroll_to(s, 0);
+        // So do the few things a search found, where all of them fit.
+        select_page(s, PAGE_GENERAL);
+        set_text(s.find, "see through");
+        refresh_find(s);
+        let found = s.find_rows.len();
+        let shows = IsWindowVisible(s.find_list).as_bool();
+        SendMessageW(s.find_list, WM_MOUSEWHEEL, Some(notch_down), None);
+        check("wheel over the few things a search found scrolls the page", found > 0 && shows && s.scroll > 0, format!("found {found}, showing {shows}, scroll {}", s.scroll));
+        set_text(s.find, "");
+        refresh_find(s);
+        select_page(s, PAGE_SNIPPETS);
         scroll_to(s, 0);
 
         // Lists are as long as what's in them.
@@ -7694,6 +8998,10 @@ pub fn preview_selfcheck() -> Vec<String> {
                 if item == s.list || item.is_invalid() {
                     break;
                 }
+                // The search box is beside the page, always in view, not on it.
+                if !IsChild(s.content, item).as_bool() {
+                    continue;
+                }
                 reveal_control(s, item);
                 let (mut shown, mut view) = (RECT::default(), RECT::default());
                 let _ = GetWindowRect(item, &mut shown);
@@ -7753,8 +9061,10 @@ pub fn preview_selfcheck() -> Vec<String> {
         check("fixing it clears the problem", !s.showing_problem && get_text(s.controls.text_error).is_empty(), String::new());
         toggle_hotkey_text(s);
         check("and the list comes back", !s.text_mode, String::new());
+        // With the keyboard on something that isn't a button, which Enter would press.
+        forms::focus(s.list);
         SendMessageW(root, WM_COMMAND, Some(WPARAM(IDOK.0 as usize)), None);
-        check("Enter doesn't close Settings", state(root).is_some(), String::new());
+        check("Enter doesn't close Settings", state(root).is_some() && !s.text_mode, String::new());
 
         // A dangerous button asks in place.
         select_page(s, PAGES.len() - 1);
@@ -8127,6 +9437,7 @@ pub fn preview_selfcheck() -> Vec<String> {
         check("and the list of what's found takes the page list's place", IsWindowVisible(s.find_list).as_bool() && !IsWindowVisible(s.list).as_bool(), String::new());
         select_page(s, PAGE_DATA);
         let went = find_key(s, s.find, VK_RETURN.0, false);
+        move_focus();
         check("Enter in the box opens its page", went && s.page == PAGE_GENERAL, format!("page {}", s.page));
         match s.style.flash {
             Some((parent, rect)) => {
@@ -8152,7 +9463,565 @@ pub fn preview_selfcheck() -> Vec<String> {
         check("nothing found says so, in place of the page list", titles.is_empty() && IsWindowVisible(s.find_list).as_bool(), titles.join(", "));
         let cleared = find_key(s, s.find, VK_ESCAPE.0, false);
         check("Esc in the box clears it first, and the page list comes back", cleared && get_text(s.find).is_empty() && IsWindowVisible(s.list).as_bool() && !IsWindowVisible(s.find_list).as_bool(), get_text(s.find));
-        check("then Esc is left to close the window", !find_key(s, s.find, VK_ESCAPE.0, false), String::new());
+        check("then Esc leaves the box", find_key(s, s.find, VK_ESCAPE.0, false), String::new());
+        move_focus();
+        check("and from the page list, Esc is left to close the window", !find_key(s, s.list, VK_ESCAPE.0, false), String::new());
+        // Where the focus really is can only be seen on a desktop of the preview's own.
+        if forms::is_unseen() {
+            let middle = |hwnd: HWND| {
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 }
+            };
+            // A press says where it was itself: on the screen for one on the title bar, and in
+            // its window for any other.
+            let press = |hwnd: HWND, message: u32, on_screen: POINT| {
+                let mut at = on_screen;
+                if !(WM_NCLBUTTONDOWN..=WM_NCXBUTTONDBLCLK).contains(&message) {
+                    let _ = ScreenToClient(hwnd, &mut at);
+                }
+                let place = LPARAM((((at.y as u16 as u32) << 16) | at.x as u16 as u32) as isize);
+                let _ = eats_key_text(&MSG { hwnd, message, lParam: place, ..Default::default() });
+            };
+            let mut frame = RECT::default();
+            let _ = GetWindowRect(root, &mut frame);
+            let mut box_rect = RECT::default();
+            let _ = GetWindowRect(s.find, &mut box_rect);
+            let title = POINT { x: (frame.left + frame.right) / 2, y: frame.top + 12 };
+            let rail = POINT { x: box_rect.left, y: frame.bottom - 40 };
+            let glass = POINT { x: box_rect.left - forms::scale(12, s.style.dpi), y: (box_rect.top + box_rect.bottom) / 2 };
+            focus_find(s);
+            check("the search box takes the keyboard", GetFocus() == s.find, format!("{:?}", GetFocus()));
+            let mut stayed = Vec::new();
+            for (name, hwnd, message, at) in [
+                ("the page", s.content, WM_LBUTTONDOWN, middle(s.view)),
+                ("a switch", s.controls.glass, WM_LBUTTONDOWN, middle(s.controls.glass)),
+                ("the page list", s.list, WM_LBUTTONDOWN, middle(s.list)),
+                ("the rail under the pages", root, WM_LBUTTONDOWN, rail),
+                ("the title bar", root, WM_NCLBUTTONDOWN, title),
+                ("the title bar, twice", root, WM_NCLBUTTONDBLCLK, title),
+                ("the right button", s.content, WM_RBUTTONDOWN, middle(s.view)),
+                ("the middle button", s.view, WM_MBUTTONDOWN, middle(s.view)),
+                ("a double click", s.content, WM_LBUTTONDBLCLK, middle(s.view)),
+            ] {
+                focus_find(s);
+                press(hwnd, message, at);
+                if GetFocus() == s.find {
+                    stayed.push(name);
+                }
+            }
+            check("a press anywhere else leaves the search box", stayed.is_empty(), stayed.join(", "));
+            focus_find(s);
+            press(s.find, WM_LBUTTONDOWN, middle(s.find));
+            let on_text = GetFocus() == s.find;
+            press(root, WM_LBUTTONDOWN, glass);
+            check("a press on the box or its magnifier keeps it", on_text && GetFocus() == s.find, format!("text {on_text}"));
+            let _ = find_key(s, s.find, VK_ESCAPE.0, false);
+            move_focus();
+            check("Esc in the empty box hands the keyboard to the page list", GetFocus() == s.list && s.style.focus_by_keyboard, format!("{:?}", GetFocus()));
+            pump();
+
+            // Leaving the window and coming back gives the keyboard back to where it was.
+            focus_find(s);
+            SendMessageW(root, WM_ACTIVATE, Some(WPARAM(WA_INACTIVE as usize)), None);
+            // Nothing in the app has the keyboard while another app does.
+            let _ = SetFocus(None);
+            SendMessageW(root, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None);
+            check("coming back to the window gives the keyboard back to the box it was in", GetFocus() == s.find, format!("{:?}", GetFocus()));
+            forms::focus(s.list);
+
+            // The same things again, as keys and presses that arrive the way real ones do and
+            // go through everything the app's own loop does with them.
+            let routed = |length: u64| {
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(length);
+                let mut message = MSG::default();
+                loop {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        if message.message != WM_ORBIT_LINK_REQUEST {
+                            crate::route(&message);
+                        }
+                    }
+                    if std::time::Instant::now() >= until {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+            let key = |vk: u16| {
+                let to = GetFocus();
+                let _ = PostMessageW(Some(to), WM_KEYDOWN, WPARAM(vk as usize), LPARAM(1));
+                let _ = PostMessageW(Some(to), WM_KEYUP, WPARAM(vk as usize), LPARAM(0xC000_0001u32 as isize));
+                routed(30);
+            };
+            let typed = |text: &str| {
+                for unit in text.encode_utf16() {
+                    let _ = PostMessageW(Some(GetFocus()), WM_CHAR, WPARAM(unit as usize), LPARAM(1));
+                    routed(5);
+                }
+                routed(30);
+            };
+            let click = |hwnd: HWND, on_screen: POINT| {
+                let mut at = on_screen;
+                let _ = ScreenToClient(hwnd, &mut at);
+                let place = LPARAM((((at.y as u16 as u32) << 16) | at.x as u16 as u32) as isize);
+                let _ = PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), place);
+                let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), place);
+                routed(30);
+            };
+            // The pictures the checks look at are kept, in the folder ORBIT_CHECK_SHOTS names.
+            let keep = |name: &str| {
+                if let Ok(folder) = std::env::var("ORBIT_CHECK_SHOTS") {
+                    crate::settings_preview::save_shot(root, &std::path::Path::new(&folder).join(format!("{name}.png")));
+                }
+            };
+            // Minimised and brought back, for real, with nothing asking the window first: the
+            // keyboard is where it was.
+            forms::focus(s.list);
+            typed("/");
+            let boxed = GetFocus() == s.find;
+            let _ = ShowWindow(root, SW_MINIMIZE);
+            routed(30);
+            let small = IsIconic(root).as_bool();
+            let _ = ShowWindow(root, SW_RESTORE);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            check("back from being minimised, the keyboard is in the box it was in", boxed && small && !IsIconic(root).as_bool() && GetFocus() == s.find, format!("in the box {boxed}, minimised {small}, focus {:?}", GetFocus()));
+            // And by the window's own command, which is what the button at its top sends.
+            forms::focus(s.find);
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None);
+            routed(30);
+            let small = IsIconic(root).as_bool();
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            check("and the same from its own minimise button", small && !IsIconic(root).as_bool() && GetFocus() == s.find, format!("minimised {small}, focus {:?}", GetFocus()));
+            // And by a real click on that button, which isn't a press away from the box.
+            forms::focus(s.find);
+            let mut client = RECT::default();
+            let _ = GetClientRect(root, &mut client);
+            let [minimise, _] = caption_buttons(s.style.dpi, client.right);
+            let on_it = LPARAM(((((minimise.top + minimise.bottom) / 2) as u16 as u32) << 16 | ((minimise.left + minimise.right) / 2) as u16 as u32) as isize);
+            let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONDOWN, WPARAM(1), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), on_it);
+            routed(40);
+            let small = IsIconic(root).as_bool();
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            check("a click on the window's own minimise button keeps the box's place too", small && !IsIconic(root).as_bool() && GetFocus() == s.find, format!("minimised {small}, focus {:?}", GetFocus()));
+            // The right button there presses nothing, so it's a press somewhere else.
+            forms::focus(s.find);
+            let _ = PostMessageW(Some(root), WM_RBUTTONDOWN, WPARAM(2), on_it);
+            routed(10);
+            check("but the right button on it leaves the box, as it does anywhere else", GetFocus() != s.find, format!("focus {:?}, the box {:?}", GetFocus(), s.find));
+            // A page left from inside it, as by Enter on the HyperKey row of the hotkey list:
+            // the keyboard doesn't stay behind on a list that's no longer there to see. It
+            // goes to the first thing on the new page.
+            select_page(s, PAGE_HOTKEYS);
+            routed(30);
+            forms::focus(s.controls.hotkey_list);
+            let had = GetFocus() == s.controls.hotkey_list;
+            turn_to_page(s, PAGE_HYPER);
+            routed(200);
+            let now = GetFocus();
+            check(
+                "a page left from inside it takes the keyboard to the new page",
+                had && s.page == PAGE_HYPER && IsWindowVisible(now).as_bool() && Some(now) == first_stop(s, PAGE_HYPER),
+                format!("had it {had}, page {}, the keyboard is on something showing {}, the page's first stop {}", s.page, IsWindowVisible(now).as_bool(), Some(now) == first_stop(s, PAGE_HYPER)),
+            );
+            // And with the keyboard somewhere that stays, it stays there.
+            forms::focus(s.find);
+            turn_to_page(s, PAGE_GENERAL);
+            routed(200);
+            check("a page change leaves the keyboard alone when it's on something that stays", GetFocus() == s.find, format!("focus {:?}, the box {:?}", GetFocus(), s.find));
+            // Pressed, dragged off it and let go somewhere else: nothing happens, and the mouse
+            // is given back, so the next click goes where it's aimed.
+            let off_it = LPARAM((((client.bottom / 2) as u16 as u32) << 16 | (client.right / 2) as u16 as u32) as isize);
+            let press_it = || {
+                let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), on_it);
+                let _ = PostMessageW(Some(root), WM_LBUTTONDOWN, WPARAM(1), on_it);
+                routed(10);
+            };
+            let drag_off = || {
+                let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(1), off_it);
+                let _ = PostMessageW(Some(root), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+                routed(10);
+            };
+            press_it();
+            let took = GetCapture() == root;
+            drag_off();
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), off_it);
+            routed(40);
+            check(
+                "a press on the window's minimise button, dragged off and let go, does nothing and gives the mouse back",
+                took && GetCapture() != root && !IsIconic(root).as_bool() && s.caption_press.is_none(),
+                format!("took the mouse {took}, has it still {}, minimised {}, pressed {:?}", GetCapture() == root, IsIconic(root).as_bool(), s.caption_press),
+            );
+            // Dragged off and back on, it's still pressed, and letting go there presses it.
+            forms::focus(s.find);
+            press_it();
+            drag_off();
+            let away = s.caption_press == Some(0) && s.caption_hover.is_none();
+            let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(1), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), on_it);
+            routed(40);
+            let small = IsIconic(root).as_bool();
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            check(
+                "dragged off and back on, it's still pressed, and letting go there minimises",
+                away && small && !IsIconic(root).as_bool() && GetCapture() != root && GetFocus() == s.find,
+                format!("pressed while away {away}, minimised {small}, has the mouse {}, focus {:?}", GetCapture() == root, GetFocus()),
+            );
+            // The mouse taken from it while it's pressed, as when another window comes forward:
+            // the press is over, and letting go does nothing.
+            press_it();
+            let pressed = s.caption_press == Some(0);
+            let _ = ReleaseCapture();
+            let ended = s.caption_press.is_none();
+            let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), on_it);
+            routed(40);
+            check("the mouse taken from a pressed button ends the press", pressed && ended && !IsIconic(root).as_bool(), format!("pressed {pressed}, ended {ended}, minimised {}", IsIconic(root).as_bool()));
+            // A press and a let-go go by where each says it was, not by where the pointer was
+            // last seen. Let go off the button, with no move between to say it had left:
+            // nothing happens.
+            let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONDOWN, WPARAM(1), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), off_it);
+            routed(40);
+            check(
+                "let go off the minimise button it does nothing, though no move said the pointer had left",
+                !IsIconic(root).as_bool() && GetCapture() != root,
+                format!("minimised {}, has the mouse {}", IsIconic(root).as_bool(), GetCapture() == root),
+            );
+            // And pressed on Minimise with the pointer last seen on Close, it's Minimise that's
+            // pressed, and the window that's minimised, not closed.
+            forms::focus(s.find);
+            let [_, close] = caption_buttons(s.style.dpi, client.right);
+            let on_close = LPARAM(((((close.top + close.bottom) / 2) as u16 as u32) << 16 | ((close.left + close.right) / 2) as u16 as u32) as isize);
+            let _ = PostMessageW(Some(root), WM_MOUSEMOVE, WPARAM(0), on_close);
+            let _ = PostMessageW(Some(root), WM_LBUTTONDOWN, WPARAM(1), on_it);
+            let _ = PostMessageW(Some(root), WM_LBUTTONUP, WPARAM(0), on_it);
+            routed(40);
+            let small = IsIconic(root).as_bool();
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            check(
+                "a click on Minimise is Minimise, wherever the pointer was last seen",
+                small && !IsIconic(root).as_bool() && GetFocus() == s.find,
+                format!("minimised {small}, focus {:?}", GetFocus()),
+            );
+            // The picture laid over a changing page is made without a word to the windows it
+            // sits in, which would take the window's state while the page change has it.
+            let veil = s.veil;
+            check("the veil over a changing page tells no other window it was made", !veil.is_invalid() && GetWindowLongW(veil, GWL_EXSTYLE) as u32 & WS_EX_NOPARENTNOTIFY.0 != 0, format!("veil {veil:?}"));
+
+            // A key held down in the page list: the selection goes at once, and the page when
+            // the key is let go.
+            select_page(s, PAGE_GENERAL);
+            forms::focus(s.list);
+            routed(30);
+            let page_list = s.list;
+            let down_key = |down: bool, repeat: bool| {
+                let flags: u32 = 1 | if repeat { 1 << 30 } else { 0 } | if down { 0 } else { 3 << 30 };
+                let _ = PostMessageW(Some(page_list), if down { WM_KEYDOWN } else { WM_KEYUP }, WPARAM(VK_DOWN.0 as usize), LPARAM(flags as isize));
+                routed(4);
+            };
+            let let_go = || down_key(false, false);
+            let chosen = || SendMessageW(page_list, LB_GETCURSEL, None, None).0;
+            let a_while = TURN_AFTER_MS as u64 + 60;
+            down_key(true, false);
+            let pressed = s.page;
+            for _ in 0..3 {
+                down_key(true, true);
+            }
+            // Longer than the selection takes to arrive, as between a slow keyboard's repeats.
+            routed(a_while);
+            let (ran_to, showed) = (chosen(), s.page);
+            let_go();
+            check(
+                "a key held in the page list moves the selection at once, and the page when it's let go",
+                pressed == 1 && ran_to == 4 && showed == 1 && s.page == 4,
+                format!("pressed: page {pressed}; held, however long: selection {ran_to}, page {showed}; let go: page {}", s.page),
+            );
+            // Let go while the selection is still on its way: the page comes when it has arrived.
+            down_key(true, true);
+            let_go();
+            let at_once = s.page;
+            routed(a_while);
+            check("let go straight away, the page comes once the selection has arrived", at_once == 4 && s.page == 5 && chosen() == 5, format!("at once: page {at_once}; a moment later: page {}", s.page));
+            // A key pressed again, rather than held, turns the page at once.
+            down_key(true, false);
+            down_key(false, false);
+            check("and a key pressed, not held, turns the page at once", s.page == 6 && chosen() == 6, format!("page {}, selection {}", s.page, chosen()));
+            // Something on the page pressed while its change waits: that page stays, and the
+            // selection comes back to it.
+            down_key(true, true);
+            let_go();
+            let waits = s.page == 6 && chosen() == 7;
+            let on_page = first_stop(s, 6).unwrap_or_default();
+            forms::focus(on_page);
+            routed(a_while);
+            check("going into the page while it waits keeps that page, and the selection comes back", waits && !on_page.is_invalid() && s.page == 6 && chosen() == 6 && GetFocus() == on_page, format!("waited {waits}, page {}, selection {}", s.page, chosen()));
+            forms::focus(s.list);
+            // The list left with the key still down: the choosing is broken off.
+            down_key(true, true);
+            let waits = s.page == 6 && chosen() == 7;
+            forms::focus(s.find);
+            routed(4);
+            let back = chosen();
+            routed(a_while);
+            check("leaving the list with the key still down puts the selection back", waits && back == 6 && s.page == 6 && chosen() == 6, format!("waited {waits}, selection {back} straight away, page {}", s.page));
+            forms::focus(s.list);
+            // A key whose release never comes, as when the screen locks with it down: the page
+            // waits as long as the key could still be repeating, and no longer.
+            down_key(true, true);
+            routed(a_while);
+            let waits = s.page == 6 && chosen() == 7;
+            routed(TURN_GIVES_UP_MS as u64);
+            check("a key that's never let go doesn't hold its page back for ever", waits && s.page == 7 && chosen() == 7, format!("waited {waits}, page {}, selection {}", s.page, chosen()));
+            // Tab straight after a held key: the page comes first, and Tab lands on it.
+            down_key(true, true);
+            let_go();
+            let waits = s.page == 7 && chosen() == 8;
+            let _ = PostMessageW(Some(page_list), WM_KEYDOWN, WPARAM(VK_TAB.0 as usize), LPARAM(1));
+            let _ = PostMessageW(Some(page_list), WM_KEYUP, WPARAM(VK_TAB.0 as usize), LPARAM(0xC000_0001u32 as isize));
+            routed(10);
+            check("Tab straight after a held key lands on the page it ran to", waits && s.page == 8 && IsChild(s.content, GetFocus()).as_bool() && IsWindowVisible(GetFocus()).as_bool(), format!("waited {waits}, page {}, focus {:?}", s.page, GetFocus()));
+            // Shift+Tab with the key still down goes back towards the search box: that leaves
+            // the list, and the choosing is broken off like any other way of leaving it.
+            select_page(s, 4);
+            forms::focus(s.list);
+            routed(30);
+            down_key(true, true);
+            let waits = s.page == 4 && chosen() == 5;
+            let mut keys = [0u8; 256];
+            let _ = GetKeyboardState(&mut keys);
+            keys[VK_SHIFT.0 as usize] = 0x80;
+            let _ = SetKeyboardState(&keys);
+            let _ = PostMessageW(Some(page_list), WM_KEYDOWN, WPARAM(VK_TAB.0 as usize), LPARAM(1));
+            let _ = PostMessageW(Some(page_list), WM_KEYUP, WPARAM(VK_TAB.0 as usize), LPARAM(0xC000_0001u32 as isize));
+            routed(10);
+            keys[VK_SHIFT.0 as usize] = 0;
+            let _ = SetKeyboardState(&keys);
+            let went = GetFocus();
+            routed(a_while);
+            check("Shift+Tab with the key still down leaves the list, and the page stays", waits && went == s.find && s.page == 4 && chosen() == 4, format!("waited {waits}, focus went to {went:?} (the box is {:?}), page {}, selection {}", s.find, s.page, chosen()));
+            // The rows of the two lists whose rows differ are as tall as each should be. They're
+            // worked out before the rows are added, since a list asks as each one is.
+            select_page(s, PAGE_EXTENSIONS);
+            let ext_list = s.tables[TABLE_EXTENSIONS].list;
+            let rows = s.tables[TABLE_EXTENSIONS].rows.len();
+            let wrong = (0..rows).filter(|&at| SendMessageW(ext_list, LB_GETITEMHEIGHT, Some(WPARAM(at)), None).0 as i32 != table_row_px(s, TABLE_EXTENSIONS, at)).count();
+            let kinds = (0..rows).map(|at| table_row_px(s, TABLE_EXTENSIONS, at)).collect::<std::collections::BTreeSet<_>>().len();
+            check("each row of the extensions list is as tall as it should be", rows > 0 && wrong == 0, format!("{rows} rows of {kinds} heights, {wrong} wrong"));
+            // An extension slid open, and then one of its commands' rows put back, as when its
+            // alias changes: the list asks again how tall that row is, and is told as tall as
+            // it is now, not as it was when the slide began.
+            let named = "a command's row put back after its extension slid open keeps its height";
+            match (0..s.ext_entries.len()).find(|&e| !ext_commands(&s.search_items, e).is_empty()) {
+                Some(e) => {
+                    let (was_open, by_key) = (ext_open(s, e), s.by_key);
+                    s.by_key = true;
+                    set_ext_open(s, e, false);
+                    s.by_key = false;
+                    // Moving, as it would be on a desktop someone can see.
+                    forms::set_preview_moves(true);
+                    set_ext_open(s, e, true);
+                    let slid = !s.unfolding.is_empty();
+                    let began = std::time::Instant::now();
+                    while !s.unfolding.is_empty() && began.elapsed() < std::time::Duration::from_secs(5) {
+                        routed(20);
+                    }
+                    forms::set_preview_moves(false);
+                    let command = s.tables[TABLE_EXTENSIONS].rows.iter().position(|row| *row == SearchRow::Extension(e)).map(|head| head + 1).filter(|&at| matches!(s.tables[TABLE_EXTENSIONS].rows.get(at), Some(SearchRow::Item(_))));
+                    if let Some(at) = command {
+                        retext_table_row(s, TABLE_EXTENSIONS, at);
+                    }
+                    let rows = s.tables[TABLE_EXTENSIONS].rows.len();
+                    let wrong = (0..rows).filter(|&at| SendMessageW(ext_list, LB_GETITEMHEIGHT, Some(WPARAM(at)), None).0 as i32 != table_row_px(s, TABLE_EXTENSIONS, at)).count();
+                    check(named, slid && s.unfolding.is_empty() && command.is_some() && wrong == 0, format!("slid {slid}, finished {}, row {command:?}, {wrong} of {rows} rows wrong", s.unfolding.is_empty()));
+                    s.by_key = true;
+                    set_ext_open(s, e, was_open);
+                    s.by_key = by_key;
+                }
+                None => check(named, false, "no extension with commands in the sample data".to_string()),
+            }
+            set_text(s.find, "a");
+            refresh_find(s);
+            let found = s.find_rows.len();
+            let wrong = (0..found).filter(|&row| SendMessageW(s.find_list, LB_GETITEMHEIGHT, Some(WPARAM(row)), None).0 as i32 != find_row_layout(s, row).height).count();
+            check("and so is each row of what the search finds", found > 0 && wrong == 0, format!("{found} rows, {wrong} wrong"));
+            set_text(s.find, "");
+            refresh_find(s);
+            forms::focus(s.list);
+            // Held at the end of the list, with the key still repeating: the page doesn't wait
+            // for it to be let go.
+            let last = PAGES.len() - 1;
+            select_page(s, last - 1);
+            routed(30);
+            let began = std::time::Instant::now();
+            while began.elapsed() < std::time::Duration::from_millis(a_while + 90) {
+                down_key(true, true);
+                routed(12);
+            }
+            check("held at the end of the list, the page comes while the key is still down", s.page == last && chosen() == last as isize, format!("page {}, selection {}", s.page, chosen()));
+            let_go();
+
+            select_page(s, PAGE_GENERAL);
+            set_focus_rings(s, false);
+            routed(30);
+            typed("/");
+            check("typed for real: / goes to the search box, and isn't typed into it", GetFocus() == s.find && get_text(s.find).is_empty(), get_text(s.find));
+            typed("clipboard");
+            let page_first = s.find_rows.first().map(|at| &s.findable[*at]).is_some_and(|entry| entry.anchor.is_none() && entry.page == PAGE_CLIPBOARD);
+            check("and what's typed there searches", get_text(s.find) == "clipboard" && page_first && IsWindowVisible(s.find_list).as_bool(), get_text(s.find));
+            key(VK_RETURN.0);
+            let on_page = GetFocus();
+            check(
+                "Enter on a page it found opens the page at its top, and the keyboard goes to the page",
+                s.page == PAGE_CLIPBOARD && s.scroll == 0 && on_page != s.find && IsChild(s.content, on_page).as_bool() && get_text(s.find) == "clipboard",
+                format!("page {}, scroll {}, focus {:?}", s.page, s.scroll, on_page),
+            );
+            key(VK_TAB.0);
+            let next = GetFocus();
+            check("and Tab moves on from there", next != on_page && next != s.find && IsChild(root, next).as_bool(), format!("{next:?}"));
+            let mut box_rect = RECT::default();
+            let _ = GetWindowRect(s.find, &mut box_rect);
+            click(root, POINT { x: box_rect.left - forms::scale(12, s.style.dpi), y: (box_rect.top + box_rect.bottom) / 2 });
+            check("a click on the magnifier goes back to the box", GetFocus() == s.find, format!("{:?}", GetFocus()));
+            let mut page_rect = RECT::default();
+            let _ = GetWindowRect(s.view, &mut page_rect);
+            click(s.content, POINT { x: page_rect.left + 3, y: page_rect.top + 3 });
+            check("a click on the page leaves it", GetFocus() != s.find, format!("{:?}", GetFocus()));
+            typed("/");
+            key(VK_ESCAPE.0);
+            check("Esc clears the search and stays in the box", GetFocus() == s.find && get_text(s.find).is_empty() && IsWindowVisible(s.list).as_bool(), get_text(s.find));
+            key(VK_ESCAPE.0);
+            check("Esc again hands the keyboard to the page list, and the window stays open", GetFocus() == s.list && IsWindowVisible(root).as_bool(), format!("{:?}", GetFocus()));
+            routed(200);
+            keep("keyboard-on-page-list");
+
+            // What a page change looks like, picture by picture, with everything moving.
+            forms::set_preview_moves(true);
+            let shot = |s: &State| -> Vec<u8> {
+                let Some((width, height, pixels)) = crate::settings_preview::capture(root) else { return Vec::new() };
+                let (mut frame, mut view) = (RECT::default(), RECT::default());
+                let _ = GetWindowRect(root, &mut frame);
+                let _ = GetWindowRect(s.view, &mut view);
+                // As much of the page as the window has room for, on a screen it's too big for.
+                let (left, right) = ((view.left - frame.left).max(0), (view.right - frame.left).min(width));
+                let mut out = Vec::new();
+                for y in (view.top - frame.top).max(0)..(view.bottom - frame.top).min(height) {
+                    let start = ((y * width + left) * 4) as usize;
+                    out.extend_from_slice(&pixels[start..start + ((right - left).max(0) * 4) as usize]);
+                }
+                out
+            };
+            // How far apart two pictures are at their most different, in any colour of any pixel.
+            let apart = |a: &[u8], b: &[u8]| -> u32 {
+                if a.len() != b.len() || a.is_empty() {
+                    return 999;
+                }
+                a.chunks_exact(4).zip(b.chunks_exact(4)).flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c]) as u32)).max().unwrap_or(999)
+            };
+            let s_list = s.list;
+            let choose = |page: usize| {
+                SendMessageW(s_list, LB_SETCURSEL, Some(WPARAM(page)), None);
+                SendMessageW(root, WM_COMMAND, Some(WPARAM(((LBN_SELCHANGE as usize) << 16) | ID_PAGES as usize)), Some(LPARAM(s_list.0 as isize)));
+            };
+            // The page drawn, as the window's next message would have it, and nothing else yet.
+            let drawn = || {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, Some(root), WM_SETTINGS_PAGE_READY, WM_SETTINGS_PAGE_READY, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                }
+            };
+            select_page(s, PAGE_GENERAL);
+            let _ = RedrawWindow(Some(root), None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            routed(60);
+            let general = shot(s);
+            choose(PAGE_CLIPBOARD);
+            let waited = s.fade_waits && s.page_fade.is_none();
+            drawn();
+            let glide = forms::motion::under_way_for(s.list, PAGE_GLIDE_TOP);
+            let fading = !s.fade_waits && s.page_fade.is_some();
+            let first = shot(s);
+            keep("change-first");
+            check(
+                "a page change is laid out, then drawn, and only then fades",
+                waited && fading,
+                format!("waited {waited}, fading {fading}"),
+            );
+            check("a page change starts as the whole of the last page", s.veil_shot.is_some() && apart(&general, &first) <= 1, format!("apart by {}", apart(&general, &first)));
+            check("and the selection sets off with it, not ahead of it", glide.is_some_and(|age| age < std::time::Duration::from_millis(3)), format!("{glide:?}"));
+            // Taking those pictures took a while, with the fade waiting: it sets off from here.
+            s.page_fade = Some(std::time::Instant::now());
+            routed(12);
+            // Really part way: the last page still showing through, at some strength between.
+            let (fading, strength) = (s.page_fade.is_some(), s.veil_alpha);
+            let part = shot(s);
+            keep("change-part-way");
+            choose(PAGE_DATA);
+            drawn();
+            let again = shot(s);
+            keep("change-again");
+            // With the display asleep Windows composes about four frames a second, and none
+            // comes part way through a fade.
+            let composed = crate::motion::composed_a_second();
+            if composed < crate::motion::DISPLAY_ASLEEP_BELOW {
+                skipped.push(format!("SKIP another change part way through carries on from what was showing (the display is asleep: Windows is composing {composed:.0} frames a second, and no frame came part way through)"));
+            } else {
+                check(
+                    "another change part way through carries on from what was showing",
+                    fading && (16..=239).contains(&strength) && apart(&general, &part) > 8 && apart(&part, &again) <= 3,
+                    format!("the last page showed at {strength} of 255, {} from itself whole, and the next change began {} from that", apart(&general, &part), apart(&part, &again)),
+                );
+            }
+            routed(300);
+            let end = shot(s);
+            let _ = RedrawWindow(Some(root), None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            let plain = shot(s);
+            check(
+                "and it ends as the new page, with nothing left over it",
+                !IsWindowVisible(s.veil).as_bool() && s.veil_shot.is_none() && s.page_fade.is_none() && apart(&end, &plain) == 0 && apart(&end, &general) > 8,
+                format!("{} from the page drawn afresh", apart(&end, &plain)),
+            );
+
+            // With no clock to be had, a plain timer still gets everything there.
+            forms::motion::set_clock_off(true);
+            choose(PAGE_GENERAL);
+            let veiled = s.veil_shot.is_some();
+            routed(400);
+            check("without the clock a page change still finishes", veiled && s.veil_shot.is_none() && !IsWindowVisible(s.veil).as_bool(), format!("veiled {veiled}"));
+            glide_to(s, forms::scale(200, s.style.dpi));
+            let gliding = s.scroll_glide.is_some();
+            routed(700);
+            check("and so does a scroll", gliding && s.scroll_glide.is_none() && s.scroll > 0 && s.scroll_shown == s.scroll, format!("{} of {}", s.scroll_shown, s.scroll));
+            forms::motion::set_clock_off(false);
+            scroll_to(s, 0);
+            forms::set_preview_moves(false);
+            routed(30);
+            // With nothing moving, a page still changes in one piece: the last one's picture
+            // covers it until it's drawn, and then goes at once.
+            choose(PAGE_SEARCH);
+            let covered = s.veil_shot.is_some() && s.fade_waits && IsWindowVisible(s.veil).as_bool();
+            let before = shot(s);
+            drawn();
+            let swapped = shot(s);
+            let _ = RedrawWindow(Some(root), None, None, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+            let plain = shot(s);
+            check(
+                "with nothing moving, a page still changes in one piece",
+                covered && s.veil_shot.is_none() && !IsWindowVisible(s.veil).as_bool() && s.page_fade.is_none() && apart(&before, &swapped) > 8 && apart(&swapped, &plain) == 0,
+                format!("covered {covered}, {} from the last page, {} from the new one drawn afresh", apart(&before, &swapped), apart(&swapped, &plain)),
+            );
+            routed(30);
+        }
         let _ = found(s, "weather");
         SendMessageW(s.find_list, LB_SETCURSEL, Some(WPARAM(0)), None);
         check("Up from the first thing found goes back to the box", find_key(s, s.find_list, VK_UP.0, false), String::new());
@@ -8199,6 +10068,7 @@ pub fn preview_selfcheck() -> Vec<String> {
             None => check("a rebuild leaves a window", false, String::new()),
         }
     }
+    out.extend(skipped);
     out
 }
 

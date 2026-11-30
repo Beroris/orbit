@@ -199,7 +199,7 @@ fn draw_loupe(pick: &Pick, buffer: &mut Backbuffer, origin: (i32, i32)) {
                 // A faint grid between pixels.
                 if px % zoom == 0 || py % zoom == 0 { colour.mix(Rgb(0, 0, 0), 0.18) } else { colour }
             } else {
-                Rgb(28, 28, 32)
+                Rgb(28, 28, 28)
             };
             let at = ((py * width + px) * 4) as usize;
             pixels[at..at + 4].copy_from_slice(&[b, g, r, 255]);
@@ -218,7 +218,7 @@ fn draw_loupe(pick: &Pick, buffer: &mut Backbuffer, origin: (i32, i32)) {
     buffer.fill_round_rect(swatch_x, strip_top + (height - cells * zoom - swatch) / 2, swatch, swatch, scale(4, pick.dpi) as f32, picked);
     let hex = orbit_core::colour::Colour { r: picked.0, g: picked.1, b: picked.2 }.hex();
     let text_rect = RECT { left: swatch_x + swatch + scale(8, pick.dpi), top: strip_top, right: x + width - scale(8, pick.dpi), bottom: y + height };
-    text::draw(buffer, &hex, &pick.label, Rgb(240, 240, 245), text_rect, Align::Left);
+    text::draw(buffer, &hex, &pick.label, Rgb(240, 240, 240), text_rect, Align::Left);
 }
 
 fn paint(window: HWND) {
