@@ -3,22 +3,24 @@
 //!
 //! Buttons and switches are real `BUTTON` controls drawn through `NM_CUSTOMDRAW`, which keeps
 //! their role, state and hot tracking. Text boxes are borderless, sitting on a rounded field the
-//! parent paints. Drop-downs are real `COMBOBOX` controls whose closed face and list rows are
-//! painted here. These windows are opened rarely, so their cost appears only when they're used.
+//! parent paints. Drop-downs are real `COMBOBOX` controls whose closed face is painted here,
+//! and whose open list is a popup of Orbit's own. These windows are opened rarely, so their cost appears only when they're used.
 
 use crate::gfx::{Backbuffer, create_font, create_font_smooth, create_icon_font, delete_font};
 use crate::ui::Theme;
 use crate::util::wide;
 use std::cell::Cell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CDDS_PREPAINT, COMBOBOXINFO, GetComboBoxInfo, CDIS_DISABLED, CDIS_FOCUS, CDIS_HOT, CDIS_SELECTED, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, NM_CUSTOMDRAW,
     NMCUSTOMDRAW, NMHDR, ODS_COMBOBOXEDIT, ODS_SELECTED, ODT_COMBOBOX, SetWindowTheme, ShowScrollBar,
 };
 use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, IsWindowEnabled, SetFocus, VK_BACK, VK_CONTROL, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, GetFocus, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -2376,14 +2378,14 @@ impl<'a> Builder<'a> {
             SendMessageW(hwnd, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM(self.px(22) as isize)));
             SendMessageW(hwnd, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(self.px(28) as isize)));
             let surface = if self.open_card.is_some() { self.style.theme.card } else { self.style.theme.sidebar };
-            let look = Box::new(ComboLook { theme: self.style.theme, surface, font: self.style.font, chevron: self.style.icon_small, dpi: self.style.dpi, quiet: self.style.quiet, hover: Cell::new(false) });
-            let _ = SetWindowSubclass(hwnd, Some(combo_proc), COMBO_SUBCLASS, Box::into_raw(look) as usize);
-            // The open list is a window of its own, with square corners unless it's told.
+            let look = Box::new(ComboLook { theme: self.style.theme, surface, font: self.style.font, chevron: self.style.icon_small, dpi: self.style.dpi, quiet: self.style.quiet, hover: Cell::new(false), eat_char: Cell::new(false) });
+            // Windows' own list, which opens only for a screen reader, with square corners unless told.
             let mut info = COMBOBOXINFO { cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
             if GetComboBoxInfo(hwnd, &mut info).is_ok() {
                 let corner = DWMWCP_ROUND;
                 let _ = DwmSetWindowAttribute(info.hwndList, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, std::mem::size_of_val(&corner) as u32);
             }
+            let _ = SetWindowSubclass(hwnd, Some(combo_proc), COMBO_SUBCLASS, Box::into_raw(look) as usize);
         }
         self.y += row;
         self.advance(8);
@@ -2769,6 +2771,15 @@ unsafe extern "system" fn segmented_proc(hwnd: HWND, message: u32, wparam: WPARA
 const COMBO_SUBCLASS: usize = 1;
 
 /// What a drop-down's closed face needs. The fonts belong to the form's `Style`, which outlives its controls.
+/// Where a quiet drop-down's face starts: its value and chevron, right-aligned, and no wider.
+fn combo_face_left(hwnd: HWND, look: &ComboLook, right: i32) -> i32 {
+    let px = |value: i32| scale(value, look.dpi);
+    let selected = unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None).0 };
+    let text = if selected >= 0 { combo_item_text(hwnd, selected as usize) } else { String::new() };
+    let width = Backbuffer::new(1, 1).map_or(0, |buffer| buffer.text_width(&text, look.font));
+    (right - px(24) - width - px(10)).max(0)
+}
+
 struct ComboLook {
     theme: Theme,
     /// What's behind the control, showing at its rounded corners.
@@ -2779,6 +2790,8 @@ struct ComboLook {
     /// Only the value and a chevron until pointed at, focused or open.
     quiet: bool,
     hover: Cell<bool>,
+    /// The next character is from the key that closed the list.
+    eat_char: Cell<bool>,
 }
 
 fn combo_item_text(combo: HWND, index: usize) -> String {
@@ -2816,8 +2829,10 @@ unsafe extern "system" fn combo_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
                         let lit = motion::follow(hwnd, MOTION_HOVER, if enabled && (look.hover.get() || strong) { 1.0 } else { 0.0 }, motion::HOVER);
                         let firm = motion::follow(hwnd, MOTION_STATE, if strong { 1.0 } else { 0.0 }, motion::HOVER);
                         if lit > 0.0 {
+                            // Only around the value and its chevron, not the blank space before them.
+                            let left = combo_face_left(hwnd, look, client.right);
                             let fill = theme.selection.mix(look.surface, 0.4 - 0.2 * firm);
-                            buffer.fill_round_rect(0, 0, client.right, client.bottom, px(7) as f32, look.surface.mix(fill, lit));
+                            buffer.fill_round_rect(left, 0, client.right - left, client.bottom, px(7) as f32, look.surface.mix(fill, lit));
                         }
                         // The value sits against its chevron, at the right, as a row's value does.
                         let chevron = RECT { left: client.right - px(24), top: 0, right: client.right - px(6), bottom: client.bottom };
@@ -2854,9 +2869,115 @@ unsafe extern "system" fn combo_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
                 return LRESULT(0);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                if message == WM_KILLFOCUS
+                    && let Some(menu) = menu_for(hwnd)
+                {
+                    close_menu(menu, None);
+                }
                 let result = DefSubclassProc(hwnd, message, wparam, lparam);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return result;
+            }
+            // With a screen reader running, Windows' own list opens, which it can follow row by row.
+            _ if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | CB_SHOWDROPDOWN | CB_GETDROPPEDSTATE | WM_GETDLGCODE | WM_KEYDOWN | WM_SYSKEYDOWN | WM_CHAR | WM_SYSCHAR)
+                && menu_for(hwnd).is_none()
+                && !look.eat_char.get()
+                && screen_reader_on() => {}
+            // Otherwise Windows' own list never opens: Orbit's does, by `open_menu`.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if IsWindowEnabled(hwnd).as_bool() {
+                    if GetFocus() != hwnd {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                    match menu_for(hwnd) {
+                        Some(menu) => close_menu(menu, None),
+                        None => open_menu(hwnd, look),
+                    }
+                }
+                return LRESULT(0);
+            }
+            CB_SHOWDROPDOWN => {
+                match (wparam.0 != 0, menu_for(hwnd)) {
+                    (true, None) => open_menu(hwnd, look),
+                    (false, Some(menu)) => close_menu(menu, None),
+                    _ => {}
+                }
+                return LRESULT(1);
+            }
+            CB_GETDROPPEDSTATE => return LRESULT(menu_for(hwnd).is_some() as isize),
+            // While the list is open, every key is its own, Esc and Enter too. Tab still moves on,
+            // closing it.
+            WM_GETDLGCODE if menu_for(hwnd).is_some() => {
+                let asked = (lparam.0 as *const MSG).as_ref();
+                if asked.is_some_and(|m| m.message == WM_KEYDOWN && m.wParam.0 as u16 == VK_TAB.0) {
+                    if let Some(menu) = menu_for(hwnd) {
+                        close_menu(menu, None);
+                    }
+                    return DefSubclassProc(hwnd, message, wparam, lparam);
+                }
+                return LRESULT(DLGC_WANTALLKEYS as isize);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let key = wparam.0 as u16;
+                let alt = message == WM_SYSKEYDOWN;
+                look.eat_char.set(false);
+                if let Some(menu) = menu_for(hwnd) {
+                    // Alt with an arrow closes it again, as it opened it.
+                    if (alt && (key == VK_UP.0 || key == VK_DOWN.0)) || (!alt && menu_key(menu, key)) {
+                        if alt {
+                            close_menu(menu, None);
+                        }
+                        // The character Windows makes of the key that closed it (Enter, Esc or
+                        // Space) isn't for the field: a space would choose by its first letter.
+                        look.eat_char.set(menu_for(hwnd).is_none());
+                        return LRESULT(0);
+                    }
+                    // Tab, and Alt+F4, leave it unchosen and go on as usual. Other keys, such as Shift or
+                    // Ctrl on their own, don't reach a field whose list is open.
+                    if key != VK_TAB.0 && !(alt && key == VK_F4.0) {
+                        return LRESULT(0);
+                    }
+                    close_menu(menu, None);
+                } else if if alt { key == VK_UP.0 || key == VK_DOWN.0 } else { key == VK_F4.0 || key == VK_SPACE.0 } {
+                    open_menu(hwnd, look);
+                    return LRESULT(0);
+                }
+            }
+            WM_CHAR | WM_SYSCHAR if look.eat_char.get() => {
+                look.eat_char.set(false);
+                if matches!(wparam.0 as u32, 0x0D | 0x1B | 0x20) {
+                    return LRESULT(0);
+                }
+            }
+            WM_CHAR | WM_SYSCHAR if menu_for(hwnd).is_some() => {
+                if let (Some(menu), Some(typed)) = (menu_for(hwnd), char::from_u32(wparam.0 as u32))
+                    && !typed.is_control()
+                    && typed != ' '
+                {
+                    menu_char(menu, typed);
+                }
+                return LRESULT(0);
+            }
+            WM_SHOWWINDOW if wparam.0 == 0 => {
+                if let Some(menu) = menu_for(hwnd) {
+                    close_menu(menu, None);
+                }
+            }
+            WM_ENABLE if wparam.0 == 0 => {
+                if let Some(menu) = menu_for(hwnd) {
+                    close_menu(menu, None);
+                }
+            }
+            // The quiet face is only as wide as its value: the blank space before it belongs to
+            // the row, so pointing or clicking there does nothing.
+            WM_NCHITTEST if look.quiet && !look.theme.high_contrast && menu_for(hwnd).is_none() => {
+                let mut point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                if point.x < combo_face_left(hwnd, look, client.right) {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
             }
             WM_MOUSEMOVE if look.quiet && !look.hover.get() => {
                 look.hover.set(true);
@@ -2875,18 +2996,535 @@ unsafe extern "system" fn combo_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             // A closed drop-down would change its value on a wheel turn. Scroll the page instead.
-            WM_MOUSEWHEEL if SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None).0 == 0 => {
+            // An open one scrolls its list.
+            WM_MOUSEWHEEL => {
+                if let Some(menu) = menu_for(hwnd) {
+                    return SendMessageW(menu, message, Some(wparam), Some(lparam));
+                }
+                // Windows' own list, open for a screen reader, scrolls as it always has.
+                if DefSubclassProc(hwnd, CB_GETDROPPEDSTATE, WPARAM(0), LPARAM(0)).0 != 0 {
+                    return DefSubclassProc(hwnd, message, wparam, lparam);
+                }
                 if let Ok(parent) = GetParent(hwnd) {
                     return SendMessageW(parent, message, Some(wparam), Some(lparam));
                 }
+                return LRESULT(0);
             }
             WM_NCDESTROY => {
+                if let Some(menu) = menu_for(hwnd) {
+                    close_menu(menu, None);
+                }
                 let _ = RemoveWindowSubclass(hwnd, Some(combo_proc), COMBO_SUBCLASS);
                 drop(Box::from_raw(data as *mut ComboLook));
             }
             _ => {}
         }
         DefSubclassProc(hwnd, message, wparam, lparam)
+    }
+}
+
+// --- A drop-down's open list -------------------------------------------------------------------
+//
+// Windows' own list for a drop-down is a plain box with a system border, stuck to the field, that
+// moves its highlight as the pointer passes and shows no sign of the current value. The drop-down
+// stays a real `COMBOBOX`, which screen readers and the forms know, but its list is this popup:
+// a raised panel a little below the field, rounded and shadowed by Windows, with padded rows, a
+// soft highlight, and a check by the value chosen now. It fades in. The field keeps the keyboard,
+// and its subclass hands keys here while the list is open.
+
+const MENU_CLASS: PCWSTR = w!("OrbitDropMenu");
+/// Room around the rows, inside the panel's edge.
+const MENU_PAD_DIP: i32 = 4;
+const MENU_ROW_DIP: i32 = 30;
+/// The gap between the field and the panel.
+const MENU_GAP_DIP: i32 = 4;
+/// The most rows shown at once. A longer list scrolls with the wheel or the keys.
+const MENU_MOST_ROWS: usize = 10;
+/// Room at the right of a row for the check.
+const MENU_CHECK_DIP: i32 = 30;
+const MENU_FADE: std::time::Duration = std::time::Duration::from_millis(110);
+/// How far the panel drifts into place as it fades in.
+const MENU_DRIFT_DIP: f32 = 4.0;
+
+struct Menu {
+    combo: HWND,
+    /// The field's look. It outlives the menu: the field closes the menu as it goes.
+    look: *const ComboLook,
+    items: Vec<String>,
+    /// The value when the list opened, which carries the check.
+    current: usize,
+    /// The row the pointer or the keys are on.
+    hot: Option<usize>,
+    /// The first row shown, in a list that scrolls.
+    top: usize,
+    shown: usize,
+    opened: std::time::Instant,
+    /// Where the panel rests, and whether it opened above the field.
+    rest: (i32, i32),
+    above: bool,
+    /// A press began on one of its rows, so letting go there chooses it.
+    pressed: bool,
+    /// The pointer has been over the panel since it opened.
+    entered: bool,
+    /// Wheel movement not yet a whole notch.
+    wheel: i32,
+}
+
+thread_local! {
+    static MENU_READY: Cell<bool> = const { Cell::new(false) };
+    /// The open list, if any. Only one is ever open.
+    static OPEN_MENU: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+fn menu_of(hwnd: HWND) -> Option<&'static mut Menu> {
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Menu).as_mut() }
+}
+
+/// The open list's window, if it belongs to this drop-down.
+fn menu_for(combo: HWND) -> Option<HWND> {
+    OPEN_MENU.with(|open| open.get()).filter(|menu| menu_of(*menu).is_some_and(|m| m.combo == combo))
+}
+
+/// Whether a screen reader is running, which follows Windows' own list better than Orbit's.
+fn screen_reader_on() -> bool {
+    let mut on = windows::core::BOOL(0);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETSCREENREADER, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+
+/// Whether any drop-down's list is open.
+pub fn menu_is_open() -> bool {
+    OPEN_MENU.with(|open| open.get()).is_some()
+}
+
+fn register_menu() {
+    if MENU_READY.with(|ready| ready.replace(true)) {
+        return;
+    }
+    unsafe {
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
+            lpfnWndProc: Some(menu_proc),
+            hInstance: module.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: MENU_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+    }
+}
+
+/// The panel's colours: its fill, a row's highlight, and its edge.
+fn menu_colors(look: &ComboLook) -> (crate::gfx::Rgb, crate::gfx::Rgb, crate::gfx::Rgb) {
+    let theme = &look.theme;
+    if theme.high_contrast {
+        return (theme.field, theme.selection, theme.text);
+    }
+    if look.surface.0 < 128 {
+        // A step up from the page, as something raised over it is.
+        let fill = look.surface.mix(theme.text, 0.065);
+        (fill, fill.mix(theme.text, 0.085), look.surface.mix(theme.text, 0.15))
+    } else {
+        let fill = crate::gfx::Rgb(255, 255, 255);
+        (fill, fill.mix(theme.text, 0.055), fill.mix(theme.text, 0.13))
+    }
+}
+
+/// Opens the list by its drop-down, unless it's open already.
+fn open_menu(combo: HWND, look: &ComboLook) {
+    if menu_for(combo).is_some() {
+        return;
+    }
+    close_any_menu();
+    register_menu();
+    unsafe {
+        let count = SendMessageW(combo, CB_GETCOUNT, None, None).0.max(0) as usize;
+        if count == 0 {
+            return;
+        }
+        let items: Vec<String> = (0..count).map(|at| combo_item_text(combo, at)).collect();
+        let current = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+        let current = if current >= 0 { current as usize } else { usize::MAX };
+        let px = |value: i32| scale(value, look.dpi);
+        let shown = count.min(MENU_MOST_ROWS);
+        // As wide as the field's face, or as its longest choice needs. A quiet field's face is
+        // only its value, so the list doesn't span the blank space before it.
+        let widest = Backbuffer::new(1, 1).map_or(0, |buffer| items.iter().map(|item| buffer.text_width(item, look.font)).max().unwrap_or(0));
+        let mut field = RECT::default();
+        let _ = GetWindowRect(combo, &mut field);
+        let face = if look.quiet && !look.theme.high_contrast { field.left + combo_face_left(combo, look, field.right - field.left) } else { field.left };
+        let width = (field.right - face).max(widest + px(14) + px(MENU_CHECK_DIP) + px(MENU_PAD_DIP) * 2);
+        let height = px(MENU_PAD_DIP) * 2 + px(MENU_ROW_DIP) * shown as i32;
+        // Under the field, lined up with its right edge, where its value is. Above it when
+        // there's no room below, and always on the screen.
+        let monitor = MonitorFromWindow(combo, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let work = if GetMonitorInfoW(monitor, &mut info).as_bool() { info.rcWork } else { RECT { left: i32::MIN / 4, top: i32::MIN / 4, right: i32::MAX / 4, bottom: i32::MAX / 4 } };
+        let x = (field.right - width).clamp(work.left, (work.right - width).max(work.left));
+        let below = field.bottom + px(MENU_GAP_DIP);
+        let above = below + height > work.bottom && field.top - px(MENU_GAP_DIP) - height >= work.top;
+        let y = if above { field.top - px(MENU_GAP_DIP) - height } else { below.min((work.bottom - height).max(work.top)) };
+        let hot = (current < count).then_some(current);
+        let top = match hot {
+            Some(at) if at >= shown => (at + 1 - shown).min(count - shown),
+            _ => 0,
+        };
+        let moving = motion::enabled();
+        let owner = GetAncestor(combo, GA_ROOT);
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            MENU_CLASS,
+            w!(""),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            Some(owner),
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        let menu = Box::new(Menu { combo, look: look as *const ComboLook, items, current, hot, top, shown, opened: std::time::Instant::now(), rest: (x, y), above, pressed: false, entered: false, wheel: 0 });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(menu) as isize);
+        // Rounded by Windows, which then gives it a shadow that follows the corners, and an
+        // edge in the panel's own colour instead of the system's.
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, std::mem::size_of_val(&corner) as u32);
+        let edge = menu_colors(look).2.colorref();
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &edge as *const _ as *const _, std::mem::size_of_val(&edge) as u32);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if moving { 0 } else { 255 }, LWA_ALPHA);
+        OPEN_MENU.with(|open| open.set(Some(hwnd)));
+        notify_parent(combo, CBN_DROPDOWN);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(hwnd);
+        // Clicks anywhere come here while it's open, so one outside closes it.
+        SetCapture(hwnd);
+        if moving {
+            if motion::drive(hwnd, menu_step) {
+                menu_step(hwnd);
+            } else {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+        let _ = InvalidateRect(Some(combo), None, false);
+    }
+}
+
+/// Tells a drop-down's parent what happened, as a drop-down does.
+fn notify_parent(combo: HWND, notification: u32) {
+    unsafe {
+        if let Ok(parent) = GetParent(combo) {
+            let id = GetDlgCtrlID(combo) as usize & 0xFFFF;
+            SendMessageW(parent, WM_COMMAND, Some(WPARAM(id | ((notification as usize) << 16))), Some(LPARAM(combo.0 as isize)));
+        }
+    }
+}
+
+/// One frame of the list fading in and settling into place.
+fn menu_step(hwnd: HWND) -> bool {
+    let Some(menu) = menu_of(hwnd) else { return false };
+    let look = unsafe { &*menu.look };
+    let t = crate::motion::progress(menu.opened, MENU_FADE, std::time::Instant::now());
+    let shown = crate::motion::ease_out(t);
+    let drift = (MENU_DRIFT_DIP * (1.0 - shown) * look.dpi as f32 / 96.0).round() as i32;
+    let (x, y) = menu.rest;
+    let y = if menu.above { y + drift } else { y - drift };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (shown * 255.0).round() as u8, LWA_ALPHA);
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    t < 1.0
+}
+
+/// Windows' own list for a drop-down, which never shows. For the self-check.
+#[cfg(debug_assertions)]
+pub fn combo_list(combo: HWND) -> Option<HWND> {
+    let mut info = COMBOBOXINFO { cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32, ..Default::default() };
+    unsafe { GetComboBoxInfo(combo, &mut info).ok()? };
+    Some(info.hwndList)
+}
+
+/// For the preview: puts the highlight on a row of the open list.
+pub fn preview_menu_hover(row: usize) {
+    if let Some(hwnd) = OPEN_MENU.with(|open| open.get())
+        && let Some(menu) = menu_of(hwnd)
+    {
+        menu.set_hot(row);
+        motion::settle(hwnd, MOTION_ROWS + row as u32, 1.0);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// For the preview: the open list's window, where it is on the screen, and the colour of its edge.
+pub fn preview_menu() -> Option<(HWND, RECT, crate::gfx::Rgb)> {
+    let hwnd = OPEN_MENU.with(|open| open.get())?;
+    let menu = menu_of(hwnd)?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()? };
+    Some((hwnd, rect, menu_colors(unsafe { &*menu.look }).2))
+}
+
+/// Closes whichever list is open, choosing nothing.
+pub fn close_any_menu() {
+    if let Some(menu) = OPEN_MENU.with(|open| open.get()) {
+        close_menu(menu, None);
+    }
+}
+
+/// Closes the list. If a row was chosen, it becomes the drop-down's value and the parent hears
+/// about it as from a drop-down: the change, then the list closing.
+fn close_menu(hwnd: HWND, chosen: Option<usize>) {
+    let Some(menu) = menu_of(hwnd) else { return };
+    if OPEN_MENU.with(|open| open.get()) != Some(hwnd) {
+        return;
+    }
+    OPEN_MENU.with(|open| open.set(None));
+    let combo = menu.combo;
+    let changed = chosen.filter(|at| *at != menu.current && *at < menu.items.len());
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        let _ = DestroyWindow(hwnd);
+        if let Some(at) = changed {
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(at)), None);
+            notify_parent(combo, CBN_SELCHANGE);
+        }
+        notify_parent(combo, CBN_CLOSEUP);
+        // Drawn now, with its new value, in case a picture is taken of the window before the next
+        // paint, as a change of theme does.
+        let _ = RedrawWindow(Some(combo), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+}
+
+impl Menu {
+    /// The row under a point in the panel.
+    fn row_at(&self, x: i32, y: i32, width: i32) -> Option<usize> {
+        let look = unsafe { &*self.look };
+        let px = |value: i32| scale(value, look.dpi);
+        if x < 0 || x >= width || y < px(MENU_PAD_DIP) {
+            return None;
+        }
+        let row = ((y - px(MENU_PAD_DIP)) / px(MENU_ROW_DIP)) as usize;
+        (row < self.shown).then_some(self.top + row).filter(|at| *at < self.items.len())
+    }
+
+    /// Moves the highlight, scrolling to keep it in sight.
+    fn set_hot(&mut self, at: usize) {
+        let at = at.min(self.items.len().saturating_sub(1));
+        self.hot = Some(at);
+        if at < self.top {
+            self.top = at;
+        } else if at >= self.top + self.shown {
+            self.top = at + 1 - self.shown;
+        }
+    }
+
+    fn scroll(&mut self, rows: i32) {
+        let most = self.items.len().saturating_sub(self.shown) as i32;
+        self.top = (self.top as i32 + rows).clamp(0, most) as usize;
+    }
+}
+
+/// A key for an open list, passed on by its drop-down, which keeps the keyboard. True if used.
+fn menu_key(hwnd: HWND, key: u16) -> bool {
+    let Some(menu) = menu_of(hwnd) else { return false };
+    let last = menu.items.len().saturating_sub(1);
+    let hot = menu.hot;
+    let page = menu.shown.saturating_sub(1).max(1);
+    let next = match key {
+        k if k == VK_DOWN.0 => Some(hot.map_or(0, |at| (at + 1).min(last))),
+        k if k == VK_UP.0 => Some(hot.map_or(last, |at| at.saturating_sub(1))),
+        k if k == VK_HOME.0 => Some(0),
+        k if k == VK_END.0 => Some(last),
+        k if k == VK_NEXT.0 => Some(hot.map_or(0, |at| (at + page).min(last))),
+        k if k == VK_PRIOR.0 => Some(hot.map_or(0, |at| at.saturating_sub(page))),
+        _ => None,
+    };
+    if let Some(next) = next {
+        menu.set_hot(next);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        return true;
+    }
+    if key == VK_RETURN.0 || key == VK_SPACE.0 {
+        close_menu(hwnd, hot);
+        return true;
+    }
+    if key == VK_ESCAPE.0 || key == VK_F4.0 {
+        close_menu(hwnd, None);
+        return true;
+    }
+    false
+}
+
+/// A typed letter moves to the next choice that starts with it.
+fn menu_char(hwnd: HWND, typed: char) {
+    let Some(menu) = menu_of(hwnd) else { return };
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let typed = lower(typed);
+    let count = menu.items.len();
+    let from = menu.hot.map_or(0, |at| at + 1);
+    let found = (0..count).map(|step| (from + step) % count).find(|at| menu.items[*at].chars().next().map(lower) == Some(typed));
+    if let Some(at) = found {
+        menu.set_hot(at);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+unsafe extern "system" fn menu_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let Some(menu) = menu_of(hwnd) else {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        };
+        let point = || ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < client.right && y < client.bottom;
+        match message {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                if let Some(mut buffer) = Backbuffer::new(client.right, client.bottom) {
+                    paint_menu(&mut buffer, hwnd, menu, client);
+                    buffer.copy_to_dc(dc);
+                }
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = point();
+                if inside(x, y) {
+                    menu.entered = true;
+                }
+                if let Some(at) = menu.row_at(x, y, client.right)
+                    && menu.hot != Some(at)
+                {
+                    menu.hot = Some(at);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = point();
+                if !inside(x, y) {
+                    // Outside it, a click only closes the list, as anywhere in Windows. That
+                    // includes the field itself, so a second click there closes it.
+                    close_menu(hwnd, None);
+                    return LRESULT(0);
+                }
+                menu.pressed = menu.row_at(x, y, client.right).is_some();
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = point();
+                // A click on a row chooses it. So does pressing on the field and letting go on a
+                // row after moving there, but not the let-go of the click that opened the list.
+                let meant = menu.pressed || menu.entered;
+                menu.pressed = false;
+                if let Some(at) = menu.row_at(x, y, client.right)
+                    && meant
+                {
+                    close_menu(hwnd, Some(at));
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+                let (x, y) = point();
+                if !inside(x, y) {
+                    close_menu(hwnd, None);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                // A row a notch. A touchpad's small steps add up to one.
+                menu.wheel += (wparam.0 >> 16) as u16 as i16 as i32;
+                let rows = menu.wheel / 120;
+                if rows != 0 {
+                    menu.wheel -= rows * 120;
+                    menu.scroll(-rows);
+                    // The highlight follows the row now under the pointer.
+                    let mut point = POINT::default();
+                    let _ = GetCursorPos(&mut point);
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    if let Some(at) = menu.row_at(point.x, point.y, client.right) {
+                        menu.hot = Some(at);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Something else took the mouse: another window, a menu, a switch of apps.
+                if HWND(lparam.0 as *mut _) != hwnd {
+                    close_menu(hwnd, None);
+                }
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                motion::forget(hwnd);
+                if OPEN_MENU.with(|open| open.get()) == Some(hwnd) {
+                    OPEN_MENU.with(|open| open.set(None));
+                }
+                let pointer = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Menu;
+                if !pointer.is_null() {
+                    drop(Box::from_raw(pointer));
+                }
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+/// The panel and its rows.
+fn paint_menu(buffer: &mut Backbuffer, hwnd: HWND, menu: &Menu, client: RECT) {
+    let look = unsafe { &*menu.look };
+    let px = |value: i32| scale(value, look.dpi);
+    let theme = &look.theme;
+    let (fill, highlight, _) = menu_colors(look);
+    buffer.fill(fill);
+    let (pad, row, check) = (px(MENU_PAD_DIP), px(MENU_ROW_DIP), px(MENU_CHECK_DIP));
+    for line in 0..menu.shown {
+        let at = menu.top + line;
+        let Some(item) = menu.items.get(at) else { break };
+        let top = pad + row * line as i32;
+        // The highlight comes in quickly and leaves at the usual pace, so a sweep down the list
+        // doesn't leave a trail.
+        let hot = menu.hot == Some(at);
+        let lit = motion::follow(hwnd, MOTION_ROWS + at as u32, if hot { 1.0 } else { 0.0 }, motion::row(hot));
+        if lit > 0.0 {
+            buffer.fill_round_rect(pad, top, client.right - pad * 2, row, px(6) as f32, fill.mix(highlight, lit));
+        }
+        let chosen = at == menu.current;
+        // The other choices sit a little quieter than the one that's chosen or pointed at.
+        let ink = if chosen || hot || theme.high_contrast { theme.text } else { theme.text.mix(theme.secondary, 0.4) };
+        buffer.text(item, look.font, ink, RECT { left: pad + px(10), top, right: client.right - pad - check, bottom: top + row }, false);
+        if chosen {
+            buffer.text_centered("\u{E73E}", look.chevron, theme.text, RECT { left: client.right - pad - check, top, right: client.right - pad, bottom: top + row });
+        }
+    }
+    // A list that scrolls shows how far along it is, quietly, at its right edge.
+    if menu.items.len() > menu.shown {
+        let track = client.bottom - pad * 2;
+        let thumb = (track * menu.shown as i32 / menu.items.len() as i32).max(px(16));
+        let most = (menu.items.len() - menu.shown) as i32;
+        let y = pad + (track - thumb) * menu.top as i32 / most.max(1);
+        buffer.fill_round_rect(client.right - px(4), y, px(2), thumb, px(1) as f32, fill.mix(theme.text, 0.25));
     }
 }
 

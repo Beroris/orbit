@@ -651,3 +651,15 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Decision.** Snake, Orbit Run (a maze chase where a big dot lets you chase the squares for six seconds) and Star Drift (a space shooter) open from the search like any command. Their rules live in `orbit-core`, apart from the drawing. Best scores are kept in settings.
 
 **Why.** The owner wanted something fun in the launcher that doesn't get in the way of work: they're found only by name.
+
+## Settings' drop-downs open Orbit's own list
+
+**Decision.** A drop-down in Settings is still a Windows combo box underneath, but its list is Orbit's own: a rounded panel with a shadow and an edge in the theme's grey, 4 px under the value and lined up with its right edge, with padded rows, a soft highlight under the pointer and a check by the current choice. It fades in, and closes on Esc, Tab, a click outside or the window moving. The arrow keys, Enter and typing a letter work as in Windows' own list. Closed, a drop-down shows only its value and a chevron, and only that part lights up or takes clicks. When a screen reader is running, Windows' own list opens instead.
+
+**Why.** Windows' own list was square, had a light system border in the dark theme and sat on top of the field. The owner called it the one bad part of the new Settings, and then didn't want the highlight to cover the blank space before the value.
+
+## A theme change swaps the Settings window in place
+
+**Decision.** Changing the theme still builds a new Settings window, but builds it hidden (cloaked) behind a picture of the old one. Once it has painted, it takes the old one's place, the old one goes, and the picture fades out over 180 ms.
+
+**Why.** Closing the window and opening a new one made it flash about three times.
