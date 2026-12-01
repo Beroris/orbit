@@ -34,6 +34,8 @@ pub enum Scope {
     SpeedTest,
     /// A typing test, drawn in place of the list. What's typed goes to the test, not the box.
     TypingTest,
+    /// One of the small games, drawn in place of the list. The keys go to the game, not the box.
+    Game(orbit_core::games::Kind),
     /// The timer, drawn in place of the list. Typing a time sets it.
     Timer,
     Stopwatch,
@@ -67,6 +69,7 @@ impl Scope {
             Scope::Weather => GLYPH_WEATHER,
             Scope::SpeedTest => GLYPH_SPEED,
             Scope::TypingTest => GLYPH_TYPING,
+            Scope::Game(_) => GLYPH_GAME,
             Scope::Timer => GLYPH_TIMER,
             Scope::Stopwatch => GLYPH_STOPWATCH,
             Scope::Colour(_) => GLYPH_PICKER,
@@ -95,6 +98,7 @@ impl Scope {
             Scope::Weather => "Look up another place\u{2026}".into(),
             Scope::SpeedTest => "Speed Test".into(),
             Scope::TypingTest => "Typing Test".into(),
+            Scope::Game(kind) => kind.name().into(),
             Scope::Timer => "Type a time, such as 5m or 1h 30m\u{2026}".into(),
             Scope::Stopwatch => "Stopwatch".into(),
             Scope::Colour(_) => "Colour".into(),
@@ -127,6 +131,7 @@ impl Scope {
             Scope::SpeedTest => "Speedtest by Ookla",
             // The words and quotes are Monkeytype's, and it's credited where they're shown.
             Scope::TypingTest => "Typing Test, words by Monkeytype",
+            Scope::Game(kind) => kind.name(),
             Scope::Timer => "Timer",
             Scope::Stopwatch => "Stopwatch",
             Scope::Colour(_) => "Colour",
@@ -162,6 +167,92 @@ impl Scope {
     }
 }
 
+/// The tabs under the search box, for those who turn them on: each narrows the search to one kind
+/// of thing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RootTab {
+    #[default]
+    All,
+    Apps,
+    Commands,
+    Links,
+    Notes,
+}
+
+impl RootTab {
+    pub const ALL: [RootTab; 5] = [RootTab::All, RootTab::Apps, RootTab::Commands, RootTab::Links, RootTab::Notes];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RootTab::All => "All",
+            RootTab::Apps => "Apps",
+            RootTab::Commands => "Commands",
+            RootTab::Links => "Links",
+            RootTab::Notes => "Notes",
+        }
+    }
+
+    /// The name a click on the tab goes by, among the launcher's buttons.
+    pub fn button(self) -> &'static str {
+        match self {
+            RootTab::All => "tab-all",
+            RootTab::Apps => "tab-apps",
+            RootTab::Commands => "tab-commands",
+            RootTab::Links => "tab-links",
+            RootTab::Notes => "tab-notes",
+        }
+    }
+
+    pub fn from_button(name: &str) -> Option<RootTab> {
+        RootTab::ALL.into_iter().find(|tab| tab.button() == name)
+    }
+
+    /// The tab `by` places along from this one, going round at the ends.
+    pub fn step(self, by: i32) -> RootTab {
+        let at = RootTab::ALL.iter().position(|&tab| tab == self).unwrap_or(0) as i32;
+        RootTab::ALL[(at + by).rem_euclid(RootTab::ALL.len() as i32) as usize]
+    }
+
+    /// Whether something in the catalog with this key belongs under the tab. Apps and quicklinks
+    /// have their own, and everything else that's run is a command.
+    pub fn holds_key(self, key: &str) -> bool {
+        match self {
+            RootTab::All => true,
+            RootTab::Apps => key.starts_with("app:"),
+            RootTab::Links => key.starts_with("link:"),
+            RootTab::Commands => !key.starts_with("app:") && !key.starts_with("link:"),
+            RootTab::Notes => false,
+        }
+    }
+
+    /// Whether a row belongs under the tab. Section titles do until [`keep_for_tab`] finds
+    /// nothing under them.
+    pub fn shows(self, row: &Row) -> bool {
+        match (&row.source, self) {
+            (_, RootTab::All) | (RowSource::Header, _) => true,
+            (RowSource::Catalog { key, .. }, tab) => tab.holds_key(key),
+            (RowSource::Note { .. } | RowSource::Snippet { .. }, RootTab::Notes) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Narrows a list to what belongs under a tab, taking any section title left with nothing under it.
+pub fn keep_for_tab(rows: &mut Vec<Row>, tab: RootTab) {
+    if tab == RootTab::All {
+        return;
+    }
+    rows.retain(|row| tab.shows(row));
+    let mut at = 0;
+    while at < rows.len() {
+        if rows[at].is_header() && rows.get(at + 1).is_none_or(Row::is_header) {
+            rows.remove(at);
+        } else {
+            at += 1;
+        }
+    }
+}
+
 /// Where a small menu comes from: either end of the footer, or the drop-down at the right of the
 /// search box, which it hangs from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +277,8 @@ pub struct Menu {
     pub side: MenuSide,
     /// How many rows tall it is, which stays put as typing narrows it down.
     pub shown: usize,
+    /// How many lines between groups of its rows it keeps room for.
+    pub gaps: usize,
     pub behind: Behind,
 }
 
@@ -285,20 +378,26 @@ impl View {
         }
     }
 
-    /// Left and right in a grid: along the rows, stepping over section titles.
+    /// Left and right in a grid: along the rows, stepping over section titles, as far as the
+    /// first and the last.
     pub fn move_along(&mut self, delta: i32) {
         if self.rows.is_empty() {
             return;
         }
-        let len = self.rows.len() as i32;
-        let mut next = self.selected as i32;
-        for _ in 0..len {
-            next = (next + delta).rem_euclid(len);
+        self.select(self.step(delta.signum()));
+    }
+
+    /// The row one step up or down from the selected one, over any section titles. At either end
+    /// of the list that is the selected row itself: the list stops there, it doesn't go round.
+    fn step(&self, direction: i32) -> usize {
+        let mut next = self.selected as i32 + direction;
+        while direction != 0 && next >= 0 && (next as usize) < self.rows.len() {
             if !self.rows[next as usize].is_header() {
-                break;
+                return next as usize;
             }
+            next += direction;
         }
-        self.select(next as usize);
+        self.selected
     }
 
     pub fn move_selection(&mut self, delta: i32) {
@@ -313,48 +412,36 @@ impl View {
             return;
         }
         let len = self.rows.len() as i32;
-        // One-step moves wrap and step over section titles; page moves stop at the ends.
+        // Every move stops at the ends. One-step moves step over section titles on the way.
         if delta.abs() == 1 {
-            let mut next = self.selected as i32;
-            for _ in 0..len {
-                next = (next + delta).rem_euclid(len);
-                if !self.rows[next as usize].is_header() {
-                    break;
-                }
-            }
-            self.select(next as usize);
+            self.select(self.step(delta));
         } else {
             self.select((self.selected as i32 + delta).clamp(0, len - 1) as usize);
         }
     }
 
+    /// Scrolls the list, as the wheel does. What's selected stays selected, on its own row, even
+    /// when that goes out of sight: the next key that moves the selection brings it back.
     pub fn scroll_by(&mut self, delta: i32) {
-        if let Some(grid) = &self.grid {
-            self.scroll = (self.scroll as i32 + delta).clamp(0, grid.last_first() as i32) as usize;
-            // The selection stays where it is unless it would be off the screen.
-            let shown = grid.layout(self.scroll);
-            let on_screen = shown.iter().any(|&(line, _, _)| matches!(line, Line::Cells { start, count } if self.selected >= start && self.selected < start + count));
-            if !on_screen {
-                let first = shown.iter().find_map(|&(line, _, _)| match line {
-                    Line::Cells { start, .. } => Some(start),
-                    Line::Title(_) => None,
-                });
-                if let Some(start) = first {
-                    self.selected = start;
-                }
-            }
-            return;
+        let max = match &self.grid {
+            Some(grid) => grid.last_first(),
+            None => self.last_scroll(),
+        };
+        self.scroll = (self.scroll as i32 + delta).clamp(0, max as i32) as usize;
+    }
+
+    /// Whether the selected row is drawn where the list is scrolled to.
+    pub fn selection_in_sight(&self) -> bool {
+        match &self.grid {
+            Some(grid) => grid.layout(self.scroll).iter().any(|&(line, _, _)| matches!(line, Line::Cells { start, count } if self.selected >= start && self.selected < start + count)),
+            None => self.selected >= self.scroll && self.fits(self.scroll, self.selected),
         }
-        let max = self.last_scroll() as i32;
-        self.scroll = (self.scroll as i32 + delta).clamp(0, max) as usize;
-        if self.selected < self.scroll {
-            self.selected = self.scroll;
-        } else if !self.fits(self.scroll, self.selected) {
-            // The last row that's drawn whole.
-            self.selected = (self.scroll..self.rows.len()).take_while(|&at| self.fits(self.scroll, at)).last().unwrap_or(self.scroll);
-        }
-        if self.selected < self.rows.len() {
-            self.selected = self.selectable_near(self.selected);
+    }
+
+    /// Scrolls just far enough to show the selected row, if it was scrolled out of sight.
+    pub fn show_selection(&mut self) {
+        if !self.rows.is_empty() && !self.selection_in_sight() {
+            self.ensure_visible();
         }
     }
 
@@ -440,18 +527,18 @@ impl View {
         if matches!(self.scope, Scope::LinkArgs { fields, .. } if fields > 1) {
             out.push(("Tab", "Next box"));
         }
-        let typed = self.last_query.as_deref().is_some_and(|query| !query.is_empty());
+        // Esc is only said where it goes somewhere: back out of a page, or to Vim's keys. That it
+        // clears what's typed first, and closes the window from the home search, everyone knows,
+        // and saying so made the footer change as soon as a letter was typed. The actions menu
+        // goes the way it came, with Ctrl+K, which the footer already shows.
         let esc = if vim == Some(VimMode::Insert) {
-            "Navigate"
-        } else if typed {
-            "Clear"
-        } else if self.stack.is_empty() {
-            "Close"
+            Some("Navigate")
+        } else if self.stack.is_empty() || menu == Some(MenuKind::Actions) {
+            None
         } else {
-            "Back"
+            Some("Back")
         };
-        // Everyone knows what Esc does when it only closes the window.
-        if esc != "Close" {
+        if let Some(esc) = esc {
             out.push(("Esc", esc));
         }
         out
@@ -491,6 +578,8 @@ pub fn help_rows(launcher_hint: &str, keyboard: KeyboardMode) -> Vec<Row> {
         row("Enter", "Run the selected result"),
         row("Ctrl+Enter", "Second action on the result, such as Run as administrator"),
         row("Ctrl+K or Tab", "Actions for the result, in a small menu. Press it again to close"),
+        row("Tab or →", "When the rest of a name is shown faintly after what you typed, fill it in"),
+        row("Ctrl+T", "Show or hide the tabs under the search box. Ctrl+Tab moves along them"),
         row("Ctrl+,", "Open Orbit Settings"),
         row("Esc", "Clear what's typed, then go back, then close Orbit"),
         row("Backspace", "In an empty box, go back"),
@@ -546,14 +635,21 @@ mod tests {
     }
 
     #[test]
-    fn selection_wraps_and_stays_visible() {
+    fn the_selection_stops_at_the_ends_of_the_list() {
         let mut v = view(20);
         v.move_selection(-1);
-        assert_eq!(v.selected, 19);
+        assert_eq!((v.selected, v.scroll), (0, 0), "up from the first row stays on it");
+        v.select(19);
         assert_eq!(v.scroll, 12, "last row is visible");
         v.move_selection(1);
-        assert_eq!(v.selected, 0);
-        assert_eq!(v.scroll, 0);
+        assert_eq!((v.selected, v.scroll), (19, 12), "down from the last row stays on it");
+        v.move_selection(-1);
+        assert_eq!(v.selected, 18);
+        // Out of sight after the wheel, a key at the end still brings the selection back.
+        v.select(19);
+        v.scroll_by(-100);
+        v.move_selection(1);
+        assert_eq!((v.selected, v.scroll), (19, 12));
     }
 
     #[test]
@@ -566,20 +662,23 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_keeps_selection_in_view() {
+    fn scrolling_leaves_the_selection_on_its_row() {
         let mut v = view(20);
         v.scroll_by(5);
-        assert_eq!(v.scroll, 5);
-        assert_eq!(v.selected, 5);
+        assert_eq!((v.scroll, v.selected), (5, 0), "the wheel moves the list, not the selection");
+        assert!(!v.selection_in_sight());
+        v.move_selection(1);
+        assert_eq!((v.scroll, v.selected), (1, 1), "a key moves on from it, and brings it back into sight");
         v.select(12);
         v.scroll_by(-5);
-        assert_eq!(v.scroll, 0);
-        assert_eq!(v.selected, 7, "selection is pulled back into view");
+        assert_eq!((v.scroll, v.selected), (0, 12));
+        v.show_selection();
+        assert_eq!(v.scroll, 5, "shown again, by scrolling no further than it takes");
         v.scroll_by(-100);
         assert_eq!(v.scroll, 0);
-        assert_eq!(v.selected, 7);
         v.scroll_by(1000);
-        assert_eq!(v.scroll, 12);
+        assert_eq!((v.scroll, v.selected), (12, 12));
+        assert!(v.selection_in_sight());
     }
 
     /// The home page: a short first title, five favourites, a title, then suggestions. The titles
@@ -608,7 +707,7 @@ mod tests {
         v.scroll_by(100);
         assert!(crate::ui::row_fits(&v.rows, v.scroll, v.rows.len() - 1, 96, 7), "the last row shows at the furthest scroll");
         assert!(!crate::ui::row_fits(&v.rows, v.scroll - 1, v.rows.len() - 1, 96, 7), "and it goes no further than that");
-        assert!(crate::ui::row_fits(&v.rows, v.scroll, v.selected, 96, 7), "with the selection on screen");
+        assert_eq!(v.selected, 1, "with the selection where it was");
     }
 
     #[test]
@@ -659,10 +758,40 @@ mod tests {
         // A menu stands on the list it covers, so Esc goes back to it.
         v.stack.push(SavedView { scope: Scope::Root, query: String::new(), selected: 0 });
         v.scope = Scope::Actions { of: "n".into() };
-        assert_eq!(v.footer_hints(None, Some(MenuKind::Actions)), [("Enter", "Open note"), ("Ctrl+K", "Actions"), ("Esc", "Back")]);
+        assert_eq!(v.footer_hints(None, Some(MenuKind::Actions)), [("Enter", "Open note"), ("Ctrl+K", "Actions")], "Ctrl+K closes it, so Back is left out");
         assert_eq!(v.footer_hints(None, Some(MenuKind::Other)), [("Enter", "Open note"), ("Esc", "Back")], "Ctrl+K isn't Orbit's menu or a drop-down");
         v.last_query = Some("cop".into());
-        assert_eq!(v.footer_hints(None, Some(MenuKind::Other)), [("Enter", "Open note"), ("Esc", "Clear")], "Esc clears the menu's search first");
+        assert_eq!(v.footer_hints(None, Some(MenuKind::Other)), [("Enter", "Open note"), ("Esc", "Back")], "typing in it doesn't change the footer");
+    }
+
+    #[test]
+    fn a_tab_keeps_its_own_kind_and_no_empty_titles() {
+        let item = |title: &str, key: &str| Row { source: RowSource::Catalog { item: 0, key: key.into() }, ..Row::info(title, "", GLYPH_INFO) };
+        let list = || {
+            vec![
+                Row::header("Favourites"),
+                item("Notepad", "app:notepad"),
+                item("Search Google", "link:default-search"),
+                Row::header("Commands"),
+                item("Orbit Settings", "cmd:settings"),
+                item("Pull requests", "ext:github/pulls"),
+                Row::header("Notes"),
+                Row { source: RowSource::Note { id: 1, pinned: false }, ..Row::info("Shopping", "", GLYPH_NOTE) },
+            ]
+        };
+        let titles = |tab: RootTab| {
+            let mut rows = list();
+            keep_for_tab(&mut rows, tab);
+            rows.into_iter().map(|row| row.title).collect::<Vec<_>>()
+        };
+        assert_eq!(titles(RootTab::All).len(), 8);
+        assert_eq!(titles(RootTab::Apps), ["Favourites", "Notepad"], "a title with nothing left under it goes too");
+        assert_eq!(titles(RootTab::Links), ["Favourites", "Search Google"]);
+        assert_eq!(titles(RootTab::Commands), ["Commands", "Orbit Settings", "Pull requests"], "whatever is run and isn't an app or a link");
+        assert_eq!(titles(RootTab::Notes), ["Notes", "Shopping"]);
+        assert_eq!(RootTab::All.step(-1), RootTab::Notes, "Ctrl+Shift+Tab from the first goes round to the last");
+        assert_eq!(RootTab::Notes.step(1), RootTab::All);
+        assert!(RootTab::ALL.into_iter().all(|tab| RootTab::from_button(tab.button()) == Some(tab)));
     }
 
     #[test]
@@ -704,10 +833,11 @@ mod tests {
         assert_eq!(v.selected, 2);
         v.select(1);
         v.move_selection(-1);
-        assert_eq!(v.selected, 5, "wraps past the first title");
+        assert_eq!(v.selected, 1, "the first title is the top: it doesn't go round to the end");
+        assert_eq!(v.scroll, 0, "with the title in view");
+        v.select(5);
         v.move_selection(1);
-        assert_eq!(v.selected, 1);
-        assert_eq!(v.scroll, 0, "with the title back in view");
+        assert_eq!(v.selected, 5, "nor from the last row round to the start");
         v.select(3);
         assert_eq!(v.selected, 4);
     }
@@ -753,15 +883,17 @@ mod tests {
     }
 
     #[test]
-    fn esc_says_clear_while_something_is_typed() {
+    fn typing_does_not_change_what_the_footer_says_of_esc() {
         let mut v = View::new(8);
         v.last_query = Some("test".to_string());
-        assert_eq!(v.footer_hints(None, None), [("Esc", "Clear")]);
+        assert!(v.footer_hints(None, None).is_empty(), "that Esc clears it goes without saying");
         v.last_query = Some(String::new());
         assert!(v.footer_hints(None, None).is_empty());
         v.last_query = Some("test".to_string());
-        assert_eq!(v.footer_hints(Some(VimMode::Normal), None), [("i", "Type"), ("Esc", "Clear")]);
+        assert_eq!(v.footer_hints(Some(VimMode::Normal), None), [("i", "Type")]);
         assert_eq!(v.footer_hints(Some(VimMode::Insert), None), [("Esc", "Navigate")]);
+        v.stack.push(SavedView { scope: Scope::Root, query: String::new(), selected: 0 });
+        assert_eq!(v.footer_hints(None, None), [("Esc", "Back")], "on a page it goes back, typed or not");
     }
 
     #[test]

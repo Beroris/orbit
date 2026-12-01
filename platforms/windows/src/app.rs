@@ -24,7 +24,7 @@ use crate::tray::{self, MenuChoice, MenuState};
 use crate::ui::{self, Fonts, Theme};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use crate::util::{self, SendHwnd, format_bytes, qpc, qpc_frequency, wide};
-use crate::view::{Behind, Menu, MenuSide, SavedView, Scope, View, help_rows};
+use crate::view::{Behind, Menu, MenuSide, RootTab, SavedView, Scope, View, help_rows, keep_for_tab};
 use crate::worker::{self, ClipPreview, DataRow, DataScope, Purpose, Req, Resp, Worker};
 use orbit_core::action::{UrlCheck, as_openable_url, check_url, fill_url_template};
 use orbit_core::links::{LinkParam, fill_link, link_params, missing_param, split_args};
@@ -190,7 +190,9 @@ const VAULT_KEEP_MS: u32 = 10 * 60_000;
 /// If an answer takes longer than this, the user has probably moved on: don't take focus back.
 const HOLD_RETURN_SECS: u64 = 20;
 
-const ROW_LIMIT: usize = 30;
+pub const ROW_LIMIT: usize = 30;
+/// How many a tab lists with nothing typed. Typing finds the rest.
+const TAB_ROW_LIMIT: usize = 120;
 
 pub const MAIN_CLASS: PCWSTR = w!("OrbitLauncher");
 
@@ -210,6 +212,10 @@ pub struct Preview {
     /// A moment partway through a motion to draw instead, such as ("select", 40): what's moving,
     /// and how many milliseconds in.
     pub motion: Option<(String, u64)>,
+    /// Text to type once everything else is open, such as into a menu's filter.
+    pub typed: Option<String>,
+    /// Whether what's typed is drawn selected.
+    pub marked: bool,
     pub step: u32,
 }
 
@@ -335,6 +341,16 @@ pub struct App {
     pub typing: orbit_core::typing::Test,
     /// The last typing test was the best yet of its kind.
     pub typing_best: bool,
+    /// The small game being played, or the last one, kept paused.
+    pub game: Option<orbit_core::games::Game>,
+    /// What the game hands back to draw, kept so each frame doesn't make a new list.
+    pub game_shapes: Vec<orbit_core::games::Shape>,
+    /// The game that just ended beat the best score there was.
+    pub game_new_best: bool,
+    /// When the game was last moved on, to know how long it has been since.
+    game_clock: Option<Instant>,
+    /// The game's keys a press has been counted for, so one held down doesn't count again.
+    game_keys: u8,
     /// Where the typing test's bar was last drawn, part by part.
     pub typing_chips: Vec<crate::ui::TypingChip>,
     /// The timer, once one has been set. It runs on with the launcher closed.
@@ -396,6 +412,9 @@ pub struct App {
     pub preview_hover: Option<usize>,
     /// Where the footer's buttons were last drawn, and what each is called.
     pub footer_buttons: Vec<(RECT, &'static str)>,
+    /// Which of the tabs under the search box the home search is narrowed to. It's back on All
+    /// each time the launcher opens. See [`App::tab`].
+    root_tab: RootTab,
     pub hovered_button: Option<&'static str>,
     pub pressed_button: Option<&'static str>,
     vim_mode: VimMode,
@@ -791,8 +810,8 @@ unsafe extern "system" fn edit_wndproc(hwnd: HWND, message: u32, wparam: WPARAM,
             let taken = APP.with(|cell| {
                 cell.try_borrow_mut().ok().and_then(|mut guard| {
                     guard.as_mut().map(|app| match (message, typed) {
-                        (WM_CHAR, Some(c)) => app.on_typing_char(c),
-                        _ => app.typing_takes_keys(),
+                        (WM_CHAR, Some(c)) => app.on_typing_char(c) || app.game_takes_keys(),
+                        _ => app.typing_takes_keys() || app.game_takes_keys(),
                     })
                 })
             });
@@ -845,7 +864,7 @@ unsafe extern "system" fn edit_wndproc(hwnd: HWND, message: u32, wparam: WPARAM,
                 // These are handled on key-down. The control would otherwise beep or insert a box.
                 let c = wparam.0 as u32;
                 let new_line = c == 0x0D && hwnd.0 as isize == AREA_HWND.load(Ordering::Relaxed);
-                if !new_line && (c == 0x0D || c == 0x0A || c == 0x1B || c == 0x09 || c == 0x0B || c == 0x7F || c == 0x01) {
+                if !new_line && (c == 0x0D || c == 0x0A || c == 0x1B || c == 0x09 || c == 0x0B || c == 0x7F || c == 0x01 || c == 0x14) {
                     return LRESULT(0);
                 }
                 if hwnd.0 as isize != AREA_HWND.load(Ordering::Relaxed)
@@ -1074,6 +1093,11 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             speedtest: Default::default(),
             typing: orbit_core::typing::Test::new(orbit_core::typing::TypingSettings::default().options(), 0),
             typing_best: false,
+            game: None,
+            game_shapes: Vec::new(),
+            game_new_best: false,
+            game_clock: None,
+            game_keys: 0,
             typing_chips: Vec::new(),
             countdown: None,
             stopwatch: Default::default(),
@@ -1115,6 +1139,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             hovered_row: None,
             preview_hover: None,
             footer_buttons: Vec::new(),
+            root_tab: RootTab::All,
             hovered_button: None,
             pressed_button: None,
             vim_mode: VimMode::Insert,
@@ -1923,6 +1948,11 @@ impl App {
         self.settings.launcher.max_visible_rows.clamp(3, 12) as usize
     }
 
+    /// How many of those the list itself has: the tabs, when they're shown, take one row's room.
+    fn list_rows(&self) -> usize {
+        self.full_rows() - usize::from(self.tabs_shown())
+    }
+
     /// Lines the blur up under the launcher and shapes it to match. Called whenever the launcher's
     /// size or position has changed.
     fn sync_plate(&mut self) {
@@ -2057,11 +2087,14 @@ impl App {
                 self.index_owed = false;
                 self.start_indexer(false);
             }
+            // Placed as it would be without the tabs, so the top edge is in one place either way.
+            ui::set_tabs_shown(false);
             let (x, y) = self.position_window();
             self.status = None;
             self.view.stack.clear();
             self.menu = None;
-            self.view.visible_rows = self.full_rows();
+            self.root_tab = RootTab::All;
+            self.view.visible_rows = self.list_rows();
             let keep_query = self.settings.launcher.preserve_query && scope == Scope::Root && self.view.scope == Scope::Root;
             let reopen = scope == Scope::Root;
             self.set_scope(scope, keep_query);
@@ -2144,8 +2177,12 @@ impl App {
             self.parked_form = Some((form, Instant::now()));
         }
         self.visible = false;
+        if let Some(game) = self.game.as_mut() {
+            game.pause();
+        }
+        self.motion.playing = false;
         let behind = self.menu.take().map(|menu| menu.behind.scope);
-        self.view.visible_rows = self.full_rows();
+        self.view.visible_rows = self.list_rows();
         if matches!(self.view.scope, Scope::Vault(_) | Scope::Emoji) || matches!(behind, Some(Scope::Vault(_) | Scope::Emoji)) {
             // A list of what's in someone's vault isn't left lying around to come back with, and the
             // emoji list is big enough to be worth letting go of.
@@ -2564,6 +2601,22 @@ impl App {
                         self.enter_scope(Scope::Stopwatch, qpc());
                     }
                     Some("colour") => self.enter_scope(Scope::Colour(orbit_core::colour::Colour { r: 56, g: 189, b: 248 }), qpc()),
+                    // A game: as it starts ("game-snake"), part of the way in ("game-maze-play"),
+                    // paused or lost ("game-shooter-over"). The same game every time.
+                    Some(game) if game.starts_with("game-") => {
+                        let named = &game["game-".len()..];
+                        let (id, state) = named.split_once('-').unwrap_or((named, ""));
+                        if let Some(kind) = orbit_core::games::Kind::ALL.into_iter().find(|kind| kind.id() == id) {
+                            self.open_game(kind, qpc());
+                            self.preview_game(state);
+                        }
+                    }
+                    // The tabs under the search box, with one of them in use, as "tab-apps".
+                    Some(tab) if RootTab::from_button(tab).is_some() => {
+                        self.settings.launcher.scope_tabs = true;
+                        self.root_tab = RootTab::from_button(tab).unwrap_or_default();
+                        self.refresh_results();
+                    }
                     // An extension's list, as "ext:github/issues". One that comes with Orbit reads
                     // saved answers from the data folder instead of asking online.
                     // "?filter=review" after it chooses a filter first.
@@ -2599,6 +2652,16 @@ impl App {
                     }
                 }
                 self.request_visible_icons();
+            }
+            2 if preview.typed.is_some() || preview.marked => {
+                if let Some(text) = preview.typed.clone() {
+                    self.set_query_text(&text);
+                }
+                if preview.marked {
+                    unsafe {
+                        SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    }
+                }
             }
             _ => {
                 self.status = None;
@@ -3025,6 +3088,9 @@ impl App {
         if let Some(handled) = self.on_typing_key(vk, ctrl) {
             return handled;
         }
+        if let Some(handled) = self.on_game_key(vk, ctrl) {
+            return handled;
+        }
         if self.settings.launcher.keyboard != KeyboardMode::Standard {
             if let Some(handled) = self.on_vim_key(vk, ctrl, t_key) {
                 return handled;
@@ -3045,6 +3111,26 @@ impl App {
             self.redraw();
             return true;
         }
+        if ctrl && self.menu.is_none() && self.view.scope == Scope::Root {
+            let shift = unsafe { GetKeyState(0x10) } < 0;
+            match vk {
+                // Ctrl+T shows the tabs under the search box, or puts them away.
+                0x54 if !shift => {
+                    self.toggle_scope_tabs();
+                    return true;
+                }
+                v if v == VK_TAB.0 && self.tabs_shown() => {
+                    self.set_root_tab(self.root_tab.step(if shift { -1 } else { 1 }));
+                    return true;
+                }
+                // Ctrl+1 to Ctrl+5 go straight to one.
+                0x31..=0x35 if !shift && self.tabs_shown() => {
+                    self.set_root_tab(RootTab::ALL[usize::from(vk - 0x31)]);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         // The keys an action menu shows next to its entries work without opening it.
         if ctrl {
             let shift = unsafe { GetKeyState(0x10) } < 0;
@@ -3054,6 +3140,11 @@ impl App {
                     return true;
                 }
             }
+        }
+        // The rest of a name, offered faintly after what's typed, is taken with Tab or the right
+        // arrow. With nothing offered, Tab opens the actions as it always has.
+        if (vk == VK_TAB.0 || vk == VK_RIGHT.0) && !ctrl && unsafe { GetKeyState(0x10) } >= 0 && self.accept_ghost() {
+            return true;
         }
         match vk {
             v if v == VK_UP.0 => self.view.move_selection(-1),
@@ -3761,6 +3852,253 @@ impl App {
         self.redraw();
     }
 
+    // --- The small games --------------------------------------------------------------------
+
+    /// Opens a game. One of the same kind that was left paused, as when the launcher closes over
+    /// it, carries on from where it was. Anything else is a new game.
+    fn open_game(&mut self, kind: orbit_core::games::Kind, t0: i64) {
+        use orbit_core::games::Phase;
+        let kept = self.game.as_ref().is_some_and(|game| game.kind() == kind && game.phase() == Phase::Paused);
+        if !kept {
+            self.new_game(kind);
+        }
+        self.enter_scope(Scope::Game(kind), t0);
+    }
+
+    fn new_game(&mut self, kind: orbit_core::games::Kind) {
+        self.game = Some(orbit_core::games::Game::new(kind, qpc() as u64));
+        self.game_new_best = false;
+        self.game_clock = None;
+        self.game_keys = 0;
+    }
+
+    /// A game is on screen with nothing over it, so the keys are its and nothing is typed.
+    pub fn game_takes_keys(&self) -> bool {
+        matches!(self.view.scope, Scope::Game(_)) && self.menu.is_none() && self.recording.is_none() && self.game.is_some()
+    }
+
+    /// A key in a game: the arrows or WASD and Space play it, P pauses it and R starts it again.
+    /// Enter and Esc are left to do what they do anywhere, and nothing else gets past the game.
+    fn on_game_key(&mut self, vk: u16, ctrl: bool) -> Option<bool> {
+        use orbit_core::games::Key;
+        if !self.game_takes_keys() {
+            return None;
+        }
+        let alt = unsafe { GetKeyState(0x12) } < 0;
+        if vk == VK_RETURN.0 || vk == VK_ESCAPE.0 || alt {
+            return None;
+        }
+        if ctrl {
+            return Some(true);
+        }
+        let key = match vk {
+            v if v == VK_LEFT.0 || v == 0x41 => Some(Key::Left),
+            v if v == VK_RIGHT.0 || v == 0x44 => Some(Key::Right),
+            v if v == VK_UP.0 || v == 0x57 => Some(Key::Up),
+            v if v == VK_DOWN.0 || v == 0x53 => Some(Key::Down),
+            0x20 => Some(Key::Fire),
+            _ => None,
+        };
+        if let Some(key) = key {
+            // A key held down says so again and again. Only the first time is a press.
+            let bit = 1u8 << key as u8;
+            if self.game_keys & bit == 0 {
+                self.game_keys |= bit;
+                if let Some(game) = self.game.as_mut() {
+                    game.press(key);
+                }
+                self.redraw();
+            }
+            return Some(true);
+        }
+        match vk {
+            0x50 => {
+                if let Some(game) = self.game.as_mut() {
+                    game.toggle_pause();
+                }
+                self.game_clock = None;
+                self.redraw();
+            }
+            0x52 => {
+                if let Some(kind) = self.game.as_ref().map(|game| game.kind()) {
+                    self.new_game(kind);
+                }
+                self.redraw();
+            }
+            _ => {}
+        }
+        Some(true)
+    }
+
+    /// Enter in a game: start it, pause it, carry on, or play another once it's lost.
+    fn game_enter(&mut self) {
+        use orbit_core::games::{Key, Phase};
+        let Some(game) = self.game.as_mut() else { return };
+        match game.phase() {
+            Phase::Ready => game.press(Key::Fire),
+            Phase::Playing | Phase::Paused => game.toggle_pause(),
+            Phase::Over => {
+                let kind = game.kind();
+                self.new_game(kind);
+            }
+        }
+        self.game_clock = None;
+        self.redraw();
+    }
+
+    /// Moves the game on by however long it has been since it was last drawn, and asks for frames
+    /// for as long as it's being played. Called as each frame is drawn. A game that isn't on
+    /// screen, or has a menu over it, waits.
+    pub fn step_game(&mut self) {
+        use orbit_core::games::Phase;
+        // A preview draws a made-up game as it was left, however long the drawing takes.
+        if self.preview.is_some() {
+            return;
+        }
+        let shown = self.visible && self.game_takes_keys();
+        let Some(game) = self.game.as_mut() else {
+            self.motion.playing = false;
+            return;
+        };
+        if !shown {
+            game.pause();
+            self.motion.playing = false;
+            self.game_clock = None;
+            return;
+        }
+        let now = Instant::now();
+        let seconds = self.game_clock.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        let was = game.phase();
+        game.advance(seconds, game_held(&mut self.game_keys));
+        let phase = game.phase();
+        self.motion.playing = phase == Phase::Playing;
+        if phase != Phase::Playing {
+            self.game_clock = None;
+        }
+        if was == Phase::Playing && phase == Phase::Over {
+            self.finish_game();
+        }
+    }
+
+    /// A game is lost: its score is kept if it's the best yet.
+    fn finish_game(&mut self) {
+        let Some(game) = &self.game else { return };
+        let (id, score) = (game.kind().id(), game.score());
+        let best = self.settings.game_best.get(id).copied().unwrap_or(0);
+        self.game_new_best = score > best;
+        if self.game_new_best {
+            self.settings.game_best.insert(id.to_string(), score);
+            self.save_settings();
+        }
+    }
+
+    /// A made-up game for a preview: the same one every time, played by the same keys.
+    fn preview_game(&mut self, state: &str) {
+        use orbit_core::games::{Game, Held, Key, Kind, Phase};
+        let Some(game) = self.game.as_mut() else { return };
+        *game = Game::new(game.kind(), 7);
+        if state.is_empty() {
+            return;
+        }
+        // The maze just after a big dot: left, up, left and down from the start reaches one.
+        if state == "hunt" && game.kind() == Kind::Maze {
+            for frame in 0..170 {
+                match frame {
+                    0 | 60 => game.press(Key::Left),
+                    45 => game.press(Key::Up),
+                    96 => game.press(Key::Down),
+                    _ => {}
+                }
+                game.advance(1.0 / 60.0, Held::default());
+            }
+            return;
+        }
+        // Lost by standing still. Played by turning now and then, and firing all the while.
+        let losing = state == "over";
+        let held = Held { fire: !losing, right: !losing && game.kind() == Kind::Shooter, ..Default::default() };
+        game.press(if game.kind() == Kind::Shooter { Key::Fire } else { Key::Right });
+        let turns = [Key::Down, Key::Right, Key::Up, Key::Right];
+        for frame in 0..if losing { 60 * 240 } else { 60 * 7 } {
+            if !losing && frame % 45 == 44 {
+                game.press(turns[(frame / 45) % turns.len()]);
+            }
+            game.advance(1.0 / 60.0, held);
+            if game.phase() == Phase::Over {
+                break;
+            }
+        }
+        if state == "paused" {
+            game.pause();
+        }
+        if game.phase() == Phase::Over {
+            self.finish_game();
+        }
+    }
+
+    // --- Tabs under the search box ----------------------------------------------------------
+
+    /// The tab the home search is narrowed to: All, unless the tabs are turned on.
+    pub fn tab(&self) -> RootTab {
+        if self.settings.launcher.scope_tabs { self.root_tab } else { RootTab::All }
+    }
+
+    /// Whether the tabs are under the search box: on the home search, and behind a menu over it.
+    pub fn tabs_shown(&self) -> bool {
+        self.settings.launcher.scope_tabs && *self.menu.as_ref().map_or(&self.view.scope, |menu| &menu.behind.scope) == Scope::Root
+    }
+
+    fn set_root_tab(&mut self, tab: RootTab) {
+        if !self.tabs_shown() || self.menu.is_some() || self.root_tab == tab {
+            return;
+        }
+        self.root_tab = tab;
+        self.view.reset_position();
+        self.refresh_results();
+    }
+
+    /// Ctrl+T, and the switch in Settings: the tabs come and go, and the search is back on everything.
+    fn toggle_scope_tabs(&mut self) {
+        self.settings.launcher.scope_tabs = !self.settings.launcher.scope_tabs;
+        self.root_tab = RootTab::All;
+        self.save_settings();
+        crate::settings_win::tabs_changed(self.settings.launcher.scope_tabs);
+        self.view.reset_position();
+        self.refresh_results();
+    }
+
+    // --- Finishing a name ---------------------------------------------------------------------
+
+    /// The rest of the chosen result's name, when what's typed is how it starts: "refox" after
+    /// "fi" with Firefox chosen. The search box shows it faintly, and Tab takes it. Only on the
+    /// home search, for something that's run by name, with the caret at the end of what's typed.
+    pub fn ghost(&self, field: &ui::Field) -> Option<&str> {
+        if self.view.scope != Scope::Root || self.menu.is_some() || self.recording.is_some() || self.is_vim_normal() {
+            return None;
+        }
+        let end = field.text.encode_utf16().count();
+        if field.selection != (end, end) {
+            return None;
+        }
+        let row = self.view.selected_row().filter(|row| matches!(row.source, RowSource::Catalog { .. }))?;
+        orbit_core::text::completion(&row.title, &field.text)
+    }
+
+    /// Types the rest of the name that's on offer, if one is. It goes in as typing does, so Ctrl+Z
+    /// takes it back out.
+    fn accept_ghost(&mut self) -> bool {
+        let field = self.read_field();
+        let Some(rest) = self.ghost(&field).map(str::to_string) else { return false };
+        let typed = wide(&rest);
+        self.view.last_query = Some(format!("{}{rest}", field.text));
+        unsafe {
+            SendMessageW(self.edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(typed.as_ptr() as isize)));
+        }
+        self.view.reset_position();
+        self.restart_caret();
+        self.refresh_results();
+        true
+    }
+
     // --- Footer buttons --------------------------------------------------------------------
 
     fn footer_button_at(&self, x: i32, y: i32) -> Option<&'static str> {
@@ -3785,7 +4123,11 @@ impl App {
                 let next = if self.vim_mode == VimMode::Normal { VimMode::Insert } else { VimMode::Normal };
                 self.set_vim_mode(next);
             }
-            _ => {}
+            name => {
+                if let Some(tab) = RootTab::from_button(name) {
+                    self.set_root_tab(tab);
+                }
+            }
         }
         // Typing carries on in whichever box it was in, such as a snippet's.
         if self.visible {
@@ -4202,8 +4544,8 @@ impl App {
             return None;
         }
         if let Some(menu) = &self.menu {
-            let popover = ui::popover_layout(width, height, self.dpi, menu.side, menu.shown);
-            return popover.row_at(x, y, self.view.rows.len(), self.view.scroll, menu.shown);
+            let popover = ui::popover_layout(width, height, self.dpi, menu.side, menu.shown, menu.gaps);
+            return popover.row_at(x, y, &self.view.rows, self.view.scroll, menu.shown);
         }
         match &self.view.grid {
             Some(grid) => ui::grid_row_at(grid, self.view.scroll, x, y, width, self.dpi),
@@ -4222,7 +4564,7 @@ impl App {
             return;
         }
         if let Some(menu) = &self.menu {
-            let popover = ui::popover_layout(width, height, self.dpi, menu.side, menu.shown);
+            let popover = ui::popover_layout(width, height, self.dpi, menu.side, menu.shown, menu.gaps);
             let inside = popover.contains(x, y);
             if !inside {
                 self.close_menu();
@@ -4420,6 +4762,12 @@ impl App {
 
     fn refresh_results(&mut self) {
         let t4 = qpc();
+        // The tabs are under the search box on the home search and nowhere else, and the list
+        // there is a row shorter for them. Known before any row is chosen, so the choice is in sight.
+        ui::set_tabs_shown(self.tabs_shown());
+        if self.menu.is_none() {
+            self.view.visible_rows = self.list_rows();
+        }
         let query = self.read_query();
         self.view.last_query = Some(query.clone());
         let scope = self.view.scope.clone();
@@ -4469,6 +4817,13 @@ impl App {
                 let finished = test.phase == orbit_core::speedtest::Phase::Done;
                 row.source = RowSource::SpeedTest { summary: finished.then(|| test.summary()), url: test.url.clone() };
                 self.view.rows = vec![row];
+            }
+            Scope::Game(kind) => {
+                // Nothing is listed: the game is drawn instead. This row is what Enter does.
+                if self.game.as_ref().is_none_or(|game| game.kind() != *kind) {
+                    self.new_game(*kind);
+                }
+                self.view.rows = vec![Row::op(kind.name(), "", GLYPH_GAME, Op::GameEnter)];
             }
             Scope::TypingTest => {
                 // Nothing is listed: the test is drawn instead. This row is what Enter does.
@@ -4537,6 +4892,7 @@ impl App {
                 primary: Some(Op::EmojiPaste(at)),
                 keys: None,
                 accessory: None,
+                group: crate::rows::GROUP_USE,
             }
         };
         // The filter drop-down's choice, such as only Arrows, applies to everything below.
@@ -4595,11 +4951,24 @@ impl App {
             Some(row) if row.is_header() && row.title == "Files" => self.view.rows.split_off(files_at),
             _ => Vec::new(),
         };
-        self.view.rows.clear();
+        let tab = self.tab();
         let q = query.trim();
         self.seq += 1;
+        if tab == RootTab::Notes && q != "?" {
+            // Notes come from the data thread, as they do in their own list. What's shown stays
+            // until they arrive, unless it's from another tab.
+            self.view.rows.retain(|row| matches!(row.source, RowSource::Note { .. }) || row.primary == Some(Op::NewNote));
+            self.view.async_insert_at = self.view.rows.len();
+            self.worker.search(self.seq, DataScope::Notes, q.to_string(), ROW_LIMIT);
+            return;
+        }
+        self.view.rows.clear();
         if q.is_empty() {
-            self.push_home_rows();
+            if tab == RootTab::All {
+                self.push_home_rows();
+            } else {
+                self.push_tab_rows(tab);
+            }
             self.view.async_insert_at = self.view.rows.len();
             return;
         }
@@ -4726,6 +5095,12 @@ impl App {
         }
         self.catalog.index.search(q, ROW_LIMIT, &mut self.scratch, &mut self.hits);
         self.push_hits();
+        if tab != RootTab::All {
+            // Under a tab there's only its own kind: no sums, no web search, no notes or files.
+            keep_for_tab(&mut self.view.rows, tab);
+            self.view.async_insert_at = self.view.rows.len();
+            return;
+        }
         self.view.async_insert_at = self.view.rows.len();
 
         // Web search stays explicit: an offered row, shown only when nothing local matched. Notes
@@ -4811,6 +5186,22 @@ impl App {
         }
     }
 
+    /// What a tab shows with nothing typed: everything of its kind, what's used most first and
+    /// the rest by name.
+    fn push_tab_rows(&mut self, tab: RootTab) {
+        let index = &self.catalog.index;
+        index.suggestions(ROW_LIMIT, &mut self.hits);
+        let mut items: Vec<u32> = self.hits.iter().map(|hit| hit.item).filter(|&item| tab.holds_key(index.key(item))).collect();
+        let mut rest: Vec<u32> = (0..index.len() as u32).filter(|&item| tab.holds_key(index.key(item)) && !items.contains(&item)).collect();
+        rest.sort_by_cached_key(|&item| index.title(item).to_lowercase());
+        items.extend(rest);
+        items.truncate(TAB_ROW_LIMIT);
+        self.hits.clear();
+        self.hits.extend(items.into_iter().map(|item| Hit { item, score: 0, class: orbit_core::MatchClass::Metadata }));
+        self.push_hits();
+        self.hits.clear();
+    }
+
     fn push_hits(&mut self) {
         for i in 0..self.hits.len() {
             let hit = self.hits[i];
@@ -4858,6 +5249,7 @@ impl App {
             accent: false,
             keys: self.catalog.hotkey_label(item).map(str::to_string),
             accessory: None,
+            group: crate::rows::GROUP_USE,
             primary: Some(primary),
             source: RowSource::Catalog { item, key },
         }
@@ -5229,6 +5621,8 @@ impl App {
             return;
         }
         let Some((row, menu)) = self.actions_for_selected() else { return };
+        // The wheel may have scrolled the row these are for out of sight.
+        self.view.show_selection();
         self.open_menu(MenuSide::Right, row.title.clone(), menu);
     }
 
@@ -5274,17 +5668,24 @@ impl App {
         let mut menu = menu_for(&row, self.app_id_of(&row).as_deref(), pinned, hotkey);
         // Things you made yourself can be changed from here too.
         if let RowSource::Catalog { item, .. } = &row.source {
+            // A quicklink's address can be copied, right under Open.
+            if let Some(Entry::Link(i)) = self.catalog.entries.get(*item as usize)
+                && let Some(link) = self.catalog.link(*i)
+            {
+                let copy = Row::op("Copy link", "", GLYPH_COPY, Op::Copy(link.url.clone())).with_keys("Ctrl+Shift+C");
+                menu.insert(usize::from(row.primary.is_some()).min(menu.len()), copy);
+            }
             let own = match self.catalog.entries.get(*item as usize) {
                 Some(Entry::Link(i)) => self.catalog.link(*i).map(|link| {
                     [
-                        Row::op("Edit quicklink", "", GLYPH_EDIT, Op::EditLink(link.id.clone())).with_keys("Ctrl+E"),
-                        Row::op("Delete quicklink", "", GLYPH_DELETE, Op::DeleteLink(link.id.clone())).with_keys("Ctrl+Shift+Del"),
+                        Row::op("Edit quicklink", "", GLYPH_EDIT, Op::EditLink(link.id.clone())).with_keys("Ctrl+E").kept(),
+                        Row::op("Delete quicklink", "", GLYPH_DELETE, Op::DeleteLink(link.id.clone())).with_keys("Ctrl+Shift+Del").away(),
                     ]
                 }),
                 Some(Entry::Custom(i)) => self.settings.custom_commands.get(*i).map(|command| {
                     [
-                        Row::op("Edit command", "", GLYPH_EDIT, Op::EditCommand(command.id.clone())).with_keys("Ctrl+E"),
-                        Row::op("Delete command", "", GLYPH_DELETE, Op::DeleteCommand(command.id.clone())).with_keys("Ctrl+Shift+Del"),
+                        Row::op("Edit command", "", GLYPH_EDIT, Op::EditCommand(command.id.clone())).with_keys("Ctrl+E").kept(),
+                        Row::op("Delete command", "", GLYPH_DELETE, Op::DeleteCommand(command.id.clone())).with_keys("Ctrl+Shift+Del").away(),
                     ]
                 }),
                 _ => None,
@@ -5293,9 +5694,9 @@ impl App {
         }
         // A list that can be narrowed says so in every row's menu.
         if matches!(row.source, RowSource::Extension { .. }) && self.filter_label().is_some() {
-            menu.push(Row::op("Filter\u{2026}", "", crate::rows::GLYPH_FILTER, Op::OpenFilterMenu).with_keys("Ctrl+P"));
+            menu.push(Row::op("Filter\u{2026}", "", crate::rows::GLYPH_FILTER, Op::OpenFilterMenu).with_keys("Ctrl+P").kept());
         }
-        Some((row, menu))
+        Some((row, crate::rows::in_groups(menu)))
     }
 
     /// Orbit's own menu, from the pill with its logo: settings and the like, from wherever you are.
@@ -5326,8 +5727,8 @@ impl App {
             },
             command("Orbit Help", GLYPH_HELP, Builtin::ShowHelp),
             suspended,
-            command("Restart Orbit", GLYPH_REFRESH, Builtin::RestartOrbit),
-            command("Quit Orbit", GLYPH_POWER, Builtin::QuitOrbit),
+            command("Restart Orbit", GLYPH_REFRESH, Builtin::RestartOrbit).away(),
+            command("Quit Orbit", GLYPH_POWER, Builtin::QuitOrbit).away(),
         ];
         self.open_menu(MenuSide::Left, version.to_string(), rows);
     }
@@ -5339,14 +5740,7 @@ impl App {
         if let (Scope::Form { .. }, Some(form)) = (&self.view.scope, &self.form) {
             height = height.max(ui::form_height(form, self.dpi));
         }
-        // Orbit's own menu, on the left, is short and always the same, so it shows whole. A
-        // drop-down hangs from the top and has all the room down to the footer.
-        let most = match side {
-            MenuSide::Left => ui::popover_rows_most(height, self.dpi),
-            MenuSide::Right => ui::popover_rows_for(height, self.dpi),
-            MenuSide::Drop => ui::drop_rows_for(height, self.dpi),
-        };
-        let shown = rows.len().clamp(1, most);
+        let (shown, gaps) = ui::popover_fit(&rows, height, self.dpi, side);
         self.push_view();
         let behind = Behind {
             scope: self.view.scope.clone(),
@@ -5357,7 +5751,7 @@ impl App {
             selected: self.view.selected,
             grid: self.view.grid.take(),
         };
-        self.menu = Some(Menu { side, shown, behind });
+        self.menu = Some(Menu { side, shown, gaps, behind });
         self.view.scope = Scope::Actions { of };
         self.view.static_rows = rows;
         self.view.visible_rows = shown;
@@ -5373,7 +5767,7 @@ impl App {
     fn leave_menu(&mut self) {
         let Some(menu) = self.menu.take() else { return };
         self.view.stack.pop();
-        self.view.visible_rows = self.full_rows();
+        self.view.visible_rows = self.list_rows();
         let behind = menu.behind;
         self.view.scope = behind.scope;
         self.view.rows = behind.rows;
@@ -5450,7 +5844,7 @@ impl App {
             Some(saved) => {
                 // What a menu covered goes straight back, while anything newer is on its way.
                 let scroll = self.menu.take().map(|menu| {
-                    self.view.visible_rows = self.full_rows();
+                    self.view.visible_rows = self.list_rows();
                     self.view.rows = menu.behind.rows;
                     self.view.grid = menu.behind.grid;
                     menu.behind.scroll
@@ -5518,6 +5912,7 @@ impl App {
                 self.leave_menu();
                 self.new_typing_test();
             }
+            Op::GameEnter => self.game_enter(),
             Op::TypingMode(mode) => {
                 self.settings.typing.mode = mode;
                 self.typing_setup_changed();
@@ -5804,7 +6199,7 @@ impl App {
             Op::AliasPrompt { key, title } => {
                 // It takes the menu's place. Going back from here goes to the list behind it.
                 if let Some(menu) = self.menu.take() {
-                    self.view.visible_rows = self.full_rows();
+                    self.view.visible_rows = self.list_rows();
                     self.view.grid = None;
                     drop(menu);
                 }
@@ -5931,7 +6326,7 @@ impl App {
             Op::RecordHotkey { action, title } => {
                 // Listening for keys takes the menu's place, as setting an alias does.
                 if self.menu.take().is_some() {
-                    self.view.visible_rows = self.full_rows();
+                    self.view.visible_rows = self.list_rows();
                 }
                 self.begin_recording(action, title);
             }
@@ -6244,6 +6639,7 @@ impl App {
                     accent: false,
                     keys: None,
                     accessory: None,
+                    group: crate::rows::GROUP_USE,
                     primary: Some(primary),
                     source: RowSource::Secret { tool, id: item.id.clone(), url: item.url.clone() },
                 }
@@ -6458,6 +6854,9 @@ impl App {
                 self.enter_scope(Scope::TypingTest, t0);
                 self.new_typing_test();
             }
+            Builtin::Snake => self.open_game(orbit_core::games::Kind::Snake, t0),
+            Builtin::OrbitRun => self.open_game(orbit_core::games::Kind::Maze, t0),
+            Builtin::StarDrift => self.open_game(orbit_core::games::Kind::Shooter, t0),
             Builtin::NewSnippet => {
                 self.open_form(InlineForm::snippet(None));
             }
@@ -6901,6 +7300,7 @@ impl App {
         let old = std::mem::replace(&mut self.settings, new);
         // The place is the launcher's to keep: Settings may hold an older copy of it.
         self.settings.weather_place = if self.settings.fetch_weather { old.weather_place.clone() } else { None };
+        self.settings.game_best = old.game_best.clone();
         if old.fetch_weather && !self.settings.fetch_weather {
             self.weather.forget();
         }
@@ -7180,6 +7580,26 @@ fn footer_key(name: &str) -> Option<(u16, bool)> {
     })
 }
 
+/// The game's keys that are down right now. One that has come up can be pressed again.
+fn game_held(pressed: &mut u8) -> orbit_core::games::Held {
+    use orbit_core::games::{Held, Key};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let down = |keys: &[u16]| keys.iter().any(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
+    let held = Held {
+        left: down(&[VK_LEFT.0, 0x41]),
+        right: down(&[VK_RIGHT.0, 0x44]),
+        up: down(&[VK_UP.0, 0x57]),
+        down: down(&[VK_DOWN.0, 0x53]),
+        fire: down(&[0x20]),
+    };
+    for (key, is_down) in [(Key::Left, held.left), (Key::Right, held.right), (Key::Up, held.up), (Key::Down, held.down), (Key::Fire, held.fire)] {
+        if !is_down {
+            *pressed &= !(1u8 << key as u8);
+        }
+    }
+    held
+}
+
 fn shortcut_label(vk: u16, shift: bool) -> Option<String> {
     let key = match vk {
         0x0D => "Enter".to_string(),
@@ -7204,6 +7624,7 @@ fn data_row(row: DataRow, now: i64) -> Row {
                 accent: note.pinned,
                 keys: None,
                 accessory: None,
+                group: crate::rows::GROUP_USE,
                 primary: Some(Op::NoteOpen(note.id)),
                 source: RowSource::Note { id: note.id, pinned: note.pinned },
             }
@@ -7218,6 +7639,7 @@ fn data_row(row: DataRow, now: i64) -> Row {
                 accent: false,
                 keys: None,
                 accessory: None,
+                group: crate::rows::GROUP_USE,
                 primary: Some(Op::SnippetInsert(id)),
                 source: RowSource::Snippet { id },
             }
@@ -7243,6 +7665,7 @@ fn data_row(row: DataRow, now: i64) -> Row {
                 accent: clip.pinned,
                 keys: None,
                 accessory: None,
+                group: crate::rows::GROUP_USE,
                 primary: Some(Op::ClipPaste(clip.id)),
                 source: RowSource::Clip { id: clip.id, kind: clip.kind, pinned: clip.pinned, formatted: clip.formatted },
             }

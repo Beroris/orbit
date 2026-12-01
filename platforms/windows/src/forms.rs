@@ -1055,6 +1055,9 @@ struct Badge {
     glyph: char,
 }
 
+/// How much of a tile's square a symbol takes in the icon styles that fill their place.
+pub const FILLING_SHARE: f32 = 0.84;
+
 /// A page's symbol, `size` across, at `x`, `y`, in the icon style chosen in Settings and in the
 /// page's colour where the style has one. In high contrast it's the background colour on a square
 /// of the text colour, so nothing depends on a colour Windows didn't choose.
@@ -1070,9 +1073,13 @@ pub fn draw_badge(buffer: &mut Backbuffer, theme: &Theme, font: HFONT, x: i32, y
     }
     let dark = theme.background.0 < 128;
     let colours = (color.mix(crate::gfx::Rgb(255, 255, 255), 0.2), color.mix(crate::gfx::Rgb(0, 0, 0), 0.18));
+    // The styles that fill their place take most of the square a tile would.
+    if crate::ui::draw_filling_symbol(buffer, theme, glyph, colours, false, false, (size as f32 * FILLING_SHARE).round(), area) {
+        return;
+    }
     let (heavy, ink) = match crate::rows::icon_style() {
-        IconStyle::Plain => (false, theme.secondary),
-        IconStyle::Coloured => (false, crate::rows::coloured_symbol(colours, dark)),
+        IconStyle::Plain | IconStyle::Grey | IconStyle::Amber => (false, theme.secondary),
+        IconStyle::Coloured | IconStyle::Solid => (false, crate::rows::coloured_symbol(colours, dark)),
         IconStyle::GreyTiles => {
             buffer.fill_round_rect(x, y, size, size, radius, theme.keycap);
             (false, theme.text)

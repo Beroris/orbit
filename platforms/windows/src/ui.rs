@@ -9,7 +9,7 @@ use crate::inline_form::{InlineForm, Role};
 use crate::motion::{self, Crossfade};
 use crate::rows::*;
 use crate::text::{self, Align, Face};
-use crate::view::{MenuKind, MenuSide, Scope};
+use crate::view::{MenuKind, MenuSide, RootTab, Scope};
 use crate::worker::{ClipPreview, PreviewBody};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -26,8 +26,9 @@ use windows::core::{s, w};
 use orbit_core::vim::VimMode;
 
 pub const BASE_WIDTH: i32 = 720;
-pub const INPUT_HEIGHT: i32 = 64;
-pub const ROW_HEIGHT: i32 = 44;
+/// The search box: low, to leave the room to the results, and tall enough for its 20 px words.
+pub const INPUT_HEIGHT: i32 = 58;
+pub const ROW_HEIGHT: i32 = 40;
 pub const HEADER_HEIGHT: i32 = 30;
 /// A section title at the very top has no section above it to stand apart from. Its words go up
 /// into the empty room under the search box, and it takes only this much of the list, so the
@@ -37,13 +38,13 @@ pub const FIRST_HEADER_HEIGHT: i32 = 8;
 const FIRST_HEADER_LIFT: i32 = 14;
 /// The room over a section title's words, between one section and the next.
 const HEADER_SPACE: i32 = 8;
-pub const FOOTER_HEIGHT: i32 = 56;
+pub const FOOTER_HEIGHT: i32 = 48;
 /// An answer that's the only result is drawn as a card this tall.
 pub const ANSWER_CARD_HEIGHT: i32 = 150;
 pub const PADDING: i32 = 6;
 /// How far rows and pills sit in from the window's edge.
 const ROW_INSET: i32 = 10;
-pub const ICON_DIP: i32 = 26;
+pub const ICON_DIP: i32 = 24;
 const LOGO_DIP: i32 = 16;
 /// A clipboard image gets more room than an icon, so you can tell what it is.
 pub const THUMB_DIP: i32 = 36;
@@ -54,7 +55,7 @@ const TILE_RADIUS: i32 = 8;
 /// A tile in the emoji grid.
 const CELL_RADIUS: i32 = 13;
 const CAP_RADIUS: i32 = 6;
-const PILL_HEIGHT: i32 = 36;
+const PILL_HEIGHT: i32 = 30;
 /// How far down the light from above reaches.
 const SHEEN_DIP: i32 = 110;
 
@@ -66,25 +67,40 @@ const SHADOW_DARK: f32 = 0.42;
 const SHADOW_LIGHT: f32 = 0.20;
 
 // The small menu.
-const POPOVER_WIDTH: i32 = 330;
-const POPOVER_RADIUS: i32 = 16;
-const POPOVER_ROW: i32 = 36;
-const POPOVER_ROW_RADIUS: i32 = 10;
-const POPOVER_PAD: i32 = 6;
+const POPOVER_WIDTH: i32 = 320;
+const POPOVER_RADIUS: i32 = 14;
+const POPOVER_ROW: i32 = 32;
+const POPOVER_ROW_RADIUS: i32 = 8;
+const POPOVER_PAD: i32 = 5;
 /// How far a menu's rows sit inside its sides.
-const POPOVER_ROW_INSET: i32 = 6;
+const POPOVER_ROW_INSET: i32 = 5;
 /// How far a menu's shadow reaches.
 const POPOVER_SHADOW_DIP: i32 = 22;
 /// How far a menu travels as it comes in.
 const MENU_RISE_DIP: i32 = 10;
-const POPOVER_TITLE: i32 = 26;
+/// The line at the top of a menu from the footer: what it's about, and what's typed to narrow it.
+const POPOVER_HEAD: i32 = 34;
+/// From that line down to the first row, with a hairline at the top of it.
+const POPOVER_HEAD_GAP: i32 = 5;
+/// How big the icon of what a menu is about is, in that line.
+const POPOVER_HEAD_ICON: i32 = 16;
+/// The room a line between two groups of a menu's rows takes, with the line in the middle of it.
+const POPOVER_GROUP_GAP: i32 = 9;
+/// A drop-down's box to type in.
 const POPOVER_SEARCH: i32 = 42;
+/// The least room between a menu and the search box.
 const POPOVER_GAP: i32 = 8;
+/// How far above the footer a menu from the footer sits.
+const POPOVER_LIFT: i32 = 6;
 const POPOVER_DARK: Rgb = Rgb(33, 33, 33);
 const POPOVER_LIGHT: Rgb = Rgb(253, 253, 254);
 const ALPHA_POPOVER_RIM: u8 = 30;
 /// The longest a menu gets before it scrolls.
-pub const POPOVER_MAX_ROWS: usize = 8;
+pub const POPOVER_MAX_ROWS: usize = 10;
+/// With a menu from the footer open, how much of its strength what's behind keeps, so the menu is
+/// clearly in front, and how much the row the menu is about keeps.
+const BEHIND_MENU: f32 = 0.4;
+const BEHIND_MENU_CHOSEN: f32 = 0.8;
 
 /// A quicklink's boxes in the search bar.
 const ARG_BOX_DIP: i32 = 34;
@@ -98,9 +114,6 @@ const FORM_BESIDE_DIP: i32 = 150;
 const FORM_NOTE_DIP: i32 = 36;
 /// How tall the placeholder chips under a snippet's box are.
 const FORM_CHIP_DIP: i32 = 26;
-
-/// Of the room between the search box and the footer, how much a menu may take, in tenths.
-const POPOVER_SHARE: i32 = 7;
 
 // The clipboard's list, with what's selected shown beside it.
 const SPLIT_LIST_DIP: i32 = 300;
@@ -156,8 +169,55 @@ const LIT_STEP: f32 = 0.45;
 /// Where a list on its way somewhere stops showing the rows going up under the search box: gone
 /// above the first, whole below the second. The second is where the first section's title starts,
 /// so nothing that's at rest is ever faded.
-const LIST_FADE_FROM: i32 = INPUT_HEIGHT - 20;
-const LIST_FADE_TO: i32 = INPUT_HEIGHT + PADDING - FIRST_HEADER_LIFT;
+fn list_fade_from() -> i32 {
+    top_dip() - 20
+}
+fn list_fade_to() -> i32 {
+    top_dip() + PADDING - first_header_lift()
+}
+
+/// How tall the strip of tabs under the search box is, when it's shown: a row's height, which it
+/// takes from the list, so the launcher is as tall with the tabs as without and the rows that are
+/// left end where they always do.
+pub const TABS_HEIGHT: i32 = ROW_HEIGHT;
+/// A tab on that strip.
+const TAB_DIP: i32 = 26;
+/// The first section title under the tabs has no room to reach up into, as it has under the
+/// search box alone, so it takes its own.
+const FIRST_HEADER_UNDER_TABS: i32 = 22;
+
+thread_local! {
+    /// How much room the strip of tabs takes under the search box just now, in DIPs: its height on
+    /// the home search with the tabs turned on, and nothing otherwise. Everything that lays out
+    /// the list starts below it. The launcher sets it whenever what's shown changes, and it's
+    /// read while `App` may be borrowed, as [`POPOVER_OPEN`] is.
+    static TABS_DIP: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Says whether the strip of tabs is under the search box. See [`TABS_DIP`].
+pub fn set_tabs_shown(shown: bool) {
+    TABS_DIP.with(|dip| dip.set(if shown { TABS_HEIGHT } else { 0 }));
+}
+
+fn tabs_shown() -> bool {
+    TABS_DIP.with(|dip| dip.get()) > 0
+}
+
+/// Where the room for the list starts, in DIPs: under the search box, and under the tabs too
+/// when they're shown.
+fn top_dip() -> i32 {
+    INPUT_HEIGHT + TABS_DIP.with(|dip| dip.get())
+}
+
+/// How tall a section title at the very top is. See [`FIRST_HEADER_HEIGHT`].
+fn first_header_dip() -> i32 {
+    if tabs_shown() { FIRST_HEADER_UNDER_TABS } else { FIRST_HEADER_HEIGHT }
+}
+
+/// How far that title's words reach up past the top of the list.
+fn first_header_lift() -> i32 {
+    if tabs_shown() { 0 } else { FIRST_HEADER_LIFT }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
@@ -260,6 +320,27 @@ pub fn is_high_contrast() -> bool {
 fn sys_color(index: i32) -> Rgb {
     let value = unsafe { GetSysColor(SYS_COLOR_INDEX(index)) };
     Rgb(value as u8, (value >> 8) as u8, (value >> 16) as u8)
+}
+
+const COLOR_HIGHLIGHT: i32 = 13;
+const COLOR_HIGHLIGHTTEXT: i32 = 14;
+
+/// Selected text is built the way every text box on the PC builds it, a solid block the height
+/// of the line with its letters turned white on it, so it reads as selected at a glance. The
+/// block is a grey of Orbit's own where Windows' is a blue: dark enough for the white letters,
+/// and far enough from the sheet it's on to be seen as a block.
+const MARKED_ON_DARK: Rgb = Rgb(100, 100, 100);
+const MARKED_ON_LIGHT: Rgb = Rgb(108, 108, 108);
+const MARKED_INK: Rgb = Rgb(255, 255, 255);
+
+/// What selected text looks like, as (the block behind it, the letters on it). High contrast
+/// keeps the colours chosen in Windows.
+fn text_selection(theme: &Theme) -> (Rgb, Rgb) {
+    if theme.high_contrast {
+        return (sys_color(COLOR_HIGHLIGHT), sys_color(COLOR_HIGHLIGHTTEXT));
+    }
+    let dark = theme.overlay == Rgb(255, 255, 255);
+    (if dark { MARKED_ON_DARK } else { MARKED_ON_LIGHT }, MARKED_INK)
 }
 
 pub fn system_uses_dark_apps() -> bool {
@@ -367,8 +448,6 @@ pub fn resolve_theme(appearance: orbit_core::settings::Appearance) -> Theme {
     if is_high_contrast() {
         const COLOR_WINDOW: i32 = 5;
         const COLOR_WINDOWTEXT: i32 = 8;
-        const COLOR_HIGHLIGHT: i32 = 13;
-        const COLOR_HIGHLIGHTTEXT: i32 = 14;
         const COLOR_GRAYTEXT: i32 = 17;
         return Theme {
             background: sys_color(COLOR_WINDOW),
@@ -487,6 +566,8 @@ pub struct Fonts {
     pub body: Face,
     pub hint: Face,
     pub hint_strong: Face,
+    /// What a menu is about, at its top.
+    pub menu_head: Face,
     pub keycap: Face,
     pub icon_large: Face,
     pub icon_row: Face,
@@ -519,6 +600,7 @@ impl Fonts {
             body: ui(14.0, 400)?,
             hint: ui(12.0, 400)?,
             hint_strong: ui(12.0, 560)?,
+            menu_head: ui(13.0, 500)?,
             keycap: ui(11.0, 500)?,
             icon_large: Face::icons(px(18.0))?,
             icon_row: Face::icons(px(16.0))?,
@@ -554,12 +636,18 @@ pub fn window_size(dpi: u32, rows: i32) -> (i32, i32) {
     (scale(BASE_WIDTH, dpi), scale(height, dpi))
 }
 
+/// How many of the launcher's `rows` the list has room for: one fewer under the tabs, which take
+/// a row's room rather than make the launcher taller.
+pub fn rows_under_tabs(rows: i32) -> i32 {
+    rows - i32::from(tabs_shown())
+}
+
 /// How tall the window needs to be for these rows, up to its full height. A short list gets a short
 /// window rather than a dark gap, and an empty one keeps room for one line to say so.
 pub fn fitted_height(dpi: u32, rows: &[Row], visible_rows: i32) -> i32 {
     let (_, full) = window_size(dpi, visible_rows);
     let list: i32 = (0..rows.len()).map(|at| scale(row_height_dip(rows, at), dpi)).sum();
-    let room = scale(ROW_HEIGHT, dpi) * visible_rows;
+    let room = scale(ROW_HEIGHT, dpi) * rows_under_tabs(visible_rows);
     if list >= room {
         return full;
     }
@@ -574,9 +662,9 @@ const POPOVER_MIN_ROWS: usize = 3;
 /// for a small menu, so opening one never makes the launcher jump taller and back.
 pub fn launcher_height(dpi: u32, scope: &Scope, rows: &[Row], grid: bool, fit: bool, visible_rows: i32) -> i32 {
     // The weather and the speed test are drawn rather than listed, so they always get the room.
-    let drawn = matches!(scope, Scope::Form { .. } | Scope::Weather | Scope::SpeedTest | Scope::TypingTest | Scope::Timer | Scope::Stopwatch | Scope::Colour(_));
+    let drawn = matches!(scope, Scope::Form { .. } | Scope::Weather | Scope::SpeedTest | Scope::TypingTest | Scope::Game(_) | Scope::Timer | Scope::Stopwatch | Scope::Colour(_));
     let height = if grid || !fit || is_split(scope, rows) || drawn { window_size(dpi, visible_rows).1 } else { fitted_height(dpi, rows, visible_rows) };
-    height.max(popover_needs_height(POPOVER_MIN_ROWS, dpi, MenuSide::Right))
+    height.max(popover_needs_height(POPOVER_MIN_ROWS, POPOVER_MIN_ROWS - 1, dpi, MenuSide::Right))
 }
 
 /// How tall the launcher has to be to show a form whole: each line of it, a snippet's box at its
@@ -628,31 +716,41 @@ pub fn preview_room(dpi: u32, visible_rows: i32) -> (usize, usize) {
     ((room.right - room.left).max(0) as usize, (room.bottom - room.top).max(0) as usize)
 }
 
-/// How many rows a menu shows in a launcher this tall. It takes about 70% of the room between the
-/// search box and the footer, so it never reaches the top, and it scrolls for the rest. It always
-/// gets three, and only a list shorter than that makes the launcher grow for it.
-pub fn popover_rows_for(height: i32, dpi: u32) -> usize {
-    let room = height - scale(INPUT_HEIGHT + FOOTER_HEIGHT, dpi);
-    let fixed = scale(POPOVER_PAD * 2 + POPOVER_TITLE + POPOVER_SEARCH, dpi);
-    let row = scale(POPOVER_ROW, dpi).max(1);
-    let share = (room * POPOVER_SHARE / 10 - fixed + row / 2) / row;
-    let whole = (room - scale(POPOVER_GAP, dpi) - fixed) / row;
-    share.min(whole).clamp(POPOVER_MIN_ROWS as i32, POPOVER_MAX_ROWS as i32) as usize
+/// How many lines between groups there are from the row at `scroll` down to row `index`: one
+/// wherever a row is in another group than the row above it.
+fn group_breaks(rows: &[Row], scroll: usize, index: usize) -> usize {
+    (scroll + 1..=index.min(rows.len().saturating_sub(1))).filter(|&at| rows[at].group != rows[at - 1].group).count()
 }
 
-/// The same for a short menu that's always the same, such as Orbit's own, which is better whole
-/// than scrolling. It takes all the room up to the search box.
-pub fn popover_rows_most(height: i32, dpi: u32) -> usize {
-    let room = height - scale(INPUT_HEIGHT + FOOTER_HEIGHT, dpi);
-    let fixed = scale(POPOVER_PAD * 2 + POPOVER_TITLE + POPOVER_SEARCH, dpi);
-    let whole = (room - scale(POPOVER_GAP, dpi) - fixed) / scale(POPOVER_ROW, dpi).max(1);
-    whole.clamp(POPOVER_MIN_ROWS as i32, POPOVER_MAX_ROWS as i32) as usize
+/// The most such lines any `shown` rows in a row have between them, however far it's scrolled.
+fn most_breaks(rows: &[Row], shown: usize) -> usize {
+    let furthest = rows.len().saturating_sub(shown);
+    (0..=furthest).map(|scroll| group_breaks(rows, scroll, scroll + shown.saturating_sub(1))).max().unwrap_or(0)
+}
+
+/// How many of a menu's `rows` show at once in a launcher `height` tall, and how many lines
+/// between groups it keeps room for. A menu takes what room there is between the search box and
+/// the footer, so that a row's actions all show where they can, and scrolls for the rest. It
+/// always gets three rows, and only a launcher too short for that grows for it.
+pub fn popover_fit(rows: &[Row], height: i32, dpi: u32, side: MenuSide) -> (usize, usize) {
+    let room = height - popover_needs_height(0, 0, dpi, side);
+    let (row, gap) = (scale(POPOVER_ROW, dpi).max(1), scale(POPOVER_GROUP_GAP, dpi));
+    let most = rows.len().clamp(1, POPOVER_MAX_ROWS);
+    let least = POPOVER_MIN_ROWS.min(most);
+    let mut shown = most;
+    loop {
+        let gaps = most_breaks(rows, shown);
+        if shown <= least || shown as i32 * row + gaps as i32 * gap <= room {
+            return (shown, gaps);
+        }
+        shown -= 1;
+    }
 }
 
 /// Where the rows from `scroll` on are drawn, as (index, top, height). Section titles are shorter
 /// than rows, so more can fit than `visible_rows`, but never fewer.
 pub fn row_layout(rows: &[Row], scroll: usize, dpi: u32, visible_rows: usize) -> Vec<(usize, i32, i32)> {
-    let top = scale(INPUT_HEIGHT + PADDING, dpi);
+    let top = scale(top_dip() + PADDING, dpi);
     rows_down_to(rows, scroll, dpi, top + scale(ROW_HEIGHT, dpi) * visible_rows as i32)
 }
 
@@ -675,7 +773,7 @@ pub fn is_answer_card(rows: &[Row]) -> bool {
 /// answer is a card.
 fn row_height_dip(rows: &[Row], index: usize) -> i32 {
     if rows[index].is_header() {
-        if index == 0 { FIRST_HEADER_HEIGHT } else { HEADER_HEIGHT }
+        if index == 0 { first_header_dip() } else { HEADER_HEIGHT }
     } else if index == 0 && is_answer_card(rows) {
         ANSWER_CARD_HEIGHT
     } else {
@@ -685,7 +783,7 @@ fn row_height_dip(rows: &[Row], index: usize) -> i32 {
 
 /// The rows from `scroll` that fit above `bottom`: where each starts, and its height.
 fn rows_down_to(rows: &[Row], scroll: usize, dpi: u32, bottom: i32) -> Vec<(usize, i32, i32)> {
-    let mut top = scale(INPUT_HEIGHT + PADDING, dpi);
+    let mut top = scale(top_dip() + PADDING, dpi);
     let mut out = Vec::with_capacity(16);
     for index in (0..rows.len()).skip(scroll) {
         let height = scale(row_height_dip(rows, index), dpi);
@@ -717,9 +815,9 @@ fn rows_in_motion(rows: &[Row], scroll: usize, dpi: u32, bottom: i32, shift: i32
     if shift == 0 {
         return rows_down_to(rows, scroll, dpi, bottom);
     }
-    let gone = scale(LIST_FADE_FROM, dpi);
+    let gone = scale(list_fade_from(), dpi);
     let mut first = scroll.min(rows.len());
-    let mut top = scale(INPUT_HEIGHT + PADDING, dpi) + shift;
+    let mut top = scale(top_dip() + PADDING, dpi) + shift;
     while first > 0 && top > gone {
         first -= 1;
         top -= scale(row_height_dip(rows, first), dpi);
@@ -751,7 +849,7 @@ pub fn row_at(y: i32, dpi: u32, rows: &[Row], scroll: usize, visible_rows: usize
 /// The same for a list drawn `shift` pixels below where it's scrolled to, on its way there: the
 /// row that's under the pointer in the picture, which is the one a click is meant for.
 pub fn row_drawn_at(y: i32, dpi: u32, rows: &[Row], scroll: usize, visible_rows: usize, shift: i32) -> Option<usize> {
-    let list_top = scale(INPUT_HEIGHT + PADDING, dpi);
+    let list_top = scale(top_dip() + PADDING, dpi);
     if y < list_top {
         return None;
     }
@@ -765,6 +863,10 @@ pub fn row_drawn_at(y: i32, dpi: u32, rows: &[Row], scroll: usize, visible_rows:
 const ICON_LEFT: i32 = ROW_INSET + 10;
 /// Where a row's title starts. Typing lines up with it, whatever the scope.
 const TEXT_LEFT: i32 = ICON_LEFT + ICON_DIP + 12;
+/// The search symbol is drawn in a box as wide as it is, 18 px, so its left edge is the box's.
+const SEARCH_ICON_DIP: i32 = 18;
+/// Where that box starts: on the left edge the icons and section titles below it share.
+const SEARCH_ICON_LEFT: i32 = ICON_LEFT;
 
 /// Where typing starts.
 pub fn input_left(_scope: &Scope, dpi: u32) -> i32 {
@@ -876,6 +978,61 @@ fn draw_caps(buffer: &mut Backbuffer, keys: &str, x: i32, middle_y: i32, fonts: 
     }
 }
 
+/// How wide one key is inside a hotkey's single cap: HyperKey's bolt, or the key's own letters.
+fn chord_part_width(key: &str, fonts: &Fonts, dpi: u32) -> i32 {
+    if key == HYPER {
+        return scale(9, dpi);
+    }
+    let (label, is_icon) = keycap_text(key);
+    text::width(label, if is_icon { &fonts.icon_keycap } else { &fonts.keycap })
+}
+
+/// The room between one key and the next inside a hotkey's cap.
+const CHORD_GAP_DIP: i32 = 4;
+
+/// How wide a row's hotkey is, drawn as one cap.
+fn chord_width(keys: &str, fonts: &Fonts, dpi: u32) -> i32 {
+    let (height, pad, gap) = (scale(KEYCAP_DIP, dpi), scale(6, dpi), scale(CHORD_GAP_DIP, dpi));
+    let parts: i32 = keys.split('+').map(|key| chord_part_width(key, fonts, dpi) + gap).sum();
+    (pad * 2 + parts - gap).max(height)
+}
+
+/// A row's hotkey, such as HyperKey and B, as one cap with its keys side by side. A row then has
+/// one thing to read at its right edge, not a box for every key. The footer and the menus keep a
+/// cap for each key, where the keys are the point.
+#[allow(clippy::too_many_arguments)]
+fn draw_chord(buffer: &mut Backbuffer, keys: &str, x: i32, middle_y: i32, fonts: &Fonts, fill: (Rgb, u8), rim: Option<(Rgb, u8)>, ink: Rgb, dpi: u32) {
+    let (height, gap) = (scale(KEYCAP_DIP, dpi), scale(CHORD_GAP_DIP, dpi));
+    let width = chord_width(keys, fonts, dpi);
+    let top = middle_y - height / 2;
+    let radius = scale(CAP_RADIUS, dpi) as f32;
+    buffer.fill_round_rect_alpha(x, top, width, height, radius, fill.0, fill.1);
+    if let Some(rim) = rim {
+        buffer.stroke_round_rect_alpha(x, top, width, height, radius, hairline(dpi) as f32, rim.0, rim.1);
+    }
+    let parts: i32 = keys.split('+').map(|key| chord_part_width(key, fonts, dpi) + gap).sum::<i32>() - gap;
+    let mut at = x + (width - parts) / 2;
+    for key in keys.split('+') {
+        let part = chord_part_width(key, fonts, dpi);
+        if key == HYPER {
+            draw_bolt(buffer, at + (part - height) / 2, top, height, ink);
+        } else {
+            let (label, is_icon) = keycap_text(key);
+            // A little room either side, so a width that rounds down never clips a letter.
+            let slack = scale(3, dpi);
+            let rect = RECT { left: at - slack, top, right: at + part + slack, bottom: top + height };
+            text::draw(buffer, label, if is_icon { &fonts.icon_keycap } else { &fonts.keycap }, ink, rect, Align::Center);
+        }
+        at += part + gap;
+    }
+}
+
+/// Kind words that say what a row's icon and the words beside its title already do. They're left
+/// off, so the right edge is quiet and the kinds that do say something, such as "Switch to", stand out.
+fn says_little(kind: &str) -> bool {
+    matches!(kind, "App" | "Link" | "Command")
+}
+
 fn hairline(dpi: u32) -> i32 {
     1.max(dpi as i32 / 96)
 }
@@ -893,11 +1050,14 @@ fn draw_tile_in(buffer: &mut Backbuffer, paint: &Paint, glyph: char, colours: (R
     let radius = scale(TILE_RADIUS, paint.dpi) as f32;
     let rect = RECT { left: x, top: y, right: x + size, bottom: y + size };
     let theme = paint.theme;
+    if draw_filling_symbol(buffer, &theme, glyph, colours, means, selected, size as f32, rect) {
+        return;
+    }
     let coloured = crate::rows::coloured_symbol(colours, paint.dark);
     let (face, ink) = match crate::rows::icon_style() {
-        IconStyle::Plain if means => (&paint.fonts.icon_row, coloured),
-        IconStyle::Plain => (&paint.fonts.icon_row, if selected { theme.text } else { theme.secondary }),
-        IconStyle::Coloured => (&paint.fonts.icon_row, coloured),
+        IconStyle::Plain | IconStyle::Grey | IconStyle::Amber if means => (&paint.fonts.icon_row, coloured),
+        IconStyle::Plain | IconStyle::Grey | IconStyle::Amber => (&paint.fonts.icon_row, if selected { theme.text } else { theme.secondary }),
+        IconStyle::Coloured | IconStyle::Solid => (&paint.fonts.icon_row, coloured),
         IconStyle::GreyTiles => {
             let fill = if selected { paint.tile_on_selection } else { paint.tile };
             buffer.fill_round_rect_alpha(x, y, size, size, radius, fill.0, fill.1);
@@ -910,6 +1070,53 @@ fn draw_tile_in(buffer: &mut Backbuffer, paint: &Paint, glyph: char, colours: (R
         }
     };
     text::draw(buffer, &glyph.to_string(), face, ink, rect, Align::Center);
+}
+
+/// The amber of the one part picked out in each symbol, in the "Amber point" icon style: the ring's
+/// own on dark, and a deeper one on light, where that would be too faint to see.
+const POINT_ON_DARK: Rgb = GAME_AMBER;
+const POINT_ON_LIGHT: Rgb = Rgb(190, 126, 10);
+
+/// A command's symbol in one of the icon styles that fill their place, `size` across in the
+/// middle of `rect`. Returns false, having drawn nothing, in any other style, and for a symbol
+/// Orbit doesn't draw itself. A symbol whose colour `means` something is all in that colour.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_filling_symbol(buffer: &Backbuffer, theme: &Theme, glyph: char, colours: (Rgb, Rgb), means: bool, selected: bool, size: f32, rect: RECT) -> bool {
+    use crate::symbols::{Cut, draw_cut};
+    use orbit_core::settings::IconStyle;
+    let dark = theme.background.0 < 128;
+    let coloured = crate::rows::coloured_symbol(colours, dark);
+    match crate::rows::icon_style() {
+        IconStyle::Solid => draw_cut(buffer, glyph, size, Cut::Solid, coloured, rect),
+        IconStyle::Grey | IconStyle::Amber if means => draw_cut(buffer, glyph, size, Cut::Whole, coloured, rect),
+        IconStyle::Grey => {
+            let ink = if selected { theme.selection_text } else { theme.secondary.mix(theme.text, 0.25) };
+            draw_cut(buffer, glyph, size, Cut::Whole, ink, rect)
+        }
+        IconStyle::Amber => {
+            // Quieter than the one grey, so the amber is what stands out.
+            let ink = if selected { theme.secondary.mix(theme.text, 0.67) } else { theme.secondary.mix(theme.tertiary, 0.3) };
+            let point = if dark { POINT_ON_DARK } else { POINT_ON_LIGHT };
+            draw_cut(buffer, glyph, size, Cut::Rest, ink, rect) && draw_cut(buffer, glyph, size, Cut::Point, point, rect)
+        }
+        IconStyle::Plain | IconStyle::Coloured | IconStyle::GreyTiles | IconStyle::TintedTiles => false,
+    }
+}
+
+/// A command's symbol at a small size, such as beside a menu's name: in its colour where the icon
+/// style has colours, and in grey where it's plain. Never on a tile, which would be too small.
+fn draw_symbol_small(buffer: &mut Backbuffer, paint: &Paint, glyph: char, colours: (Rgb, Rgb), means: bool, rect: RECT) {
+    use orbit_core::settings::IconStyle;
+    if !paint.hc && draw_filling_symbol(buffer, &paint.theme, glyph, colours, means, false, (rect.right - rect.left) as f32, rect) {
+        return;
+    }
+    let plain = matches!(crate::rows::icon_style(), IconStyle::Plain | IconStyle::GreyTiles | IconStyle::Grey | IconStyle::Amber);
+    let ink = if paint.hc || (plain && !means) { paint.theme.secondary } else { crate::rows::coloured_symbol(colours, paint.dark) };
+    // The symbol is drawn a little larger than the size asked for, so ask for a little less.
+    let size = (rect.right - rect.left) as f32 / 1.12;
+    if !crate::symbols::draw(buffer, glyph, size, false, ink, rect, Align::Center) {
+        text::draw(buffer, &glyph.to_string(), &paint.fonts.icon_tile, ink, rect, Align::Center);
+    }
 }
 
 /// The search box's text and caret. The box itself isn't drawn, because a standard control can't
@@ -1017,26 +1224,31 @@ pub fn frame_size(dpi: u32, panel: (i32, i32)) -> (i32, i32) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Popover {
     pub rect: RECT,
-    /// Where the first row starts. Rows are `row_height` tall.
+    /// Where the first row starts. Rows are `row_height` tall, with `gap` more above each that
+    /// starts another group.
     pub list_top: i32,
     pub row_height: i32,
-    /// The box you type in to narrow the menu down, from its top to its bottom: along the bottom of
-    /// a menu from the footer, and at the top of a drop-down, next to the button it came from.
+    pub gap: i32,
+    /// The line that shows what's typed to narrow the menu down, from its top to its bottom, at
+    /// the top either way: after what the menu is about, or as a drop-down's own box, next to the
+    /// button it came from.
     pub search_top: i32,
     pub search_bottom: i32,
-    /// Whether it says what it's about above its rows. A drop-down's button says that already.
+    /// Whether it says what it's about in that line. A drop-down's button says that already.
     pub titled: bool,
 }
 
-fn popover_height(shown: usize, dpi: u32, side: MenuSide) -> i32 {
-    let title = if side == MenuSide::Drop { 0 } else { POPOVER_TITLE };
-    scale(POPOVER_PAD * 2 + title + POPOVER_ROW * shown as i32 + POPOVER_SEARCH, dpi)
+/// How tall a menu of `shown` rows is, with room for `gaps` lines between groups.
+fn popover_height(shown: usize, gaps: usize, dpi: u32, side: MenuSide) -> i32 {
+    let fixed = if side == MenuSide::Drop { POPOVER_PAD * 2 + POPOVER_SEARCH } else { POPOVER_PAD * 2 + POPOVER_HEAD + POPOVER_HEAD_GAP };
+    // Each part at its own size, as it's drawn, so rounding never leaves a row hanging out.
+    scale(fixed, dpi) + scale(POPOVER_ROW, dpi) * shown as i32 + scale(POPOVER_GROUP_GAP, dpi) * gaps as i32
 }
 
 /// How tall the launcher has to be so the menu fits between the search box and the footer.
-pub fn popover_needs_height(shown: usize, dpi: u32, side: MenuSide) -> i32 {
-    let above = if side == MenuSide::Drop { drop_top(dpi) } else { scale(INPUT_HEIGHT, dpi) };
-    above + scale(POPOVER_GAP + FOOTER_HEIGHT, dpi) + popover_height(shown, dpi, side)
+pub fn popover_needs_height(shown: usize, gaps: usize, dpi: u32, side: MenuSide) -> i32 {
+    let around = if side == MenuSide::Drop { drop_top(dpi) + scale(POPOVER_GAP + FOOTER_HEIGHT, dpi) } else { scale(top_dip() + POPOVER_GAP + POPOVER_LIFT + FOOTER_HEIGHT, dpi) };
+    around + popover_height(shown, gaps, dpi, side)
 }
 
 /// The search box's right edge, where its filter drop-down ends.
@@ -1052,18 +1264,10 @@ fn drop_top(dpi: u32) -> i32 {
     (scale(INPUT_HEIGHT, dpi) + scale(FILTER_BUTTON_DIP, dpi)) / 2 + scale(DROP_GAP_DIP, dpi)
 }
 
-/// How many rows a drop-down's menu shows in a launcher this tall: as many as fit above the
-/// footer, since it hangs from the top rather than covering the list from below.
-pub fn drop_rows_for(height: i32, dpi: u32) -> usize {
-    let room = height - drop_top(dpi) - scale(POPOVER_GAP + FOOTER_HEIGHT, dpi);
-    let fixed = popover_height(0, dpi, MenuSide::Drop);
-    let whole = (room - fixed) / scale(POPOVER_ROW, dpi).max(1);
-    whole.clamp(POPOVER_MIN_ROWS as i32, POPOVER_MAX_ROWS as i32) as usize
-}
-
-pub fn popover_layout(width: i32, height: i32, dpi: u32, side: MenuSide, shown: usize) -> Popover {
-    let h = popover_height(shown, dpi, side);
+pub fn popover_layout(width: i32, height: i32, dpi: u32, side: MenuSide, shown: usize, gaps: usize) -> Popover {
+    let h = popover_height(shown, gaps, dpi, side);
     let inset = scale(ROW_INSET, dpi);
+    let (row_height, gap) = (scale(POPOVER_ROW, dpi), scale(POPOVER_GROUP_GAP, dpi));
     if side == MenuSide::Drop {
         // Hangs from the drop-down at the right of the search box, lined up with its right edge,
         // with the box to narrow it down at the top, nearest the button.
@@ -1072,22 +1276,27 @@ pub fn popover_layout(width: i32, height: i32, dpi: u32, side: MenuSide, shown: 
         return Popover {
             rect: RECT { left: right - w, top, right, bottom: top + h },
             list_top: search_bottom + scale(POPOVER_PAD, dpi),
-            row_height: scale(POPOVER_ROW, dpi),
+            row_height,
+            gap,
             search_top: top,
             search_bottom,
             titled: false,
         };
     }
+    // Just above the footer it came from, with what it's about along its top.
     let w = scale(POPOVER_WIDTH, dpi);
     let left = if side == MenuSide::Left { inset } else { width - inset - w };
-    let bottom = height - scale(FOOTER_HEIGHT, dpi);
+    let bottom = height - scale(FOOTER_HEIGHT + POPOVER_LIFT, dpi);
     let top = bottom - h;
+    let search_top = top + scale(POPOVER_PAD, dpi);
+    let search_bottom = search_top + scale(POPOVER_HEAD, dpi);
     Popover {
         rect: RECT { left, top, right: left + w, bottom },
-        list_top: top + scale(POPOVER_TITLE + POPOVER_PAD, dpi),
-        row_height: scale(POPOVER_ROW, dpi),
-        search_top: bottom - scale(POPOVER_SEARCH, dpi),
-        search_bottom: bottom,
+        list_top: search_bottom + scale(POPOVER_HEAD_GAP, dpi),
+        row_height,
+        gap,
+        search_top,
+        search_bottom,
         titled: true,
     }
 }
@@ -1103,13 +1312,20 @@ impl Popover {
         x >= self.rect.left && x < self.rect.right && y >= self.rect.top && y < self.rect.bottom
     }
 
-    /// Which row is under a point, given how far the list has scrolled.
-    pub fn row_at(&self, x: i32, y: i32, rows: usize, scroll: usize, shown: usize) -> Option<usize> {
-        if !self.contains(x, y) || y < self.list_top || y >= self.list_top + self.row_height * shown as i32 {
+    /// Where row `index` of `rows` starts with the list scrolled to `scroll`, if it's one of the
+    /// `shown`.
+    fn row_top(&self, rows: &[Row], scroll: usize, index: usize, shown: usize) -> Option<i32> {
+        let slot = index.checked_sub(scroll).filter(|&slot| slot < shown && index < rows.len())?;
+        Some(self.list_top + slot as i32 * self.row_height + group_breaks(rows, scroll, index) as i32 * self.gap)
+    }
+
+    /// Which row is under a point, given how far the list has scrolled. The lines between groups
+    /// aren't rows.
+    pub fn row_at(&self, x: i32, y: i32, rows: &[Row], scroll: usize, shown: usize) -> Option<usize> {
+        if !self.contains(x, y) || y < self.list_top {
             return None;
         }
-        let row = ((y - self.list_top) / self.row_height) as usize;
-        (row < shown && scroll + row < rows).then_some(scroll + row)
+        (scroll..rows.len()).take(shown).find(|&index| self.row_top(rows, scroll, index, shown).is_some_and(|top| y >= top && y < top + self.row_height))
     }
 }
 
@@ -1170,8 +1386,15 @@ struct ListState<'a> {
 /// Draws the current state into the frame. Allocates what was shed while the launcher was hidden.
 pub fn render(app: &mut App) {
     let dpi = app.dpi;
-    let visible = app.settings.launcher.max_visible_rows.clamp(3, 12) as i32;
-    let (width, full_height) = window_size(dpi, visible);
+    // A game being played moves on by however long it has been since its last frame.
+    app.step_game();
+    let tabs = app.tabs_shown();
+    set_tabs_shown(tabs);
+    let root_tab = app.tab();
+    let full_rows = app.settings.launcher.max_visible_rows.clamp(3, 12) as i32;
+    let (width, full_height) = window_size(dpi, full_rows);
+    // The list's own share of those rows.
+    let visible = rows_under_tabs(full_rows);
     let theme = app.theme;
     let dark = theme.overlay == Rgb(255, 255, 255);
     let hc = theme.high_contrast;
@@ -1181,12 +1404,12 @@ pub fn render(app: &mut App) {
     let behind_rows = app.menu.as_ref().map_or(&app.view.rows, |menu| &menu.behind.rows);
     let behind_scope = app.menu.as_ref().map_or(&app.view.scope, |menu| &menu.behind.scope);
     let is_grid = app.menu.as_ref().map_or(app.view.grid.is_some(), |menu| menu.behind.grid.is_some());
-    let mut height = launcher_height(dpi, behind_scope, behind_rows, is_grid, app.settings.launcher.fit_results, visible);
+    let mut height = launcher_height(dpi, behind_scope, behind_rows, is_grid, app.settings.launcher.fit_results, full_rows);
     if let (Scope::Form { .. }, Some(form)) = (behind_scope, &app.form) {
         height = height.max(form_height(form, dpi));
     }
     if let Some(menu) = &app.menu {
-        height = height.max(popover_needs_height(menu.shown, dpi, menu.side));
+        height = height.max(popover_needs_height(menu.shown, menu.gaps, dpi, menu.side));
     }
 
     // What moves: the bottom edge eases to where the results want it, a new page fades in over the
@@ -1228,6 +1451,8 @@ pub fn render(app: &mut App) {
     let input_x = input_left(&app.view.scope, dpi);
     app.place_edit(input_x);
     let field = app.read_field();
+    // The rest of the chosen result's name, offered faintly after what's typed.
+    let ghost = app.ghost(&field).map(str::to_string);
     let area_field = app.read_area_field();
     let filter_label = app.filter_label();
     let filter_open = app.filter_menu_open();
@@ -1250,7 +1475,7 @@ pub fn render(app: &mut App) {
     let hover = app.pointed_row();
     app.hovered_row = hover;
     // The typing test has its own caret, among its words.
-    let caret_on = app.caret_on && !matches!(app.view.scope, Scope::SetHotkey { .. } | Scope::Confirm(_) | Scope::TypingTest);
+    let caret_on = app.caret_on && !matches!(app.view.scope, Scope::SetHotkey { .. } | Scope::Confirm(_) | Scope::TypingTest | Scope::Game(_));
 
     let surface = if hc { theme.background } else if dark { SURFACE_DARK } else { SURFACE_LIGHT };
     let tint = if !glass { 255 } else if dark { GLASS_ALPHA_DARK } else { GLASS_ALPHA_LIGHT };
@@ -1300,8 +1525,9 @@ pub fn render(app: &mut App) {
         app.footer_buttons.clear();
         if depth > 0 {
             // Backing out is a button here, where the search symbol was.
+            // Its arrow sits where the search symbol does, with the round button around it.
             let size = scale(ICON_DIP + 6, dpi);
-            let left = scale(ICON_LEFT, dpi) - scale(3, dpi);
+            let left = scale(SEARCH_ICON_LEFT, dpi) + (scale(SEARCH_ICON_DIP, dpi) - size) / 2;
             let top = (scale(INPUT_HEIGHT, dpi) - size) / 2;
             let area = RECT { left, top, right: left + size, bottom: top + size };
             if app.hovered_button == Some(BUTTON_BACK) {
@@ -1311,9 +1537,9 @@ pub fn render(app: &mut App) {
             text::draw(buffer, &GLYPH_BACK.to_string(), &fonts.icon_row, theme.text, area, Align::Center);
             app.footer_buttons.push((area, BUTTON_BACK));
         } else {
-            let icon_size = scale(ICON_DIP, dpi);
-            let icon_x = scale(ICON_LEFT, dpi);
-            let rect = RECT { left: icon_x, top: 0, right: icon_x + icon_size, bottom: scale(INPUT_HEIGHT, dpi) };
+            // Its left edge is the icons' and the section titles' below, not their middle.
+            let icon_x = scale(SEARCH_ICON_LEFT, dpi);
+            let rect = RECT { left: icon_x, top: 0, right: icon_x + scale(SEARCH_ICON_DIP, dpi), bottom: scale(INPUT_HEIGHT, dpi) };
             text::draw(buffer, &shown_scope.input_glyph().to_string(), &fonts.icon_large, theme.secondary, rect, Align::Center);
         }
         let mut band = RECT { left: input_x, top: 0, right: width - scale(BAND_RIGHT_DIP, dpi), bottom: scale(INPUT_HEIGHT, dpi) };
@@ -1345,8 +1571,21 @@ pub fn render(app: &mut App) {
             _ => {
                 let shift = draw_field(buffer, &paint, &field, &placeholder, band, &fonts.query, QUERY_DIP, caret_on, vim, spots.shift(SpotOf::Search));
                 spots.add(SpotOf::Search, band, band, &field.text, SpotFace::Query, false, shift);
+                if let Some(rest) = &ghost {
+                    draw_ghost(buffer, &paint, rest, band, band.left - shift + text::width(&field.text, &fonts.query));
+                }
             }
         }
+        if tabs {
+            draw_tabs(buffer, &paint, root_tab, app.menu.is_none().then_some((app.hovered_button, app.pressed_button)), &mut app.footer_buttons);
+        }
+        // With a menu from the footer open, what's behind it steps back, so the menu is clearly
+        // in front. This is the sheet before anything is drawn on it, to mix back afterwards.
+        // A section title at the very top reaches up past the top of the list, so this starts where
+        // its words do. Starting at the list left the tops of its letters as bright as they were.
+        let behind = RECT { left: 0, top: scale(top_dip().min(list_fade_to()), dpi), right: width, bottom: height - scale(FOOTER_HEIGHT, dpi) };
+        let steps_back = !hc && app.menu.as_ref().is_some_and(|menu| menu.side != MenuSide::Drop);
+        let bare = steps_back.then(|| buffer.save_area(behind));
 
         // The list: the view's own rows, or what the menu opened over.
         let mut list = match &app.menu {
@@ -1390,6 +1629,9 @@ pub fn render(app: &mut App) {
             // part of the test, not something a key put somewhere.
             let chips = draw_typing(buffer, &paint, &app.typing, best, app.typing_best, &mut app.motion.caret, app.caret_on && app.menu.is_none(), now, app.motion_on, width, height);
             app.typing_chips = if app.menu.is_none() { chips } else { Vec::new() };
+        } else if let (Scope::Game(kind), Some(game)) = (list.scope, &app.game) {
+            let best = app.settings.game_best.get(kind.id()).copied().unwrap_or(0);
+            draw_game(buffer, &paint, game, &mut app.game_shapes, best, app.game_new_best, surface, width, height);
         } else if matches!(list.scope, Scope::Timer | Scope::Stopwatch) {
             let stopwatch = *list.scope == Scope::Stopwatch;
             draw_clock(buffer, &paint, app.countdown.as_ref(), &app.stopwatch, stopwatch, list.query, width, height);
@@ -1421,31 +1663,37 @@ pub fn render(app: &mut App) {
                 draw_grid(buffer, &paint, &list, grid, &cells, width, &app.emoji_table, &mut app.emoji_cache);
             }
             None => {
-                // The list carries on under the footer and fades out there, rather than stopping
-                // short with an empty band. Only when there's more below what can be chosen.
+                // The list fades out as it reaches the footer, rather than stopping at a hard line. Only
+                // when there's more below what can be chosen. It's gone before the next row's icon and
+                // words begin, so nothing half-seen sits over the footer.
                 let laid = row_layout(list.rows, list.scroll, dpi, visible as usize);
-                // A list on its way somewhere runs on under the footer too, even at its end.
+                // A list on its way somewhere runs on towards the footer too, even at its end.
                 let more = |index: usize| index + 1 < list.rows.len() || list.shift != 0;
-                let fade = laid.last().and_then(|&(index, top, row_h)| FooterFade::new(top + row_h, height, more(index)));
+                let gone_by = height - scale(FOOTER_HEIGHT, dpi) + scale(2, dpi);
+                let fade = laid.last().and_then(|&(index, top, row_h)| FooterFade::new(top + row_h, gone_by, more(index)));
                 let saved = fade.as_ref().map(|fade| buffer.save_rows(fade.from, height));
                 // And its rows going up under the search box fade out there, over what's drawn.
-                let (gone, whole) = (scale(LIST_FADE_FROM, dpi), scale(LIST_FADE_TO, dpi));
+                let (gone, whole) = (scale(list_fade_from(), dpi), scale(list_fade_to(), dpi));
                 let above = (list.shift != 0).then(|| buffer.save_rows(0, whole));
                 // Past the bottom too, so a title near it keeps the row under it, faint as that is.
                 let reach = fade.as_ref().map_or(height, |_| height + scale(ROW_HEIGHT, dpi) * 2);
                 let split = is_split(list.scope, list.rows);
                 let list_width = if split { split_x(dpi) } else { width };
+                // The highlight belongs to its row and goes where the row goes: a turn of the wheel
+                // moves the list under the selection, never the selection along the list. So it's
+                // drawn as far from its place as the rows are, and scrolled out of sight with them.
                 let target = selection_rect(&list, list_width, reach, dpi);
-                list.highlight = target.map(|target| {
-                    let rect = app.motion.selection.aim(glide, target, now, animate).to_rect();
-                    // After a turn of the wheel it carries on from where it was, as the rows do.
-                    let lift = app.motion.scroll.carry(rect.top);
-                    RECT { top: rect.top + lift, bottom: rect.bottom + lift, ..rect }
-                });
-                if target.is_none() {
-                    app.motion.selection.reset();
-                    app.motion.scroll.carry_nothing();
-                }
+                list.highlight = match target {
+                    Some(target) => {
+                        let rect = app.motion.selection.aim(glide, target, now, animate).to_rect();
+                        Some(RECT { top: rect.top + list.shift, bottom: rect.bottom + list.shift, ..rect })
+                    }
+                    None => {
+                        app.motion.selection.reset();
+                        // Still on its way out with its row, or already gone.
+                        row_rect(&list, list.selected, list_width, reach, dpi, list.shift)
+                    }
+                };
                 draw_list(buffer, &paint, &list, list_width, visible, reach, &app.icons, split);
                 if let (Some(fade), Some(saved)) = (fade, saved) {
                     buffer.fade_back(fade.from, &saved, fade.from, fade.to);
@@ -1460,11 +1708,26 @@ pub fn render(app: &mut App) {
         }
         }
 
+        if let Some(bare) = bare {
+            // As the menu comes in. The row it's about steps back less than the rest.
+            let arrived = app.motion.menu_in(now);
+            let chosen = list.highlight.map(|rect| (rect, buffer.save_area(rect)));
+            buffer.mix_back_area(behind, &bare, 1.0 - (1.0 - BEHIND_MENU) * arrived);
+            if let Some((rect, lit)) = chosen {
+                let back = (BEHIND_MENU_CHOSEN - BEHIND_MENU) / (1.0 - BEHIND_MENU);
+                buffer.mix_back_area(rect, &lit, 1.0 - back * arrived);
+            }
+        }
+
         // Footer: a pill for Orbit on the left, and one for what the keys do on the right.
         // Ctrl+K's actions come up on the right; the app picker does too, but isn't them.
         let picking_app = matches!(&app.view.scope, Scope::Actions { of } if of == APP_PICKER_TITLE || of == CHANGE_PICKER_TITLE);
         let menu_kind = app.menu.as_ref().map(|menu| if menu.side == MenuSide::Right && !picking_app { MenuKind::Actions } else { MenuKind::Other });
-        let hints = app.view.footer_hints(vim, menu_kind);
+        let mut hints = app.view.footer_hints(vim, menu_kind);
+        // What Enter does to a game depends on where the game has got to.
+        if let (Scope::Game(_), None, Some(game), Some(enter)) = (&app.view.scope, &app.menu, &app.game, hints.first_mut().filter(|hint| hint.0 == "Enter")) {
+            enter.1 = game_enter_label(game.phase());
+        }
         let status: std::borrow::Cow<str> = match (&app.status, list.grid.is_some()) {
             (Some(status), _) => status.as_str().into(),
             // The name of what's selected, since tiles have nowhere else to show it.
@@ -1484,8 +1747,10 @@ pub fn render(app: &mut App) {
                 },
                 _ => list.scope.label().into(),
             },
-            (None, false) => list.scope.label().into(),
+            (None, false) => footer_note(list.scope, list.query, list.rows),
         };
+        // A count or a place is something to read, not a name: it's set lighter than a report.
+        let is_note = app.status.is_none() && list.grid.is_none() && *list.scope == Scope::Root;
         let orbit_open = app.menu.as_ref().is_some_and(|menu| menu.side == MenuSide::Left);
         draw_footer(
             buffer,
@@ -1494,6 +1759,7 @@ pub fn render(app: &mut App) {
                 hints: &hints,
                 status: &status,
                 is_status: app.status.is_some(),
+                is_note,
                 vim,
                 logo: app.logo.as_deref(),
                 hovered: app.hovered_button,
@@ -1511,7 +1777,9 @@ pub fn render(app: &mut App) {
                 Scope::Actions { of } => of.as_str(),
                 _ => "",
             };
-            let geometry = popover_layout(width, height, dpi, menu.side, menu.shown);
+            let geometry = popover_layout(width, height, dpi, menu.side, menu.shown, menu.gaps);
+            // Ctrl+K's menu shows the icon of the row it's about beside its name.
+            let about = (menu_kind == Some(MenuKind::Actions)).then(|| menu.behind.rows.get(menu.behind.selected).map(|row| row.icon)).flatten();
             // A menu rises from the footer, or drops from its button, and is there at once: it's
             // mostly opaque by the second frame, and only its last few pixels of travel take longer.
             let arrived = app.motion.menu_in(now);
@@ -1530,10 +1798,10 @@ pub fn render(app: &mut App) {
                 let reach = scale(POPOVER_SHADOW_DIP + 4, dpi);
                 let area = RECT { left: at.rect.left - reach, top: at.rect.top - reach, right: at.rect.right + reach, bottom: at.rect.bottom + reach };
                 let saved = buffer.save_area(area);
-                draw_popover(buffer, &paint, at, menu.shown, of, &field, caret_on, &app.view, &app.icons, &mut spots, highlight, hover);
+                draw_popover(buffer, &paint, at, menu.shown, of, about, &field, caret_on, &app.view, &app.icons, &mut spots, highlight, hover);
                 buffer.mix_back_area(area, &saved, (0.3 + arrived * 1.4).min(1.0));
             } else {
-                draw_popover(buffer, &paint, at, menu.shown, of, &field, caret_on, &app.view, &app.icons, &mut spots, highlight, hover);
+                draw_popover(buffer, &paint, at, menu.shown, of, about, &field, caret_on, &app.view, &app.icons, &mut spots, highlight, hover);
             }
         }
 
@@ -1588,6 +1856,7 @@ pub fn render(app: &mut App) {
 fn page_key(scope: &Scope) -> u64 {
     let kind = std::mem::discriminant(scope);
     match scope {
+        Scope::Game(game) => motion::key((kind, game.id())),
         Scope::Extension { ext, command, .. } => motion::key((kind, ext, command)),
         Scope::Actions { of } => motion::key((kind, of)),
         Scope::Vault(tool) => motion::key((kind, format!("{tool:?}"))),
@@ -1615,12 +1884,8 @@ fn row_rect(list: &ListState, at: usize, width: i32, reach: i32, dpi: u32, shift
 
 /// Where a row of a menu is lit, such as under the selected one, if it's showing.
 fn popover_row(at: Popover, view: &crate::view::View, index: usize, shown: usize, dpi: u32) -> Option<RECT> {
-    if index >= view.rows.len() {
-        return None;
-    }
-    let slot = index.checked_sub(view.scroll).filter(|&slot| slot < shown)?;
+    let y = at.row_top(&view.rows, view.scroll, index, shown)?;
     let inset = scale(POPOVER_ROW_INSET, dpi);
-    let y = at.list_top + slot as i32 * at.row_height;
     Some(RECT { left: at.rect.left + inset, top: y, right: at.rect.right - inset, bottom: y + at.row_height })
 }
 
@@ -1698,13 +1963,21 @@ fn draw_field(buffer: &mut Backbuffer, paint: &Paint, field: &Field, placeholder
     let origin = clip.left - slide;
     let line_height = scale(line_dip + 6, dpi);
     let line_top = clip.top + (clip.bottom - clip.top - line_height) / 2;
+    // Selected text is a solid block the height of the line with its letters in the selection's
+    // own colour, square at the ends, as it is in any text box.
+    let (marked, marked_ink) = text_selection(&theme);
     if start != end {
-        let left = (origin + text::width(&prefix(&field.text, start), face)).max(clip.left);
-        let right = (origin + caret_units).min(clip.right);
-        buffer.fill_round_rect_alpha(left, line_top, right - left, line_height, scale(4, dpi) as f32, theme.accent, if hc { 255 } else { 96 });
+        let from = origin + text::width(&prefix(&field.text, start.min(end)), face);
+        let to = origin + text::width(&prefix(&field.text, start.max(end)), face);
+        let (left, right) = (from.max(clip.left), to.min(clip.right));
+        if right > left {
+            buffer.fill_rect(left, line_top, right - left, line_height, marked);
+        }
     }
     if field.text.is_empty() {
         text::draw(buffer, placeholder, face, theme.tertiary, clip, Align::Left);
+    } else if start != end {
+        text::draw_clipped_selected(buffer, &field.text, face, theme.text, origin, clip, (start, end), marked_ink);
     } else {
         text::draw_clipped(buffer, &field.text, face, theme.text, origin, clip);
     }
@@ -1845,9 +2118,11 @@ fn draw_form(buffer: &mut Backbuffer, paint: &Paint, form: &InlineForm, field: &
                 text::draw_wrapped(buffer, item.hint, &fonts.body, theme.tertiary, inner);
             }
             if focused {
+                let (marked, marked_ink) = text_selection(&theme);
                 let look = text::EditLook {
-                    selection: theme.accent,
-                    selection_alpha: if hc { 255 } else { 96 },
+                    selection: marked,
+                    selection_alpha: 255,
+                    selection_ink: marked_ink,
                     caret: caret_on.then_some(theme.text),
                     caret_width: 2.max(scale(2, dpi)),
                 };
@@ -1920,7 +2195,7 @@ fn draw_form(buffer: &mut Backbuffer, paint: &Paint, form: &InlineForm, field: &
 #[allow(clippy::too_many_arguments)]
 fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i32, visible: i32, reach: i32, icons: &crate::icons::IconCache, compact: bool) {
     let (theme, fonts, dpi, hc) = (paint.theme, paint.fonts, paint.dpi, paint.hc);
-    let list_top = scale(INPUT_HEIGHT + PADDING, dpi);
+    let list_top = scale(top_dip() + PADDING, dpi);
     let row_height = scale(ROW_HEIGHT, dpi);
     let row_x = scale(ROW_INSET, dpi);
     let row_width = width - 2 * row_x;
@@ -1960,7 +2235,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
     for (index, y, row_h) in rows_in_motion(list.rows, list.scroll, dpi, reach, list.shift) {
         let row = &list.rows[index];
         if row.is_header() {
-            let top = if index == 0 { y - scale(FIRST_HEADER_LIFT, dpi) } else { y + scale(HEADER_SPACE, dpi) };
+            let top = if index == 0 { y - scale(first_header_lift(), dpi) } else { y + scale(HEADER_SPACE, dpi) };
             let rect = RECT { left: icon_x + scale(2, dpi), top, right: right_edge, bottom: y + row_h };
             text::draw(buffer, &row.title, &fonts.section, theme.tertiary, rect, Align::Left);
             continue;
@@ -1973,14 +2248,6 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
         // The row under the pointer steps forward as the selected one does: its words brighten.
         // Not in high contrast, where each colour means what Windows says it means.
         let lit = selected || (!hc && list.hover == Some(index));
-        if selected && list.highlight.is_none() {
-            buffer.fill_round_rect_alpha(row_x, y, row_width, row_h, row_radius, paint.selection.0, paint.selection.1);
-            if hc {
-                // Marks the selection without relying on telling two colours apart.
-                let bar = scale(14, dpi);
-                buffer.fill_round_rect(row_x + scale(3, dpi), y + (row_h - bar) / 2, scale(3, dpi), bar, scale(2, dpi) as f32, theme.accent);
-            }
-        }
         let title_color = if lit { theme.selection_text } else { paint.rest };
         let soft = if lit { paint.lit_soft } else { theme.secondary };
         let icon_y = y + (row_h - icon_size) / 2;
@@ -2061,7 +2328,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
             _ => (&[][..], &[][..]),
         };
         let meters_width = if meters.is_empty() { 0 } else { draw_meters(buffer, paint, meters, right_edge, y, row_h, selected) };
-        let kind_text: &str = if meters.is_empty() { row.accessory.as_deref().unwrap_or(row.kind) } else { "" };
+        let kind_text: &str = if meters.is_empty() { row.accessory.as_deref().unwrap_or(if says_little(row.kind) { "" } else { row.kind }) } else { "" };
         let kind_width = if compact || kind_text.is_empty() { 0 } else { text::width(kind_text, &fonts.hint) };
         let used_right = kind_width.max(meters_width);
         let mut text_right = right_edge - used_right - if used_right > 0 { scale(12, dpi) } else { 0 };
@@ -2073,9 +2340,9 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
             }
         }
         if let Some(keys) = &row.keys {
-            let width = caps_width(keys, fonts, dpi);
+            let width = chord_width(keys, fonts, dpi);
             let fill = if selected { paint.keycap_on_selection } else { paint.keycap };
-            draw_caps(buffer, keys, text_right - width, y + row_h / 2, fonts, fill, paint.cap_rim, theme.secondary, dpi);
+            draw_chord(buffer, keys, text_right - width, y + row_h / 2, fonts, fill, paint.cap_rim, theme.secondary, dpi);
             text_right -= width + scale(12, dpi);
         }
         let title_width = text::width(&row.title, &fonts.title);
@@ -2325,6 +2592,126 @@ fn draw_clock(buffer: &mut Backbuffer, paint: &Paint, countdown: Option<&crate::
     let caption_top = clock_top + clock_h + px(2);
     let lane = RECT { left: middle.0 - diameter / 2 + px(20), top: caption_top, right: middle.0 + diameter / 2 - px(20), bottom: caption_top + px(20) };
     text::draw(buffer, &caption, &fonts.small, theme.secondary, lane, Align::Center);
+}
+
+/// What Enter does to a game, by where the game has got to.
+pub fn game_enter_label(phase: orbit_core::games::Phase) -> &'static str {
+    use orbit_core::games::Phase;
+    match phase {
+        Phase::Ready => "Start",
+        Phase::Playing => "Pause",
+        Phase::Paused => "Carry on",
+        Phase::Over => "Play again",
+    }
+}
+
+/// The one colour in a game that isn't a grey: the amber of Orbit's ring.
+const GAME_AMBER: Rgb = Rgb(249, 184, 44);
+/// How big a cell of a game's board is at most, in DIPs. A short launcher makes them smaller.
+const GAME_CELL_DIP: i32 = 20;
+
+/// One of the small games, where the list would be: the score over the board, the board, and a
+/// line under it saying how to play or what Enter does. Everything on the board is a grey of the
+/// sheet's own, lighter the more it matters, and one thing in amber.
+#[allow(clippy::too_many_arguments)]
+fn draw_game(buffer: &mut Backbuffer, paint: &Paint, game: &orbit_core::games::Game, shapes: &mut Vec<orbit_core::games::Shape>, best: u32, new_best: bool, surface: Rgb, width: i32, height: i32) {
+    use orbit_core::games::{Kind, Phase, Shape, Tone};
+    let (theme, fonts, dpi) = (paint.theme, paint.fonts, paint.dpi);
+    let px = |dip: i32| scale(dip, dpi);
+    let (line, gap) = (px(22), px(6));
+    let top = px(INPUT_HEIGHT + PADDING);
+    let bottom = height - px(FOOTER_HEIGHT + PADDING);
+    let (across, down) = game.board();
+    let room = (width - px(ROW_INSET + 10) * 2, bottom - top - (line + gap) * 2);
+    // A whole number of pixels to a cell, so every cell is the same size.
+    let cell = (room.0 as f32 / across).min(room.1 as f32 / down).floor().clamp(2.0, px(GAME_CELL_DIP) as f32);
+    let (board_w, board_h) = ((across * cell) as i32, (down * cell) as i32);
+    let left = (width - board_w) / 2;
+    let board_top = top + line + gap + ((room.1 - board_h) / 2).max(0);
+    let board = RECT { left, top: board_top, right: left + board_w, bottom: board_top + board_h };
+
+    // Over the board: the score and the level on the left, lives in the middle, the best on the right.
+    let over = RECT { left: board.left + px(2), top: board.top - gap - line, right: board.right - px(2), bottom: board.top - gap };
+    let level = if game.kind() == Kind::Shooter { "Wave" } else { "Level" };
+    let score = if game.kind() == Kind::Snake { format!("Score {}", game.score()) } else { format!("Score {}  \u{00B7}  {level} {}", game.score(), game.level()) };
+    text::draw(buffer, &score, &fonts.small, theme.secondary, over, Align::Left);
+    if best > 0 {
+        text::draw(buffer, &format!("Best {best}"), &fonts.small, if new_best { GAME_AMBER } else { theme.tertiary }, over, Align::Right);
+    }
+    if game.kind() != Kind::Snake {
+        // A dot for each life there was, filled for the ones still left.
+        let (size, between) = (px(7), px(6));
+        let mut x = (board.left + board.right) / 2 - (size * 3 + between * 2) / 2;
+        let y = (over.top + over.bottom - size) / 2;
+        for life in 0..3 {
+            let ink = if life < game.lives() { theme.secondary } else { surface.mix(theme.text, 0.14) };
+            buffer.fill_round_rect_alpha(x, y, size, size, size as f32 / 2.0, ink, 255);
+            x += size + between;
+        }
+    }
+
+    // The board is a faint well in the sheet. Things on their way in or out reach past its edge, so
+    // what's around it is put back as it was once they're drawn.
+    let radius = px(10) as f32;
+    let reach = (cell * 1.5).ceil() as i32;
+    let around = RECT { left: board.left - reach, top: board.top - reach, right: board.right + reach, bottom: board.bottom + reach };
+    buffer.fill_round_rect_alpha(board.left, board.top, board_w, board_h, radius, theme.overlay, if paint.dark { 7 } else { 10 });
+    let saved = buffer.save_area(around);
+    let tone = |tone: Tone| match tone {
+        Tone::Dim => surface.mix(theme.text, 0.14),
+        Tone::Wall => surface.mix(theme.text, 0.24),
+        Tone::Soft => surface.mix(theme.text, 0.42),
+        Tone::Body => surface.mix(theme.text, 0.6),
+        Tone::Bright => theme.text,
+        Tone::Amber => GAME_AMBER,
+    };
+    let (x0, y0) = (board.left as f32, board.top as f32);
+    game.shapes(shapes);
+    for shape in shapes.iter() {
+        match *shape {
+            Shape::Rect { x, y, w, h, radius, tone: of } => buffer.fill_round_rect_at(x0 + x * cell, y0 + y * cell, w * cell, h * cell, radius * cell, tone(of)),
+            Shape::Ring { x, y, r, thick, tone: of } => {
+                let (size, r) = ((r * cell * 2.0).round() as i32, r * cell);
+                buffer.stroke_round_rect_alpha((x0 + x * cell - r).round() as i32, (y0 + y * cell - r).round() as i32, size, size, size as f32 / 2.0, thick * cell, tone(of), 255);
+            }
+            Shape::Tri { points, tone: of } => {
+                let points = points.map(|(x, y)| (x0 + x * cell, y0 + y * cell));
+                buffer.fill_polygon_alpha(&points, tone(of), 255);
+            }
+        }
+    }
+    // Everything around the board goes back to what it was, and the board keeps what was drawn.
+    let drawn = buffer.save_area(board);
+    buffer.mix_back_area(around, &saved, 0.0);
+    buffer.mix_back_area(board, &drawn, 0.0);
+
+    // A game that's stopped steps back, and says so over itself.
+    let said = match game.phase() {
+        Phase::Paused => Some(("Paused", String::new())),
+        Phase::Over => Some(("Game over", if new_best { format!("{} \u{00B7} your best yet", game.score()) } else { format!("Score {}", game.score()) })),
+        _ => None,
+    };
+    if let Some((title, detail)) = said {
+        buffer.fill_round_rect_alpha(board.left, board.top, board_w, board_h, radius, surface, 170);
+        let middle = (board.top + board.bottom) / 2;
+        let title_at = RECT { top: middle - px(24), bottom: middle + px(2), ..board };
+        text::draw(buffer, title, &fonts.heading, theme.text, title_at, Align::Center);
+        if !detail.is_empty() {
+            let detail_at = RECT { top: middle + px(4), bottom: middle + px(26), ..board };
+            text::draw(buffer, &detail, &fonts.small, if new_best { GAME_AMBER } else { theme.secondary }, detail_at, Align::Center);
+        }
+    }
+
+    // Under the board: how to play, until it's being played, and then what else the keys do.
+    let under = RECT { left: board.left + px(2), top: board.bottom + gap, right: board.right - px(2), bottom: board.bottom + gap + line };
+    let (words, keys) = match game.phase() {
+        Phase::Ready => (game.kind().how(), ""),
+        Phase::Playing => ("", "P pauses  \u{00B7}  R starts again"),
+        Phase::Paused => ("", "Enter or P carries on  \u{00B7}  R starts again"),
+        Phase::Over => ("", "Enter or R plays again"),
+    };
+    text::draw(buffer, words, &fonts.small, theme.secondary, under, Align::Left);
+    text::draw(buffer, keys, &fonts.small, theme.tertiary, under, if words.is_empty() { Align::Left } else { Align::Right });
 }
 
 /// A colour picked from the screen: a large swatch with its hex on it, and the other ways to write
@@ -2688,9 +3075,8 @@ fn draw_answer_card(buffer: &mut Backbuffer, paint: &Paint, card: &AnswerCard, r
     }
 }
 
-/// Where the rows running on under the footer fade out: fully there at the end of the rows that
-/// can be chosen, and gone by the launcher's bottom edge, so the row past the end shows faintly
-/// between the footer's pills.
+/// Where the rows running on towards the footer fade out: fully there at the end of the rows that
+/// can be chosen, and gone as the footer begins, so nothing half-seen sits behind its pills.
 struct FooterFade {
     from: i32,
     to: i32,
@@ -2698,9 +3084,8 @@ struct FooterFade {
 
 impl FooterFade {
     /// `from` is the bottom of the last row that can be chosen. Section titles are shorter than rows, so
-    /// that isn't always a whole number of rows down.
-    fn new(from: i32, height: i32, more_below: bool) -> Option<FooterFade> {
-        let to = height;
+    /// that isn't always a whole number of rows down. `to` is where the list has gone.
+    fn new(from: i32, to: i32, more_below: bool) -> Option<FooterFade> {
         (more_below && to > from).then_some(FooterFade { from, to })
     }
 }
@@ -2895,6 +3280,8 @@ struct FooterState<'a> {
     hints: &'a [(&'static str, &'static str)],
     status: &'a str,
     is_status: bool,
+    /// The words are a count of results or the part of the search being shown, set lighter.
+    is_note: bool,
     vim: Option<VimMode>,
     logo: Option<&'a [u8]>,
     hovered: Option<&'static str>,
@@ -2902,6 +3289,66 @@ struct FooterState<'a> {
     orbit_open: bool,
     /// Ctrl+K's actions are open, so its key stays lit.
     actions_open: bool,
+}
+
+/// What the footer's left says when nothing has just happened. Away from the home search it's
+/// where you are. There, it's how many results the search found, and with nothing typed nothing
+/// at all: the ring alone is enough.
+fn footer_note<'a>(scope: &'a Scope, query: &str, rows: &[Row]) -> std::borrow::Cow<'a, str> {
+    if *scope != Scope::Root {
+        return scope.label().into();
+    }
+    let typed = query.trim();
+    if typed == "?" {
+        return "Help".into();
+    }
+    match (typed.is_empty(), rows.iter().filter(|row| row.primary.is_some()).count()) {
+        (true, _) | (_, 0) => "".into(),
+        (_, 1) => "1 result".into(),
+        // A search stops looking once it has this many, so there may be more.
+        (_, found) if found >= crate::app::ROW_LIMIT => format!("{}+ results", crate::app::ROW_LIMIT).into(),
+        (_, found) => format!("{found} results").into(),
+    }
+}
+
+/// The rest of a name, offered after what's typed, with the key that takes it at the far right.
+/// It's as faint as the words an empty box shows, since neither has been typed.
+fn draw_ghost(buffer: &mut Backbuffer, paint: &Paint, rest: &str, band: RECT, x: i32) {
+    let (theme, fonts, dpi) = (paint.theme, paint.fonts, paint.dpi);
+    let cap = caps_width("Tab", fonts, dpi);
+    let clip = RECT { right: band.right - cap - scale(12, dpi), ..band };
+    if x >= clip.right {
+        return;
+    }
+    text::draw_clipped(buffer, rest, &fonts.query, theme.tertiary, x, RECT { left: x, ..clip });
+    draw_caps(buffer, "Tab", band.right - cap, (band.top + band.bottom) / 2, fonts, paint.keycap, paint.cap_rim, theme.secondary, dpi);
+}
+
+/// The tabs under the search box: plain words, and the one in use on the soft fill a chosen row
+/// has. Each is a button. With a menu open over them they're only drawn.
+fn draw_tabs(buffer: &mut Backbuffer, paint: &Paint, active: RootTab, pointer: Option<(Option<&'static str>, Option<&'static str>)>, buttons: &mut Vec<(RECT, &'static str)>) {
+    let (theme, fonts, dpi) = (paint.theme, paint.fonts, paint.dpi);
+    let (height, pad, gap) = (scale(TAB_DIP, dpi), scale(10, dpi), scale(2, dpi));
+    let top = scale(INPUT_HEIGHT, dpi) + (scale(TABS_HEIGHT, dpi) - height) / 2;
+    let mut x = scale(ROW_INSET, dpi);
+    for tab in RootTab::ALL {
+        let name = tab.button();
+        let in_use = tab == active;
+        // Measured in the heavier face, so a tab is as wide in use as not, and none of them move.
+        let width = text::width(tab.label(), &fonts.hint_strong) + pad * 2;
+        let area = RECT { left: x, top, right: x + width, bottom: top + height };
+        let (hovered, pressed) = pointer.map_or((false, false), |(hovered, pressed)| (hovered == Some(name), pressed == Some(name)));
+        if in_use || hovered {
+            let fill = if hovered && pressed { paint.pressed } else if in_use { paint.selection } else { paint.hover };
+            buffer.fill_round_rect_alpha(x, top, width, height, scale(TILE_RADIUS, dpi) as f32, fill.0, fill.1);
+        }
+        let ink = if in_use { theme.text } else if hovered { paint.lit_soft } else { theme.secondary };
+        text::draw(buffer, tab.label(), if in_use { &fonts.hint_strong } else { &fonts.hint }, ink, area, Align::Center);
+        if pointer.is_some() {
+            buttons.push((area, name));
+        }
+        x += width + gap;
+    }
 }
 
 fn draw_pill(buffer: &mut Backbuffer, paint: &Paint, area: RECT) {
@@ -2965,13 +3412,17 @@ fn draw_footer(buffer: &mut Backbuffer, paint: &Paint, state: FooterState, width
         x = area.right;
     }
 
-    // On the left, Orbit itself. Clicking it opens Orbit's menu.
+    // On the left, Orbit's ring, which opens Orbit's menu, and beside it whatever there is to say:
+    // how many results, where you are, or what just happened. With nothing to say it's the ring
+    // alone, in a round button.
     let logo_size = scale(LOGO_DIP, dpi);
     let room_right = right_pill_left - scale(8, dpi);
     let mut left = inset;
-    let label_face = &fonts.hint_strong;
+    let label_face = if state.is_note { &fonts.hint } else { &fonts.hint_strong };
     let label_width = text::width(state.status, label_face);
-    let inner = scale(11, dpi) + logo_size + scale(8, dpi) + label_width + scale(14, dpi);
+    // The ring sits in the pill's round end, the same distance from its left as from its top.
+    let logo_pad = (pill_height - logo_size) / 2;
+    let inner = if state.status.is_empty() { pill_height } else { logo_pad + logo_size + scale(7, dpi) + label_width + scale(13, dpi) };
     let vim_width = state.vim.map_or(0, |_| text::width("NORMAL", &fonts.keycap) + scale(18, dpi) + scale(6, dpi));
     let pill_right = (left + inner).min(room_right - vim_width);
     let area = RECT { left, top: pill_top, right: pill_right, bottom: pill_bottom };
@@ -2983,11 +3434,13 @@ fn draw_footer(buffer: &mut Backbuffer, paint: &Paint, state: FooterState, width
         buffer.fill_round_rect_alpha(left + hover_gap, pill_top + hover_gap, pill_right - left - hover_gap * 2, inner_height, inner_height as f32 / 2.0, fill.0, fill.1);
     }
     if let Some(logo) = state.logo {
-        buffer.blit_premultiplied(left + scale(11, dpi), middle - logo_size / 2, logo_size, logo);
+        buffer.blit_premultiplied(left + logo_pad, middle - logo_size / 2, logo_size, logo);
     }
-    let text_left = left + scale(11, dpi) + logo_size + scale(8, dpi);
+    let text_left = left + logo_pad + logo_size + scale(7, dpi);
     let ink = if state.is_status { theme.accent } else if hovered { theme.text } else { theme.secondary };
-    text::draw(buffer, state.status, label_face, ink, RECT { left: text_left, top: pill_top, right: pill_right - scale(12, dpi), bottom: pill_bottom }, Align::Left);
+    if !state.status.is_empty() {
+        text::draw(buffer, state.status, label_face, ink, RECT { left: text_left, top: pill_top, right: pill_right - scale(11, dpi), bottom: pill_bottom }, Align::Left);
+    }
     buttons.push((area, BUTTON_ORBIT_MENU));
     left = pill_right + scale(6, dpi);
 
@@ -3014,9 +3467,82 @@ pub const CHANGE_PICKER_TITLE: &str = "Change what's typed";
 /// How big an app's icon is in a menu.
 pub const POPOVER_ICON_DIP: i32 = 20;
 
-/// The small menu that Ctrl+K and the Orbit pill open, floating over the list.
+/// The room between one key and the next when a row's keys are written as words.
+const KEY_WORD_GAP_DIP: i32 = 5;
+
+fn key_word_width(key: &str, fonts: &Fonts, dpi: u32) -> i32 {
+    if key == HYPER {
+        return scale(10, dpi);
+    }
+    let (label, is_icon) = keycap_text(key);
+    text::width(label, if is_icon { &fonts.icon_keycap } else { &fonts.hint })
+}
+
+/// How wide a row's keys are, written as words.
+fn key_words_width(keys: &str, fonts: &Fonts, dpi: u32) -> i32 {
+    let gap = scale(KEY_WORD_GAP_DIP, dpi);
+    keys.split('+').map(|key| key_word_width(key, fonts, dpi) + gap).sum::<i32>() - gap
+}
+
+/// A row's keys as quiet words, such as Ctrl Shift E, for the rows of a menu that aren't selected.
+/// A cap for every key of every row made a wall of boxes down the menu's side.
 #[allow(clippy::too_many_arguments)]
-fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usize, of: &str, field: &Field, caret_on: bool, view: &crate::view::View, icons: &crate::icons::IconCache, spots: &mut Spots, highlight: Option<RECT>, hover: Option<usize>) {
+fn draw_key_words(buffer: &mut Backbuffer, keys: &str, x: i32, top: i32, height: i32, fonts: &Fonts, ink: Rgb, dpi: u32) {
+    let gap = scale(KEY_WORD_GAP_DIP, dpi);
+    let mut at = x;
+    for key in keys.split('+') {
+        let width = key_word_width(key, fonts, dpi);
+        if key == HYPER {
+            let size = scale(KEYCAP_DIP, dpi);
+            draw_bolt(buffer, at + (width - size) / 2, top + (height - size) / 2, size, ink);
+        } else {
+            let (label, is_icon) = keycap_text(key);
+            // A little room either side, so a width that rounds down never clips a letter.
+            let slack = scale(3, dpi);
+            let rect = RECT { left: at - slack, top, right: at + width + slack, bottom: top + height };
+            text::draw(buffer, label, if is_icon { &fonts.icon_keycap } else { &fonts.hint }, ink, rect, Align::Center);
+        }
+        at += width + gap;
+    }
+}
+
+/// What a menu is about, small, at the start of its top line: an app's own icon, a website's, a
+/// file's or a copied picture's, scaled down from the one in its row, or a command's symbol.
+/// Says whether anything was drawn.
+fn draw_head_icon(buffer: &mut Backbuffer, paint: &Paint, icon: RowIcon, icons: &crate::icons::IconCache, x: i32, y: i32, size: i32) -> bool {
+    let dpi = paint.dpi;
+    let row_size = scale(ICON_DIP, dpi);
+    // The picture its row shows, and the symbol that stands in for one that isn't there.
+    let (picture, symbol) = match icon {
+        RowIcon::App(hash) => (Some((hash, row_size)), None),
+        RowIcon::Favicon(key) => (Some((crate::favicon::row_hash(key), row_size)), Some(GLYPH_LINK)),
+        RowIcon::File(hash, glyph) => (Some((hash, row_size)), Some(glyph)),
+        RowIcon::Image(clip) => (Some((thumb_hash(clip), scale(THUMB_DIP, dpi))), Some('\u{EB9F}')),
+        RowIcon::Glyph(glyph) | RowIcon::Tinted(glyph, _) => (None, Some(glyph)),
+        RowIcon::Emoji(_) => (None, None),
+    };
+    if let Some(pixels) = picture.and_then(|(hash, from)| icons.peek(hash, from as usize).map(|pixels| crate::gfx::downscale_premultiplied(pixels, from as usize, size as usize))) {
+        if pixels.len() == (size * size * 4) as usize {
+            buffer.blit_premultiplied(x, y, size, &pixels);
+            return true;
+        }
+    }
+    let Some(glyph) = symbol else { return false };
+    let colours = match icon {
+        RowIcon::Tinted(_, tone) => crate::rows::tone_colors(tone),
+        _ => tile_colors(glyph),
+    };
+    draw_symbol_small(buffer, paint, glyph, colours, matches!(icon, RowIcon::Tinted(..)), RECT { left: x, top: y, right: x + size, bottom: y + size });
+    true
+}
+
+/// The small menu that Ctrl+K and the Orbit pill open, floating over the list. Along its top is
+/// what it's about, with that row's icon, and what's typed to narrow it down follows it there, so
+/// it has no box of its own to type in. Its rows are in groups with a line between them, and only
+/// the selected row shows its keys as caps: the rest have theirs as quiet words. A drop-down has
+/// its own box at the top instead, by the button it hangs from.
+#[allow(clippy::too_many_arguments)]
+fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usize, of: &str, about: Option<RowIcon>, field: &Field, caret_on: bool, view: &crate::view::View, icons: &crate::icons::IconCache, spots: &mut Spots, highlight: Option<RECT>, hover: Option<usize>) {
     let (theme, fonts, dpi, hc) = (paint.theme, paint.fonts, paint.dpi, paint.hc);
     let RECT { left, top, right, bottom } = at.rect;
     let (w, h) = (right - left, bottom - top);
@@ -3034,17 +3560,65 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
     buffer.fill_round_rect(left, top, w, h, radius, surface);
     buffer.stroke_round_rect_alpha(left, top, w, h, radius, paint.thin as f32, rim.0, rim.1);
 
-    // What the menu is about, unless a drop-down's button says so already.
     let inner = scale(14, dpi);
-    if at.titled {
-        let title_rect = RECT { left: left + inner, top: top + scale(POPOVER_PAD, dpi), right: right - inner, bottom: top + scale(POPOVER_PAD + POPOVER_TITLE, dpi) };
-        text::draw(buffer, of, &fonts.section, theme.tertiary, title_rect, Align::Left);
-    }
-
     let row_x = left + scale(POPOVER_ROW_INSET, dpi);
     let row_width = w - scale(POPOVER_ROW_INSET * 2, dpi);
     let row_radius = scale(POPOVER_ROW_RADIUS, dpi) as f32;
     let glyph_size = scale(20, dpi);
+    // A hairline across the menu, set in a little from the ends of its rows.
+    let rule_inset = scale(4, dpi);
+    let rule = |buffer: &mut Backbuffer, y: i32| buffer.fill_rect_alpha(row_x + rule_inset, y, row_width - rule_inset * 2, paint.thin, paint.divider.0, paint.divider.1);
+
+    if at.titled {
+        let head = RECT { left: left + inner, top: at.search_top, right: right - inner, bottom: at.search_bottom };
+        let head_height = head.bottom - head.top;
+        let mut x = head.left;
+        if let Some(icon) = about {
+            let size = scale(POPOVER_HEAD_ICON, dpi);
+            if draw_head_icon(buffer, paint, icon, icons, x, head.top + (head_height - size) / 2, size) {
+                x += size + scale(9, dpi);
+            }
+        }
+        let room = head.right - x;
+        let name_width = text::width(of, &fonts.menu_head) + scale(2, dpi);
+        if field.text.is_empty() {
+            // Nothing typed yet: the name, and across from it, that typing narrows the menu down.
+            let hint = match of {
+                APP_PICKER_TITLE => "Type to find an app",
+                _ => "Type to filter",
+            };
+            let fits = name_width + scale(16, dpi) + text::width(hint, &fonts.hint) <= room;
+            let name_right = if fits { x + name_width } else { head.right };
+            text::draw(buffer, of, &fonts.menu_head, theme.text, RECT { left: x, right: name_right, ..head }, Align::Left);
+            if fits {
+                text::draw(buffer, hint, &fonts.hint, theme.tertiary, head, Align::Right);
+            }
+        } else {
+            // What's typed follows the name, which steps back for it, with a short line between.
+            let name_right = x + name_width.min(room * 45 / 100);
+            text::draw(buffer, of, &fonts.menu_head, theme.secondary, RECT { left: x, right: name_right, ..head }, Align::Left);
+            let (bar, bar_x) = (scale(14, dpi), name_right + scale(8, dpi));
+            let bar_ink = if hc { (theme.text, 255) } else { (theme.overlay, 44) };
+            buffer.fill_rect_alpha(bar_x, head.top + (head_height - bar) / 2, paint.thin, bar, bar_ink.0, bar_ink.1);
+            let clip = RECT { left: bar_x + paint.thin + scale(9, dpi), ..head };
+            let shift = draw_field(buffer, paint, field, "", clip, &fonts.small, 13, caret_on, None, spots.shift(SpotOf::MenuSearch));
+            spots.add(SpotOf::MenuSearch, RECT { left, top: at.search_top, right, bottom: at.search_bottom }, clip, &field.text, SpotFace::Small, false, shift);
+        }
+        rule(buffer, at.search_bottom);
+    } else {
+        // A drop-down's box, with a line between it and the rows.
+        buffer.fill_rect_alpha(left, at.search_bottom - paint.thin, w, paint.thin, paint.divider.0, paint.divider.1);
+        let clip = RECT { left: left + inner, top: at.search_top, right: right - inner, bottom: at.search_bottom };
+        let placeholder = match of {
+            APP_PICKER_TITLE => "Search apps…",
+            CHANGE_PICKER_TITLE => "Search changes…",
+            FILTER_MENU_TITLE => "Search filters…",
+            _ => "Search actions…",
+        };
+        let shift = draw_field(buffer, paint, field, placeholder, clip, &fonts.small, 13, caret_on, None, spots.shift(SpotOf::MenuSearch));
+        spots.add(SpotOf::MenuSearch, RECT { left, top: at.search_top, right, bottom: at.search_bottom }, clip, &field.text, SpotFace::Small, false, shift);
+    }
+
     if let Some(rect) = hover.filter(|&index| index != view.selected).and_then(|index| popover_row(at, view, index, shown, dpi)) {
         draw_hover(buffer, paint, rect, row_radius);
     }
@@ -3064,7 +3638,11 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
     }
     for (slot, index) in (view.scroll..view.rows.len()).take(shown).enumerate() {
         let row = &view.rows[index];
-        let y = at.list_top + slot as i32 * at.row_height;
+        let Some(y) = at.row_top(&view.rows, view.scroll, index, shown) else { continue };
+        // A line where one group of entries ends and the next begins.
+        if slot > 0 && row.group != view.rows[index - 1].group {
+            rule(buffer, y - (at.gap + paint.thin) / 2);
+        }
         let selected = index == view.selected;
         // As in the list: the row under the pointer steps forward as the selected one does.
         let lit = selected || (!hc && hover == Some(index));
@@ -3095,10 +3673,17 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
         let text_x = glyph_x + glyph_size + scale(8, dpi);
         let mut text_right = row_x + row_width - scale(8, dpi);
         if let Some(keys) = &row.keys {
-            let width = caps_width(keys, fonts, dpi);
-            let fill = if selected { paint.keycap_on_selection } else { paint.keycap };
-            draw_caps(buffer, keys, text_right - width, y + at.row_height / 2, fonts, fill, paint.cap_rim, theme.secondary, dpi);
-            text_right -= width + scale(8, dpi);
+            if selected {
+                let width = caps_width(keys, fonts, dpi);
+                draw_caps(buffer, keys, text_right - width, y + at.row_height / 2, fonts, paint.keycap_on_selection, paint.cap_rim, theme.secondary, dpi);
+                text_right -= width + scale(8, dpi);
+            } else {
+                // Where the letters on the caps would end, so the column stays straight.
+                let width = key_words_width(keys, fonts, dpi);
+                let end = text_right - scale(4, dpi);
+                draw_key_words(buffer, keys, end - width, y, at.row_height, fonts, theme.tertiary, dpi);
+                text_right = end - width - scale(10, dpi);
+            }
         }
         let title_width = text::width(&row.title, &fonts.small);
         let title_right = (text_x + title_width + scale(1, dpi)).min(text_right);
@@ -3109,25 +3694,11 @@ fn draw_popover(buffer: &mut Backbuffer, paint: &Paint, at: Popover, shown: usiz
         }
     }
     if view.rows.len() > shown {
-        let track = at.row_height * shown as i32;
+        let track = bottom - scale(POPOVER_PAD, dpi) - at.list_top;
         let thumb = (track as i64 * shown as i64 / view.rows.len() as i64).max(scale(14, dpi) as i64) as i32;
         let thumb_y = at.list_top + ((track - thumb) as i64 * view.scroll as i64 / (view.rows.len() - shown) as i64) as i32;
-        buffer.fill_round_rect_alpha(right - scale(5, dpi), thumb_y, scale(3, dpi), thumb, scale(2, dpi) as f32, paint.pressed.0, paint.pressed.1);
+        buffer.fill_round_rect_alpha(right - scale(4, dpi), thumb_y, scale(3, dpi), thumb, scale(2, dpi) as f32, paint.pressed.0, paint.pressed.1);
     }
-
-    // The box that narrows it down: along the bottom, or a drop-down's at the top, with a line
-    // between it and the rows.
-    let line = if at.search_bottom < bottom { at.search_bottom - paint.thin } else { at.search_top };
-    buffer.fill_rect_alpha(left, line, w, paint.thin, paint.divider.0, paint.divider.1);
-    let clip = RECT { left: left + inner, top: at.search_top, right: right - inner, bottom: at.search_bottom };
-    let placeholder = match of {
-        APP_PICKER_TITLE => "Search apps…",
-        CHANGE_PICKER_TITLE => "Search changes…",
-        FILTER_MENU_TITLE => "Search filters…",
-        _ => "Search actions…",
-    };
-    let shift = draw_field(buffer, paint, field, placeholder, clip, &fonts.small, 13, caret_on, None, spots.shift(SpotOf::MenuSearch));
-    spots.add(SpotOf::MenuSearch, RECT { left, top: at.search_top, right, bottom: at.search_bottom }, clip, &field.text, SpotFace::Small, false, shift);
 }
 
 /// The logo in the footer, at this DPI.
@@ -3172,7 +3743,7 @@ mod tests {
 
     #[test]
     fn a_menu_on_its_way_in_keeps_its_parts_together() {
-        let at = popover_layout(720, 520, 96, MenuSide::Right, 5);
+        let at = popover_layout(720, 520, 96, MenuSide::Right, 5, 1);
         let moved = at.shifted(7);
         assert_eq!(moved.rect.top - at.rect.top, 7);
         assert_eq!(moved.rect.bottom - at.rect.bottom, 7);
@@ -3182,6 +3753,15 @@ mod tests {
 
     fn plain(n: usize) -> Vec<Row> {
         (0..n).map(|i| Row::info(format!("{i}"), "", ' ')).collect()
+    }
+
+    /// A menu's entries in groups of these sizes, one after another.
+    fn grouped(sizes: &[usize]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (group, &size) in sizes.iter().enumerate() {
+            rows.extend((0..size).map(|i| Row { group: group as u8, ..Row::info(format!("{group}.{i}"), "", ' ') }));
+        }
+        rows
     }
 
     #[test]
@@ -3230,7 +3810,7 @@ mod tests {
         let at = |index: usize| moving.iter().find(|row| row.0 == index).copied();
         assert_eq!(at(2), Some((2, top - ROW_HEIGHT / 2, ROW_HEIGHT)), "the old top row, on its way out");
         assert_eq!(at(4), Some((4, top + shift, ROW_HEIGHT)), "the new one, that far below its place");
-        assert!(moving[0].1 + moving[0].2 > LIST_FADE_FROM, "and nothing that's wholly gone under the search box");
+        assert!(moving[0].1 + moving[0].2 > list_fade_from(), "and nothing that's wholly gone under the search box");
         assert!(moving.windows(2).all(|pair| pair[0].1 + pair[0].2 == pair[1].1), "with no gaps between rows");
         assert!(moving.iter().all(|row| row.1 + row.2 <= bottom));
         // Scrolled back up: the list is above its place, and what has wholly gone isn't drawn.
@@ -3258,8 +3838,8 @@ mod tests {
     #[test]
     fn nothing_at_rest_is_in_the_fade_under_the_search_box() {
         // The first section's title is the highest thing a list at rest draws.
-        assert_eq!(LIST_FADE_TO, INPUT_HEIGHT + PADDING - FIRST_HEADER_LIFT);
-        assert!(LIST_FADE_FROM < LIST_FADE_TO);
+        assert_eq!(list_fade_to(), INPUT_HEIGHT + PADDING - FIRST_HEADER_LIFT);
+        assert!(list_fade_from() < list_fade_to());
     }
 
     #[test]
@@ -3306,21 +3886,56 @@ mod tests {
                 for count in 0..14 {
                     let rows = plain(count);
                     let height = launcher_height(dpi, &Scope::Root, &rows, false, true, visible);
-                    let shown = popover_rows_for(height, dpi);
-                    assert!(popover_needs_height(shown, dpi, MenuSide::Right) <= height, "{dpi} dpi, {visible} rows, {count} results");
+                    for menu in [plain(1), plain(30), grouped(&[1, 1, 1]), grouped(&[4, 3, 1]), grouped(&[4, 5, 2])] {
+                        for side in [MenuSide::Right, MenuSide::Left, MenuSide::Drop] {
+                            let (shown, gaps) = popover_fit(&menu, height, dpi, side);
+                            assert!(shown >= 1 && shown <= menu.len());
+                            assert!(popover_needs_height(shown, gaps, dpi, side) <= height, "{dpi} dpi, {visible} rows, {count} results, {} entries", menu.len());
+                        }
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn a_menu_takes_about_seven_tenths_of_the_room() {
-        let height = window_size(96, 8).1;
-        let room = height - INPUT_HEIGHT - FOOTER_HEIGHT;
-        let shown = popover_rows_for(height, 96);
-        let taken = popover_needs_height(shown, 96, MenuSide::Right) - INPUT_HEIGHT - FOOTER_HEIGHT - POPOVER_GAP;
-        assert!(taken * 10 <= room * 8 && taken * 10 >= room * 6, "{taken} of {room}");
-        assert_eq!(popover_rows_for(window_size(96, 12).1, 96), POPOVER_MAX_ROWS, "a tall launcher shows the most");
+    fn a_menu_shows_all_of_a_rows_actions_where_they_fit() {
+        // An app's eight actions, in their three groups, in the launcher at its usual nine rows.
+        let height = window_size(96, 9).1;
+        assert_eq!(popover_fit(&grouped(&[4, 3, 1]), height, 96, MenuSide::Right), (8, 2));
+        // A favourite that's running has eleven, which scroll.
+        let long = grouped(&[4, 5, 2]);
+        let (shown, gaps) = popover_fit(&long, height, 96, MenuSide::Right);
+        assert!((8..long.len()).contains(&shown), "{shown}");
+        assert!(popover_needs_height(shown, gaps, 96, MenuSide::Right) <= height);
+        assert_eq!(popover_fit(&plain(40), window_size(96, 12).1, 96, MenuSide::Right).0, POPOVER_MAX_ROWS, "a tall launcher shows the most");
+        assert_eq!(popover_fit(&plain(2), window_size(96, 3).1, 96, MenuSide::Right), (2, 0), "a short menu is as tall as its rows");
+        assert_eq!(popover_fit(&[], height, 96, MenuSide::Right), (1, 0), "an empty one has room to say so");
+    }
+
+    #[test]
+    fn a_line_between_groups_moves_the_rows_under_it_down() {
+        let (width, height) = window_size(96, 9);
+        let rows = grouped(&[2, 2, 1]);
+        let (shown, gaps) = popover_fit(&rows, height, 96, MenuSide::Right);
+        assert_eq!((shown, gaps), (5, 2));
+        let at = popover_layout(width, height, 96, MenuSide::Right, shown, gaps);
+        let x = at.rect.left + 20;
+        assert_eq!(at.row_at(x, at.list_top + POPOVER_ROW * 2 - 1, &rows, 0, shown), Some(1));
+        assert_eq!(at.row_at(x, at.list_top + POPOVER_ROW * 2 + 1, &rows, 0, shown), None, "the line between groups isn't a row");
+        assert_eq!(at.row_at(x, at.list_top + POPOVER_ROW * 2 + POPOVER_GROUP_GAP, &rows, 0, shown), Some(2));
+        let last = at.row_top(&rows, 0, 4, shown).unwrap();
+        assert_eq!(last, at.list_top + POPOVER_ROW * 4 + POPOVER_GROUP_GAP * 2);
+        assert_eq!(last + POPOVER_ROW + POPOVER_PAD, at.rect.bottom, "the last row ends a margin above the menu's bottom");
+        // Scrolled, a row's place depends only on the lines showing above it.
+        assert_eq!(at.row_top(&rows, 2, 2, shown), Some(at.list_top));
+        assert_eq!(at.row_top(&rows, 2, 1, shown), None, "scrolled out of sight");
+        assert_eq!(group_breaks(&rows, 0, 4), 2);
+        assert_eq!(group_breaks(&rows, 1, 2), 1);
+        // However it's scrolled, there's room for the lines that show.
+        assert_eq!(most_breaks(&grouped(&[4, 5, 2]), 9), 2);
+        assert_eq!(most_breaks(&grouped(&[4, 5, 2]), 4), 1);
+        assert_eq!(most_breaks(&plain(6), 4), 0);
     }
 
     #[test]
@@ -3337,28 +3952,30 @@ mod tests {
     #[test]
     fn the_menu_sits_over_the_footer_on_the_side_it_belongs_to() {
         let (width, height) = window_size(96, 8);
-        let right = popover_layout(width, height, 96, MenuSide::Right, 6);
+        let right = popover_layout(width, height, 96, MenuSide::Right, 6, 0);
         assert_eq!(right.rect.right, width - ROW_INSET);
-        assert_eq!(right.rect.bottom, height - FOOTER_HEIGHT);
-        let left = popover_layout(width, height, 96, MenuSide::Left, 6);
+        assert_eq!(right.rect.bottom, height - FOOTER_HEIGHT - POPOVER_LIFT, "just above the footer");
+        let left = popover_layout(width, height, 96, MenuSide::Left, 6, 0);
         assert_eq!(left.rect.left, ROW_INSET);
-        assert!(popover_needs_height(POPOVER_MAX_ROWS, 96, MenuSide::Right) <= window_size(96, 9).1, "the longest menu fits a normal window");
-        let tall = popover_needs_height(8, 96, MenuSide::Right);
-        assert!(popover_layout(width, tall, 96, MenuSide::Right, 8).rect.top >= INPUT_HEIGHT, "and never reaches the search box");
+        assert!(right.titled && right.search_top > right.rect.top && right.list_top > right.search_bottom, "what it's about is along its top, over its rows");
+        let tall = popover_needs_height(8, 2, 96, MenuSide::Right);
+        assert!(popover_layout(width, tall, 96, MenuSide::Right, 8, 2).rect.top >= INPUT_HEIGHT, "and never reaches the search box");
     }
 
     #[test]
     fn the_menu_finds_rows_only_on_rows() {
         let (width, height) = window_size(96, 8);
-        let menu = popover_layout(width, height, 96, MenuSide::Right, 5);
+        let menu = popover_layout(width, height, 96, MenuSide::Right, 5, 0);
         let x = menu.rect.left + 5;
-        assert_eq!(menu.row_at(x, menu.list_top, 5, 0, 5), Some(0));
-        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW, 5, 0, 5), Some(1));
-        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW, 20, 7, 5), Some(8), "scrolled");
-        assert_eq!(menu.row_at(x, menu.list_top - 1, 5, 0, 5), None, "the title");
-        assert_eq!(menu.row_at(x, menu.search_top, 5, 0, 5), None, "the search box");
-        assert_eq!(menu.row_at(menu.rect.left - 1, menu.list_top, 5, 0, 5), None, "outside it");
-        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW * 2, 2, 0, 5), None, "past the last row");
+        let (five, twenty, two) = (plain(5), plain(20), plain(2));
+        assert_eq!(menu.row_at(x, menu.list_top, &five, 0, 5), Some(0));
+        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW, &five, 0, 5), Some(1));
+        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW, &twenty, 7, 5), Some(8), "scrolled");
+        assert_eq!(menu.row_at(x, menu.list_top - 1, &five, 0, 5), None, "the line under what it's about");
+        assert_eq!(menu.row_at(x, menu.search_top, &five, 0, 5), None, "what it's about");
+        assert_eq!(menu.row_at(menu.rect.left - 1, menu.list_top, &five, 0, 5), None, "outside it");
+        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW * 2, &two, 0, 5), None, "past the last row");
+        assert_eq!(menu.row_at(x, menu.list_top + POPOVER_ROW * 5, &twenty, 0, 5), None, "below the rows that show");
         assert!(menu.contains(x, menu.search_top));
         assert!(!menu.contains(menu.rect.right, menu.search_top));
     }
@@ -3367,8 +3984,10 @@ mod tests {
     fn a_drop_down_hangs_from_its_button_at_the_top_right() {
         for dpi in [96, 144] {
             let (width, height) = window_size(dpi, 8);
-            let shown = drop_rows_for(height, dpi);
-            let menu = popover_layout(width, height, dpi, MenuSide::Drop, shown);
+            let rows = plain(9);
+            let (shown, gaps) = popover_fit(&rows, height, dpi, MenuSide::Drop);
+            assert!(shown >= POPOVER_MIN_ROWS);
+            let menu = popover_layout(width, height, dpi, MenuSide::Drop, shown, gaps);
             let button_bottom = (scale(INPUT_HEIGHT, dpi) + scale(FILTER_BUTTON_DIP, dpi)) / 2;
             assert_eq!(menu.rect.right, width - scale(BAND_RIGHT_DIP, dpi), "lined up with the button's right edge");
             assert!(menu.rect.top > button_bottom && menu.rect.top - button_bottom <= scale(8, dpi), "just under the button");
@@ -3377,13 +3996,13 @@ mod tests {
             assert_eq!(menu.search_top, menu.rect.top, "its search box is at the top, by the button");
             assert!(menu.list_top >= menu.search_bottom);
             let x = menu.rect.left + 5;
-            assert_eq!(menu.row_at(x, menu.list_top, 9, 0, shown), Some(0));
-            assert_eq!(menu.row_at(x, menu.search_top + 2, 9, 0, shown), None, "the search box isn't a row");
-            assert_eq!(menu.row_at(x, menu.list_top + menu.row_height * shown as i32, 99, 0, shown), None, "below the last row");
+            assert_eq!(menu.row_at(x, menu.list_top, &rows, 0, shown), Some(0));
+            assert_eq!(menu.row_at(x, menu.search_top + 2, &rows, 0, shown), None, "the search box isn't a row");
+            assert_eq!(menu.row_at(x, menu.list_top + menu.row_height * shown as i32, &plain(99), 0, shown), None, "below the last row");
         }
         let (width, _) = window_size(96, 8);
-        let short = popover_needs_height(POPOVER_MIN_ROWS, 96, MenuSide::Drop);
-        assert!(popover_layout(width, short, 96, MenuSide::Drop, POPOVER_MIN_ROWS).rect.bottom <= short - FOOTER_HEIGHT);
+        let short = popover_needs_height(POPOVER_MIN_ROWS, 0, 96, MenuSide::Drop);
+        assert!(popover_layout(width, short, 96, MenuSide::Drop, POPOVER_MIN_ROWS, 0).rect.bottom <= short - FOOTER_HEIGHT);
     }
 
     #[test]
@@ -3417,6 +4036,43 @@ mod tests {
         assert_eq!(prefix("a🙂b", 3), "a🙂");
         assert_eq!(prefix("abc", 9), "abc");
         assert_eq!(prefix("abc", 0), "");
+    }
+
+    #[test]
+    fn the_tabs_take_their_room_from_under_the_search_box() {
+        let rows = plain(4);
+        let (plain_top, plain_height) = (row_layout(&rows, 0, 96, 8)[0].1, window_size(96, 8).1);
+        set_tabs_shown(true);
+        assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top + TABS_HEIGHT, "the list starts under them");
+        assert_eq!(window_size(96, 8).1, plain_height, "and the launcher is as tall as it was");
+        assert_eq!(rows_under_tabs(8), 7, "with a row fewer");
+        let (full, last) = (plain(20), |rows: i32| row_layout(&plain(20), 0, 96, rows as usize).last().map(|&(_, top, height)| top + height));
+        assert_eq!(last(rows_under_tabs(8)), { set_tabs_shown(false); let ends = last(8); set_tabs_shown(true); ends }, "which end where the rows always end");
+        assert_eq!(fitted_height(96, &full, 8), plain_height);
+        assert_eq!(row_at(plain_top + TABS_HEIGHT + 1, 96, &rows, 0, 7), Some(0), "a click finds a row where it's drawn");
+        assert_eq!(row_at(plain_top + 1, 96, &rows, 0, 7), None, "and none on the tabs");
+        // A section title has nothing to reach up into under the tabs, so it takes its own room.
+        let mut titled = plain(2);
+        titled.insert(0, Row::header("Suggestions"));
+        assert_eq!(row_layout(&titled, 0, 96, 8)[0], (0, INPUT_HEIGHT + TABS_HEIGHT + PADDING, FIRST_HEADER_UNDER_TABS));
+        set_tabs_shown(false);
+        assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top);
+    }
+
+    #[test]
+    fn the_footer_counts_what_a_search_found() {
+        let found = |n: usize| -> Vec<Row> { (0..n).map(|i| Row::op(format!("{i}"), "", ' ', Op::Back)).collect() };
+        assert_eq!(footer_note(&Scope::Root, "", &found(5)), "", "nothing typed: the ring alone");
+        assert_eq!(footer_note(&Scope::Root, "no", &found(1)), "1 result");
+        assert_eq!(footer_note(&Scope::Root, "no", &found(6)), "6 results");
+        assert_eq!(footer_note(&Scope::Root, "no", &found(crate::app::ROW_LIMIT)), "30+ results", "a search stops at thirty");
+        let mut titled = found(2);
+        titled.insert(0, Row::header("Files"));
+        titled.push(Row::info("only words", "", ' '));
+        assert_eq!(footer_note(&Scope::Root, "no", &titled), "2 results", "titles and rows that do nothing aren't results");
+        assert_eq!(footer_note(&Scope::Root, "zz", &[]), "");
+        assert_eq!(footer_note(&Scope::Root, "?", &found(3)), "Help");
+        assert_eq!(footer_note(&Scope::Clipboard, "x", &found(3)), "Clipboard history", "elsewhere it says where you are");
     }
 
     #[test]
@@ -3458,6 +4114,17 @@ mod accent_tests {
         for (palette, dark) in [(&PALE, true), (&PALE, false), (&BLUE, true), (&BLUE, false)] {
             let theme = with_accent(if dark { DARK } else { LIGHT }, dark, Some(palette));
             assert!(contrast(theme.accent, theme.on_accent) >= 4.5, "{theme:?}");
+        }
+    }
+
+    #[test]
+    fn selected_text_is_a_grey_block_that_reads() {
+        for (theme, block) in [(DARK, MARKED_ON_DARK), (LIGHT, MARKED_ON_LIGHT)] {
+            assert_eq!(text_selection(&theme), (block, MARKED_INK));
+            // Grey with nothing else in it: a tint shows, on a sheet of pure greys.
+            assert!(block.0 == block.1 && block.1 == block.2, "{block:?}");
+            assert!(contrast(block, MARKED_INK) >= 4.5, "the letters on {block:?}");
+            assert!(contrast(block, theme.background) >= 3.0, "{block:?} on the sheet");
         }
     }
 

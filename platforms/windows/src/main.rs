@@ -126,7 +126,7 @@ fn parse_args() -> Args {
             "--backdrop" => args.backdrop = iter.next().and_then(|t| ui::Backdrop::parse(&t.to_string_lossy())),
             // Draws one frame to a file and exits, without ever showing a window or taking focus.
             "--preview-frame" => {
-                args.preview = iter.next().map(|out| app::Preview { out: PathBuf::from(out), query: String::new(), actions: false, scope: None, select: 0, hover: None, motion: None, step: 0 });
+                args.preview = iter.next().map(|out| app::Preview { out: PathBuf::from(out), query: String::new(), actions: false, scope: None, select: 0, hover: None, motion: None, typed: None, marked: false, step: 0 });
             }
             // Draws a row as if the pointer were over it.
             "--preview-hover" => {
@@ -164,6 +164,19 @@ fn parse_args() -> Args {
             "--preview-actions" => {
                 if let Some(preview) = &mut args.preview {
                     preview.actions = true;
+                }
+            }
+            // Types this once everything asked for is open, such as into a menu's filter.
+            "--preview-type" => {
+                let text = iter.next().map(|t| t.to_string_lossy().into_owned());
+                if let Some(preview) = &mut args.preview {
+                    preview.typed = text;
+                }
+            }
+            // Draws what's typed as selected.
+            "--preview-marked" => {
+                if let Some(preview) = &mut args.preview {
+                    preview.marked = true;
                 }
             }
             // Developer previews of the forms. See `settings_preview.rs`.

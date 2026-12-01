@@ -6,8 +6,10 @@ A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, 
 
 ## What it does
 
-- **Launcher.** Fast ranked search over apps and commands, with a calculator that knows percentages ("90% of 429", "429 + 10%") and takes x for times ("18 x 23"), unit and currency conversion ("123 euro in pounds", "123 pound to kilo"), the weather ("weather London"), a speed test by Speedtest.net, and quick links. On Windows it forgives typing mistakes, keeps favourites at the top, and can open on favourites alone.
-- **Action menu.** Ctrl+K (Cmd+K on macOS) shows what you can do with the selected item. On Windows it's a small menu above the footer, and the list stays where it was behind it. A running app's menu has End task.
+- **Launcher.** Fast ranked search over apps and commands, with a calculator that knows percentages ("90% of 429", "429 + 10%") and takes x for times ("18 x 23"), unit and currency conversion ("123 euro in pounds", "123 pound to kilo"), the weather ("weather London"), a speed test by Speedtest.net, and quick links. On Windows it forgives typing mistakes, keeps favourites at the top, and can open on favourites alone. It shows the rest of the top result's name faintly as you type, and Tab or Right fills it in. Tabs under the search box (All, Apps, Commands, Links, Notes) narrow what's shown: they're off until you press Ctrl+T or turn them on in Settings.
+- **Action menu.** Ctrl+K (Cmd+K on macOS) shows what you can do with the selected item. On Windows it's a small menu above the footer, headed by what it acts on, with its actions in groups and the ones that remove things last. Type to narrow it. The list stays where it was behind it, dimmed. A running app's menu has End task.
+- **Command icons (Windows).** Choose how Orbit's own commands are drawn in Settings → General: One grey, Amber point (one part of each symbol in amber) or Solid, or one of the earlier styles.
+- **Games (Windows).** Type "snake", "orbit run" or "star drift" for a quick game in the launcher: Snake, a maze chase and a space shooter. Arrows or WASD to move, Space to fire, P to pause and R to start again. Orbit keeps your best score.
 - **Motion (Windows).** Use the mouse and the selection, menus, pages and height glide into place instead of jumping, and the list glides as you turn the wheel. Use the keys and everything happens at once, and the launcher always pops open and away instantly. None of it makes you wait: keys and clicks work from the first frame. Switch it off with Animations in Settings → General. It's off whenever Windows' own animation effects are. Settings moves the same way: hovers and outlines fade, switches slide, one page fades into the next and a long page scrolls smoothly, all at your screen's refresh rate.
 - **Window layouts (Windows).** Left, right, top and bottom half, maximise, almost maximise, centre, and move to the next display, for the window you opened Orbit over. Give any of them a hotkey to use it straight from the keyboard.
 - **System toggles (Windows).** Dark mode, mute, Bluetooth and Wi-Fi.
@@ -77,6 +79,8 @@ See [platforms/macos/README.md](platforms/macos/README.md) for the macOS details
 | Ctrl+K / Cmd+K | Action menu |
 | Ctrl+, | Orbit Settings, from the launcher (Windows). Settings save as you change them. |
 | Ctrl+F or / | Search Settings, from the Settings window (Windows). Enter goes to the setting. |
+| Tab or → | Fill in the rest of the name shown faintly after what you typed (Windows) |
+| Ctrl+T | Show or hide the tabs under the search box. Ctrl+Tab and Ctrl+1 to 5 move between them (Windows) |
 | Esc | Clear what's typed, then back, then close |
 
 On Windows, Ctrl+Backspace deletes a word in Orbit's search box and in every text box in Settings and its forms.

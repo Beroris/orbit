@@ -466,6 +466,8 @@ pub fn wrapped_height(text: &str, face: &Face, width: i32) -> i32 {
 pub struct EditLook {
     pub selection: Rgb,
     pub selection_alpha: u8,
+    /// The colour of the selected letters themselves.
+    pub selection_ink: Rgb,
     /// The caret's colour, when it's showing.
     pub caret: Option<Rgb>,
     pub caret_width: i32,
@@ -569,7 +571,12 @@ pub fn draw_editable(buffer: &mut Backbuffer, text: &str, face: &Face, ink: Rgb,
         }
     }
     if !units.is_empty() {
-        render(engine, buffer, &block, ink, ink, left, top, rect);
+        if start < end {
+            unsafe {
+                let _ = block.SetDrawingEffect(&engine.marker, DWRITE_TEXT_RANGE { startPosition: start as u32, length: (end - start) as u32 });
+            }
+        }
+        render(engine, buffer, &block, ink, look.selection_ink, left, top, rect);
     }
     if let (Some(color), true, true) = (look.caret, found, start == end) {
         let x = (left + caret_x).round() as i32;
@@ -590,6 +597,25 @@ pub fn draw_clipped(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, x: i
     let units = one_line(text);
     let Some(line) = layout(engine, &units, face, 100_000.0, (clip.bottom - clip.top).max(1) as f32) else { return };
     render(engine, buffer, &line, ink, ink, x as f32, clip.top as f32, clip);
+}
+
+/// The same, with the letters from `selected.0` to `selected.1`, in UTF-16 units as an edit control
+/// counts them, in `selected_ink`: selected text, over the block drawn under it.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clipped_selected(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, x: i32, clip: RECT, selected: (usize, usize), selected_ink: Rgb) {
+    let Some(engine) = engine() else { return };
+    if text.is_empty() {
+        return;
+    }
+    let units = one_line(text);
+    let Some(line) = layout(engine, &units, face, 100_000.0, (clip.bottom - clip.top).max(1) as f32) else { return };
+    let (start, end) = (selected.0.min(selected.1).min(units.len()), selected.0.max(selected.1).min(units.len()));
+    if start < end {
+        unsafe {
+            let _ = line.SetDrawingEffect(&engine.marker, DWRITE_TEXT_RANGE { startPosition: start as u32, length: (end - start) as u32 });
+        }
+    }
+    render(engine, buffer, &line, ink, selected_ink, x as f32, clip.top as f32, clip);
 }
 
 #[allow(clippy::too_many_arguments)]

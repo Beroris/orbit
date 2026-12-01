@@ -289,6 +289,7 @@ struct Controls {
     mac_text: HWND,
     mac_apps: HWND,
     favorites_only: HWND,
+    scope_tabs: HWND,
     glass: HWND,
     fit_results: HWND,
     animate: HWND,
@@ -2479,11 +2480,15 @@ const KEYBOARD: &[(&str, orbit_core::vim::KeyboardMode)] = &[
 ];
 const APPEARANCE: &[(&str, Appearance)] =
     &[("Match Windows", Appearance::System), ("Light", Appearance::Light), ("Dark", Appearance::Dark)];
+/// The three that fill their place first, then the first set of symbols, which are kept for now.
 const ICON_STYLES: &[(&str, IconStyle)] = &[
-    ("Plain", IconStyle::Plain),
-    ("Coloured", IconStyle::Coloured),
-    ("Grey tiles", IconStyle::GreyTiles),
-    ("Tinted tiles", IconStyle::TintedTiles),
+    ("One grey", IconStyle::Grey),
+    ("Amber point", IconStyle::Amber),
+    ("Solid", IconStyle::Solid),
+    ("Plain (legacy)", IconStyle::Plain),
+    ("Coloured (legacy)", IconStyle::Coloured),
+    ("Grey tiles (legacy)", IconStyle::GreyTiles),
+    ("Tinted tiles (legacy)", IconStyle::TintedTiles),
 ];
 
 /// The icon style the drop-down shows.
@@ -5181,6 +5186,19 @@ fn save_and_close(s: &mut State, hwnd: HWND) {
 
 /// Orbit's answer after settings change: whether they reached the disk, if it was asked to save,
 /// and what's true now.
+/// The launcher showed or hid its tabs with Ctrl+T, so the switch here follows, and saving
+/// something else from here doesn't put them back.
+pub fn tabs_changed(on: bool) {
+    let Some(hwnd) = CURRENT.with(|c| c.get()) else { return };
+    let Some(s) = state(hwnd) else { return };
+    s.base.launcher.scope_tabs = on;
+    s.last_saved.launcher.scope_tabs = on;
+    forms::set_checked(s.controls.scope_tabs, on);
+    unsafe {
+        let _ = InvalidateRect(Some(s.controls.scope_tabs), None, false);
+    }
+}
+
 pub fn applied(saved: Option<bool>, problems: &[String], active_hotkey: &str, hidden_items: &[String]) {
     let Some(hwnd) = CURRENT.with(|c| c.get()) else { return };
     let Some(s) = state(hwnd) else { return };
@@ -5536,6 +5554,7 @@ fn collect(state: &State) -> (Settings, Option<String>) {
     s.launcher.hotkey_toggles_app = is_checked(c.toggles_app);
     s.launcher.preserve_query = is_checked(c.preserve);
     s.launcher.favorites_only = is_checked(c.favorites_only);
+    s.launcher.scope_tabs = is_checked(c.scope_tabs);
     s.mac_feel.enabled = is_checked(c.mac_on);
     s.mac_feel.text_keys = is_checked(c.mac_text);
     s.mac_feel.app_keys = is_checked(c.mac_apps);
@@ -6476,9 +6495,12 @@ fn draw_small_tile(style: &Style, buffer: &mut Backbuffer, place: (i32, i32, i32
     {
         use orbit_core::settings::IconStyle;
         let (colours, dark) = (crate::rows::tile_colors(glyph), theme.background.0 < 128);
+        if crate::ui::draw_filling_symbol(buffer, theme, glyph, colours, false, false, (size as f32 * forms::FILLING_SHARE).round(), area) {
+            return;
+        }
         let (heavy, ink) = match crate::rows::icon_style() {
-            IconStyle::Plain => (false, theme.secondary),
-            IconStyle::Coloured => (false, crate::rows::coloured_symbol(colours, dark)),
+            IconStyle::Plain | IconStyle::Grey | IconStyle::Amber => (false, theme.secondary),
+            IconStyle::Coloured | IconStyle::Solid => (false, crate::rows::coloured_symbol(colours, dark)),
             IconStyle::GreyTiles => {
                 buffer.fill_round_rect(x, y, size, size, radius, fill);
                 (false, theme.text)
@@ -7626,6 +7648,9 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.line();
         let favorites_only = b.switch("Open on favourites only", settings.launcher.favorites_only, 0);
         b.line();
+        let scope_tabs = b.switch("Tabs under the search box", settings.launcher.scope_tabs, 0);
+        b.note("All, Apps, Commands, Links and Notes, to search one kind of thing. Ctrl+T in the launcher shows and hides them, and Ctrl+Tab moves along them.");
+        b.line();
         let copy_formatted = b.switch("Copy answers with formatting", settings.launcher.copy_formatted, 0);
         b.note("Enter copies \u{201C}\u{00A3}1,234.50\u{201D} or \u{201C}3.66 m\u{201D} instead of the bare number. Ctrl+Shift+Enter copies the other one.");
         b.line();
@@ -7998,6 +8023,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             mac_text,
             mac_apps,
             favorites_only,
+            scope_tabs,
             glass,
             fit_results,
             animate,
@@ -9365,11 +9391,14 @@ pub fn preview_selfcheck() -> Vec<String> {
                 SendMessageW(icons, CB_SETCURSEL, Some(WPARAM(at)), None);
                 SendMessageW(root, WM_COMMAND, Some(WPARAM((CBN_SELCHANGE as usize) << 16)), Some(LPARAM(icons.0 as isize)));
             };
-            choose(3);
+            let place_of = |style: IconStyle| ICON_STYLES.iter().position(|each| each.1 == style).unwrap_or(0);
+            choose(place_of(IconStyle::Amber));
+            check("choosing the amber point draws it at once", crate::rows::icon_style() == IconStyle::Amber, format!("{:?}", crate::rows::icon_style()));
+            choose(place_of(IconStyle::TintedTiles));
             check("choosing tinted tiles draws them at once", crate::rows::icon_style() == IconStyle::TintedTiles, format!("{:?}", crate::rows::icon_style()));
             check("and saves them", collect(s).0.icon_style == IconStyle::TintedTiles, format!("{:?}", collect(s).0.icon_style));
             // As Esc does after arrowing through the open list: the kept choice comes back.
-            SendMessageW(icons, CB_SETCURSEL, Some(WPARAM(1)), None);
+            SendMessageW(icons, CB_SETCURSEL, Some(WPARAM(place_of(IconStyle::Coloured))), None);
             SendMessageW(root, WM_COMMAND, Some(WPARAM((CBN_CLOSEUP as usize) << 16)), Some(LPARAM(icons.0 as isize)));
             check("closing the list draws what it shows", crate::rows::icon_style() == IconStyle::Coloured, format!("{:?}", crate::rows::icon_style()));
             choose(before);

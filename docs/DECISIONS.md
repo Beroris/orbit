@@ -621,3 +621,33 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Decision.** The indexer keeps a stamp for each app icon: a packaged app's install folder, which names its version, or the time and size of the program its shortcut points at. An icon is read again when its stamp changes, and every icon is read once a day for apps that update themselves behind an unchanged program. The launcher runs the indexer every six hours as well as on Start menu changes, and drops the icons it holds when an icon file changed.
 
 **Why.** An icon used to be read only when its file was missing, and an update keeps the app's id, so updated apps kept their old icons until "Rebuild App Index". The owner found 14 of 136 out of date. Reading every icon on every run takes about five times as long (1.7 s against 0.35 s), so stamps decide instead.
+
+## The launcher is quiet, and denser
+
+**Decision.** The search box is 58 px tall with no line under it, rows are 40 px, and nine of them show. The footer's left side shows the ring alone at home and how many results there are while searching, and its keys don't change as you type. The arrow keys stop at the first and last row instead of going round. Turning the wheel moves the list under the selection, never the selection along the list.
+
+**Why.** The owner liked the quiet look but found the rows too tall and wanted more of them, and asked for each of these by name.
+
+## Ctrl+K's menu says what it acts on
+
+**Decision.** The menu is 320 px wide and sits a little above the footer. Its first line names what it acts on and takes typing to narrow it, in place of a search box. Its actions come in groups (use it, keep it, take it away) with a hairline between, the ones that remove things last. Keys are written as quiet words and shown as keycaps only on the chosen row. The list behind dims to 40%, and the row the menu is about to 80%, so the menu is clearly in front.
+
+**Why.** The owner picked this from three mockups: the menu in place of the list, and a side panel, were the others.
+
+## Selected text is a grey block
+
+**Decision.** Selected text in the launcher is a solid block the height of the line with white letters, square at the ends, as in any Windows text box, but in a grey of Orbit's own: #646464 on dark, #6C6C6C on light. High contrast keeps Windows' colours.
+
+**Why.** It used to be the Windows accent at low strength with round corners. The owner's accent is a warm grey, so selected words looked like a label rather than a selection. Windows' own blue read as selected but didn't match the launcher; the owner asked for "grey but in that native feeling".
+
+## Three new command icon styles, beside the old ones
+
+**Decision.** Settings → General → Command icons offers One grey, Amber point and Solid, drawn by Orbit from a second set of drawings that fill the whole 24 px place. Plain, Coloured, Grey tiles and Tinted tiles stay, marked "(legacy)", and Plain is still the default. While a new style is on, the small symbols in menus and the footer use the new drawings too, in one colour. In Amber point about a dozen single-stroke symbols (arrows, plus, tick, play, folder and so on) have no part to pick out and stay grey.
+
+**Why.** The owner couldn't choose between the three and asked for all of them for now. Once one is chosen, the others can go.
+
+## Three small games
+
+**Decision.** Snake, Orbit Run (a maze chase where a big dot lets you chase the squares for six seconds) and Star Drift (a space shooter) open from the search like any command. Their rules live in `orbit-core`, apart from the drawing. Best scores are kept in settings.
+
+**Why.** The owner wanted something fun in the launcher that doesn't get in the way of work: they're found only by name.

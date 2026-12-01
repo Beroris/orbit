@@ -76,6 +76,9 @@ pub enum Builtin {
     ImportData,
     ManageExtensions,
     Weather,
+    Snake,
+    OrbitRun,
+    StarDrift,
 }
 
 impl Builtin {
@@ -104,6 +107,9 @@ impl Builtin {
                 | Builtin::ImportData
                 | Builtin::ManageExtensions
                 | Builtin::Weather
+                | Builtin::Snake
+                | Builtin::OrbitRun
+                | Builtin::StarDrift
         )
     }
 
@@ -176,6 +182,9 @@ impl Builtin {
         (Builtin::ImportData, "cmd:import", "Import from Another Launcher", "Raycast, Flow Launcher, PowerToys Run, Wox or an Orbit export", "import migrate move bring settings quicklinks snippets raycast flow powertoys wox"),
         (Builtin::ManageExtensions, "cmd:extensions", "Manage Extensions", "Add extensions and turn them on or off", "extensions plugins add-ons addons install store"),
         (Builtin::Weather, "cmd:weather", "Weather", "The forecast for a place you type", "forecast temperature rain sun wind outside"),
+        (Builtin::Snake, "cmd:snake", "Snake", "A small game for a break", "game games play fun break arcade"),
+        (Builtin::OrbitRun, "cmd:orbit-run", "Orbit Run", "A maze chase for a break", "game games play fun break arcade maze dots chase"),
+        (Builtin::StarDrift, "cmd:star-drift", "Star Drift", "A space shooter for a break", "game games play fun break arcade space shooter shoot ships"),
     ];
 
     pub fn from_key(key: &str) -> Option<Builtin> {
