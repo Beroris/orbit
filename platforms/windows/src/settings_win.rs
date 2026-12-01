@@ -223,6 +223,9 @@ const FLASH_TIMER: usize = 4;
 /// Once, a moment after the window opens, for what the first change of page would wait for.
 const WARM_TIMER: usize = 5;
 const WARM_AFTER_MS: u32 = 120;
+/// Gives a window that took another's place Windows' own animations back, such as minimising,
+/// once it's in sight and the picture over it has faded.
+const TRANSITIONS_TIMER: usize = 21;
 /// How long after a held key last moved the page list's selection the page it's on can be
 /// made: long enough for the selection to have all but arrived there, since making the page
 /// stops it for a moment wherever it is.
@@ -363,6 +366,9 @@ const WM_SETTINGS_PAGE_READY: u32 = WM_APP + 56;
 const WM_SETTINGS_TURN: u32 = WM_APP + 57;
 /// The control that had the keyboard was hidden with its page.
 const WM_SETTINGS_FOCUS: u32 = WM_APP + 58;
+/// A window made in place of another, as for a new theme, has drawn what it was waiting for and
+/// can take the old one's place.
+const WM_SETTINGS_SWAP: u32 = WM_APP + 59;
 
 thread_local! {
     static GITHUB_BUSY: Cell<bool> = const { Cell::new(false) };
@@ -4165,7 +4171,7 @@ fn key_text_eaten(message: &MSG) -> bool {
         // So does /, except where it's typed as text.
         WM_CHAR if message.wParam.0 == '/' as usize => {
             let Some(s) = settings_of(message.hwnd) else { return false };
-            if keys_taken(s) || is_of_class(message.hwnd, "edit") {
+            if keys_taken(s) || is_of_class(message.hwnd, "edit") || forms::menu_is_open() {
                 return false;
             }
             focus_find(s);
@@ -5450,11 +5456,191 @@ fn refit_page(s: &mut State) {
     }
 }
 
+thread_local! {
+    /// A window is being made to take another's place, hidden until it's ready.
+    static SWAPPING: Cell<bool> = const { Cell::new(false) };
+    /// The window taking another's place, the one it replaces, and the picture of that one lying
+    /// over it, if any.
+    static SWAP_FROM: Cell<Option<(HWND, HWND, Option<HWND>)>> = const { Cell::new(None) };
+}
+
+const COVER_CLASS: PCWSTR = w!("OrbitSettingsCover");
+/// How long the old window's picture takes to fade off the new one.
+const COVER_FADE: std::time::Duration = std::time::Duration::from_millis(180);
+
+struct Cover {
+    shot: Backbuffer,
+    /// When it began to fade, once the new window shows under it.
+    fading: Option<std::time::Instant>,
+}
+
+/// Hides a window from sight while it's still drawn, or shows it again. Windows keeps drawing a
+/// hidden one, so it can be made and painted in full first.
+fn cloak(hwnd: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    let value = windows::core::BOOL::from(on);
+    unsafe {
+        // Nor does it play Windows' opening animation as it comes into sight. That's given back
+        // later (TRANSITIONS_TIMER), not in the same moment it shows.
+        if on {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &value as *const _ as *const _, std::mem::size_of::<windows::core::BOOL>() as u32);
+        }
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value as *const _ as *const _, std::mem::size_of::<windows::core::BOOL>() as u32);
+    }
+}
+
+/// Lays a picture of the window exactly over it, in a window of its own that takes no clicks
+/// or focus. None if no picture can be had.
+fn cover_window(window: HWND) -> Option<HWND> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(window, &mut rect).ok()?;
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width < 1 || height < 1 {
+            return None;
+        }
+        let shot = Backbuffer::new(width, height)?;
+        let dc = GetWindowDC(Some(window));
+        let copied = BitBlt(shot.dc, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY).is_ok();
+        ReleaseDC(Some(window), dc);
+        if !copied {
+            return None;
+        }
+        let module = GetModuleHandleW(None).ok()?;
+        let class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(cover_proc),
+            hInstance: module.into(),
+            lpszClassName: COVER_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+        let cover = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            COVER_CLASS,
+            w!(""),
+            WS_POPUP,
+            rect.left,
+            rect.top,
+            width,
+            height,
+            None,
+            None,
+            None,
+            None,
+        )
+        .ok()?;
+        SetWindowLongPtrW(cover, GWLP_USERDATA, Box::into_raw(Box::new(Cover { shot, fading: None })) as isize);
+        // Rounded as the window is, with no edge of its own: the window's shows through.
+        use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(cover, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, std::mem::size_of_val(&corner) as u32);
+        let none = COLORREF(0xFFFF_FFFE);
+        let _ = DwmSetWindowAttribute(cover, DWMWA_BORDER_COLOR, &none as *const _ as *const _, std::mem::size_of_val(&none) as u32);
+        let _ = SetLayeredWindowAttributes(cover, COLORREF(0), 255, LWA_ALPHA);
+        place_above(cover, window);
+        let _ = ShowWindow(cover, SW_SHOWNOACTIVATE);
+        let _ = UpdateWindow(cover);
+        Some(cover)
+    }
+}
+
+/// Puts `hwnd` straight above `below` in the order windows overlap, without activating it.
+fn place_above(hwnd: HWND, below: HWND) {
+    unsafe {
+        let after = GetWindow(below, GW_HWNDPREV).ok().filter(|over| *over != hwnd);
+        let after = match after {
+            Some(over) => over,
+            None if GetWindow(below, GW_HWNDPREV).ok() == Some(hwnd) => return,
+            None => HWND_TOP,
+        };
+        let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+unsafe extern "system" fn cover_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let cover = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Cover).as_mut();
+        match (message, cover) {
+            (WM_MOUSEACTIVATE, _) => LRESULT(MA_NOACTIVATE as isize),
+            (WM_NCHITTEST, _) => LRESULT(HTTRANSPARENT as isize),
+            (WM_ERASEBKGND, _) => LRESULT(1),
+            (WM_PAINT, Some(cover)) => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                cover.shot.copy_to_dc(dc);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            (WM_NCDESTROY, Some(_)) => {
+                forms::motion::forget(hwnd);
+                drop(Box::from_raw(SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Cover));
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
+}
+
+/// One frame of the old window's picture fading off the new one. Gone when it's done.
+fn cover_step(hwnd: HWND) -> bool {
+    let Some(cover) = (unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Cover).as_mut() }) else { return false };
+    let start = *cover.fading.get_or_insert_with(std::time::Instant::now);
+    let t = crate::motion::progress(start, COVER_FADE, std::time::Instant::now());
+    let left = 1.0 - crate::motion::ease_out(t);
+    unsafe {
+        if t >= 1.0 {
+            let _ = DestroyWindow(hwnd);
+            return false;
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (left * 255.0).round() as u8, LWA_ALPHA);
+    }
+    true
+}
+
+/// The new window is drawn: it comes into sight where the old one is, the old one goes, and the
+/// picture of it fades away.
+fn finish_swap(hwnd: HWND) {
+    // Only the swap this window is making. A message from a rebuild that has since been
+    // finished early, and replaced again, finds another one waiting, and leaves it.
+    let Some((_, old, cover)) = SWAP_FROM.with(|from| from.get()).filter(|swap| swap.0 == hwnd) else { return };
+    SWAP_FROM.with(|from| from.set(None));
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        if IsWindow(Some(old)).as_bool() && IsWindowVisible(old).as_bool() && !IsIconic(hwnd).as_bool() {
+            // In the old one's place among the other windows, unless it's been brought to the front.
+            if GetForegroundWindow() != hwnd {
+                place_above(hwnd, old);
+            }
+        }
+        if let Some(cover) = cover {
+            place_above(cover, hwnd);
+        }
+        cloak(hwnd, false);
+        SetTimer(Some(hwnd), TRANSITIONS_TIMER, (COVER_FADE.as_millis() + 100) as u32, None);
+        if IsWindow(Some(old)).as_bool() {
+            // Nor does the old one play Windows' closing animation, under the new one.
+            cloak(old, true);
+            let _ = DestroyWindow(old);
+        }
+        if let Some(cover) = cover
+            && !forms::motion::drive(cover, cover_step)
+        {
+            let _ = DestroyWindow(cover);
+        }
+    }
+}
+
 /// Builds the window again from `settings`, in the same place and on the same page, if it's open.
 /// For a new colour scheme or screen, which its controls take when they're made, and for settings
 /// replaced from outside, which the form would otherwise overwrite with its older values.
 pub fn reopen(context: EditorContext, settings: Settings, dir: std::path::PathBuf, apps: &[crate::indexer::AppEntry]) {
     let Some(old) = CURRENT.with(|c| c.get()) else { return };
+    // A rebuild asked for again before the last one has taken its place finishes that one first,
+    // so it's this window, in sight, that's replaced.
+    if SWAP_FROM.with(|from| from.get()).is_some() {
+        finish_swap(old);
+    }
     let Some(s) = state(old) else { return };
     let (page, scroll, retry) = (s.page, s.scroll, s.save_pending);
     // The extensions left open stay open, so the page is as long as it was and the scroll fits.
@@ -5475,14 +5661,46 @@ pub fn reopen(context: EditorContext, settings: Settings, dir: std::path::PathBu
                 rect = placement.rcNormalPosition;
             }
         }
-        let _ = DestroyWindow(old);
     }
+    // The new window is made while the old one still shows, hidden from sight until it's all
+    // drawn, and then takes its place in one step. Closing the old one first showed the screen
+    // behind, then an empty window, then the pages: three flashes for one change of theme. A
+    // picture of the old window lies over both meanwhile and fades out once the new one shows,
+    // so a new theme comes in as a short cross-fade.
+    let cover = if minimized || forms::is_preview() || !forms::motion::enabled() { None } else { cover_window(old) };
+    // What the old window's page list was in the middle of isn't the new one's.
+    PAGE_TURN.with(|turn| turn.set(None));
+    PAGE_HOVER.with(|cell| cell.set(None));
     START_PAGE.with(|start| start.set(page));
     NEXT_PLACE.with(|place| place.set(Some(rect)));
     // Something the launcher did shouldn't pull Settings in front of it.
     QUIET_OPEN.with(|quiet| quiet.set(!in_front));
+    CURRENT.with(|c| c.set(None));
+    SWAPPING.with(|swapping| swapping.set(true));
     open(context, settings, dir, apps);
-    let Some(hwnd) = CURRENT.with(|c| c.get()) else { return };
+    SWAPPING.with(|swapping| swapping.set(false));
+    let Some(hwnd) = CURRENT.with(|c| c.get()) else {
+        // It couldn't be made. The old window stays, as it was, and the next open is an ordinary one.
+        CURRENT.with(|c| c.set(Some(old)));
+        if let Some(s) = state(old) {
+            s.ext_open = ext_open;
+        }
+        QUIET_OPEN.with(|quiet| quiet.set(false));
+        START_PAGE.with(|start| start.set(PAGE_GENERAL));
+        NEXT_PLACE.with(|place| place.set(None));
+        if let Some(cover) = cover {
+            unsafe {
+                let _ = DestroyWindow(cover);
+            }
+        }
+        return;
+    };
+    SWAP_FROM.with(|from| from.set(Some((hwnd, old, cover))));
+    unsafe {
+        // After whatever the new window has posted itself while it was made, such as drawing
+        // its page.
+        let _ = PostMessageW(Some(hwnd), WM_SETTINGS_SWAP, WPARAM(0), LPARAM(0));
+    }
     let Some(s) = state(hwnd) else { return };
     s.ext_open = ext_open;
     if s.tables[TABLE_EXTENSIONS].filled {
@@ -6289,8 +6507,11 @@ unsafe extern "system" fn page_list_proc(hwnd: HWND, message: u32, wparam: WPARA
                 }
             }
             WM_NCDESTROY => {
-                PAGE_TURN.with(|turn| turn.set(None));
-                PAGE_HOVER.with(|cell| cell.set(None));
+                // Not a window this one was replaced by, which has its own by now.
+                if CURRENT.with(|c| c.get()).is_none_or(|current| current == GetAncestor(hwnd, GA_ROOT)) {
+                    PAGE_TURN.with(|turn| turn.set(None));
+                    PAGE_HOVER.with(|cell| cell.set(None));
+                }
                 forms::motion::forget(hwnd);
                 let _ = RemoveWindowSubclass(hwnd, Some(page_list_proc), PAGE_LIST_SUBCLASS);
             }
@@ -6682,6 +6903,24 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                 }
                 return LRESULT(1);
             }
+        }
+        if message == WM_SETTINGS_SWAP {
+            finish_swap(hwnd);
+            return LRESULT(0);
+        }
+        if message == WM_TIMER && wparam.0 == TRANSITIONS_TIMER {
+            let _ = KillTimer(Some(hwnd), TRANSITIONS_TIMER);
+            let on = windows::core::BOOL(0);
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const _ as *const _, std::mem::size_of::<windows::core::BOOL>() as u32);
+            return LRESULT(0);
+        }
+        // A drop-down's list stays where it opened, so it closes when the window moves. Before
+        // the state is taken, since closing it tells the page.
+        if message == WM_WINDOWPOSCHANGED
+            && let Some(place) = (lparam.0 as *const WINDOWPOS).as_ref()
+            && place.flags.0 & (SWP_NOMOVE.0 | SWP_NOSIZE.0) != (SWP_NOMOVE.0 | SWP_NOSIZE.0)
+        {
+            forms::close_any_menu();
         }
         // No frame of Windows' own: the strip across the top is part of the page, and drawn here.
         if message == WM_NCCALCSIZE && wparam.0 != 0 && !forms::is_preview() {
@@ -7161,7 +7400,21 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
             }
             WM_DESTROY => {
                 unregister_form(hwnd);
-                CURRENT.with(|c| c.set(None));
+                // Closed before it took the old window's place: the old one and its picture go too,
+                // or they'd stay on the screen belonging to nothing.
+                if let Some((_, old, cover)) = SWAP_FROM.with(|from| from.get()).filter(|swap| swap.0 == hwnd) {
+                    SWAP_FROM.with(|from| from.set(None));
+                    if let Some(cover) = cover {
+                        let _ = DestroyWindow(cover);
+                    }
+                    let _ = DestroyWindow(old);
+                }
+                // A window replaced by another isn't the current one any more.
+                CURRENT.with(|c| {
+                    if c.get() == Some(hwnd) {
+                        c.set(None);
+                    }
+                });
                 let pointer = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
                 if !pointer.is_null() {
                     let owned = Box::from_raw(pointer);
@@ -7471,6 +7724,11 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         ) else {
             return;
         };
+        let swapping = SWAPPING.with(|swapping| swapping.get());
+        if swapping {
+            // Out of sight until `finish_swap`, when it's all drawn.
+            cloak(hwnd, true);
+        }
         if !forms::is_preview() {
             // Windows works the frame out again, now that this window says it has none, and a
             // pixel of frame kept in the page is what keeps its shadow.
@@ -7484,7 +7742,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         style.focus_by_keyboard = false;
         // The window comes up now, in its own colour, and its pages are made behind it. They take
         // most of the time, and Windows' opening animation hides it.
-        let early = !forms::is_preview() && !QUIET_OPEN.with(|quiet| quiet.get());
+        let early = !forms::is_preview() && !QUIET_OPEN.with(|quiet| quiet.get()) && !swapping;
         if early {
             EARLY_FILL.with(|fill| fill.set(Some((rail_color(&style.theme), style.theme.sidebar, style.theme.divider))));
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -8274,6 +8532,15 @@ pub fn preview_fill_hotkeys() {
 pub fn preview_state(what: &str) {
     let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return };
     match what {
+        // A drop-down open, with the pointer on its second row.
+        "menu" => {
+            let combo = s.controls.screen_mode;
+            forms::focus(combo);
+            unsafe {
+                SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+            }
+            forms::preview_menu_hover(1);
+        }
         "recording" => {
             if let Some(first) = s.hotkey_rows.iter().position(|row| !row.is_header()) {
                 unsafe {
@@ -8905,6 +9172,71 @@ pub fn preview_selfcheck() -> Vec<String> {
         check("wheel over a closed drop-down scrolls the page", s.scroll > 0, format!("scroll {}", s.scroll));
         check("and leaves its value alone", selected(s.controls.appearance) == before, format!("{before}"));
         scroll_to(s, 0);
+
+        // A drop-down opens Orbit's own list, not Windows' one.
+        let combo = s.controls.screen_mode;
+        let count = SendMessageW(combo, CB_GETCOUNT, None, None).0 as usize;
+        let start = selected(combo);
+        let is_open = || SendMessageW(combo, CB_GETDROPPEDSTATE, None, None).0 != 0;
+        let key = |vk: u16| {
+            SendMessageW(combo, WM_KEYDOWN, Some(WPARAM(vk as usize)), None);
+        };
+        // Its face is only its value: the blank part of the row before it lets the pointer through.
+        {
+            let mut field = RECT::default();
+            let _ = GetWindowRect(combo, &mut field);
+            let middle = (field.top + field.bottom) / 2;
+            let at = |x: i32| SendMessageW(combo, WM_NCHITTEST, None, Some(LPARAM((((middle as u32 & 0xFFFF) << 16) | (x as u32 & 0xFFFF)) as isize))).0;
+            let blank = at(field.left + 2);
+            let value = at(field.right - forms::scale(12, s.style.dpi));
+            check("the blank space before a drop-down's value isn't part of it", blank == HTTRANSPARENT as isize && value != HTTRANSPARENT as isize, format!("blank {blank}, value {value}"));
+        }
+        forms::focus(combo);
+        SendMessageW(combo, WM_LBUTTONDOWN, None, None);
+        let menu = forms::preview_menu();
+        let mut field = RECT::default();
+        let _ = GetWindowRect(combo, &mut field);
+        let listed = forms::combo_list(combo);
+        check("a click opens a drop-down's list", is_open() && menu.is_some() && listed.is_some_and(|list| !IsWindowVisible(list).as_bool()), format!("count {count}"));
+        if let Some((_, place, _)) = menu {
+            check("under the field, a little apart, lined up with its value and no wider than the field", place.top > field.bottom && place.top - field.bottom <= forms::scale(8, s.style.dpi) && place.right - place.left <= field.right - field.left && place.right == field.right, format!("{place:?} {field:?}"));
+        }
+        key(VK_ESCAPE.0);
+        check("Esc closes it and changes nothing", !is_open() && forms::preview_menu().is_none() && selected(combo) == start, format!("{}", selected(combo)));
+        SendMessageW(combo, WM_KEYDOWN, Some(WPARAM(windows::Win32::UI::Input::KeyboardAndMouse::VK_F4.0 as usize)), None);
+        let target = if start + 1 < count { start + 1 } else { start.saturating_sub(1) };
+        key(if target > start { VK_DOWN.0 } else { VK_UP.0 });
+        check("arrows in an open list don't choose yet", is_open() && selected(combo) == start, format!("{}", selected(combo)));
+        key(VK_RETURN.0);
+        check("Enter chooses the row and closes it", !is_open() && selected(combo) == target, format!("{} wanted {target}", selected(combo)));
+        SendMessageW(combo, WM_CHAR, Some(WPARAM(0x0D)), None);
+        check("and its Enter character goes nowhere", selected(combo) == target, String::new());
+        SendMessageW(combo, WM_KEYDOWN, Some(WPARAM(windows::Win32::UI::Input::KeyboardAndMouse::VK_F4.0 as usize)), None);
+        let tab = MSG { hwnd: combo, message: WM_KEYDOWN, wParam: WPARAM(VK_TAB.0 as usize), ..Default::default() };
+        let code = SendMessageW(combo, WM_GETDLGCODE, Some(WPARAM(VK_TAB.0 as usize)), Some(LPARAM(&tab as *const MSG as isize))).0 as u32;
+        check("Tab in an open list is left to move on, and closes it", code & DLGC_WANTALLKEYS == 0 && !is_open(), format!("code {code:#x}"));
+        SendMessageW(combo, WM_LBUTTONDOWN, None, None);
+        if let Some((list, _, _)) = forms::preview_menu() {
+            // The let-go of the click that opened it, on a row, doesn't choose that row.
+            let row_y = forms::scale(4 + 15, s.style.dpi) as isize;
+            let at = LPARAM((row_y << 16) | 20);
+            SendMessageW(list, WM_LBUTTONUP, None, Some(at));
+            check("letting go of the opening click chooses nothing", is_open() && selected(combo) == target, String::new());
+            SendMessageW(list, WM_MOUSEMOVE, None, Some(at));
+            SendMessageW(list, WM_LBUTTONDOWN, None, Some(at));
+            SendMessageW(list, WM_LBUTTONUP, None, Some(at));
+            check("a click on a row chooses it", !is_open() && selected(combo) == 0, format!("{}", selected(combo)));
+        }
+        SendMessageW(combo, WM_LBUTTONDOWN, None, None);
+        if let Some((list, _, _)) = forms::preview_menu() {
+            SendMessageW(list, WM_LBUTTONDOWN, None, Some(LPARAM(((-5i16 as u16 as isize) << 16) | (-5i16 as u16 as isize))));
+        }
+        check("a click outside closes it", !is_open(), String::new());
+        SendMessageW(combo, WM_LBUTTONDOWN, None, None);
+        forms::focus(s.list);
+        check("so does the keyboard going elsewhere", !is_open() && forms::preview_menu().is_none(), String::new());
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(start)), None);
+        let _ = save_now(s);
         SendMessageW(s.controls.glass, WM_MOUSEWHEEL, Some(notch_down), None);
         check("wheel over a switch scrolls the page", s.scroll > 0, format!("scroll {}", s.scroll));
         scroll_to(s, 0);
@@ -9589,6 +9921,25 @@ pub fn preview_selfcheck() -> Vec<String> {
                 }
                 routed(30);
             };
+            // Esc and Enter in an open drop-down are the list's, not the window's.
+            let page_was = s.page;
+            select_page(s, PAGE_GENERAL);
+            routed(30);
+            let combo = s.controls.screen_mode;
+            let mode_was = selected(combo);
+            forms::focus(combo);
+            SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+            key(VK_ESCAPE.0);
+            check("Esc, as a real key, closes an open list and leaves the window open", forms::preview_menu().is_none() && IsWindowVisible(root).as_bool() && selected(combo) == mode_was, String::new());
+            SendMessageW(combo, CB_SHOWDROPDOWN, Some(WPARAM(1)), None);
+            key(if mode_was == 0 { VK_DOWN.0 } else { VK_UP.0 });
+            key(VK_RETURN.0);
+            check("and Enter chooses, with the window still open", forms::preview_menu().is_none() && IsWindowVisible(root).as_bool() && selected(combo) != mode_was, format!("{}", selected(combo)));
+            SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(mode_was)), None);
+            SendMessageW(root, WM_COMMAND, Some(WPARAM((CBN_SELCHANGE as usize) << 16)), Some(LPARAM(combo.0 as isize)));
+            select_page(s, page_was);
+            routed(30);
+            forms::focus(s.list);
             let click = |hwnd: HWND, on_screen: POINT| {
                 let mut at = on_screen;
                 let _ = ScreenToClient(hwnd, &mut at);
@@ -10095,6 +10446,43 @@ pub fn preview_selfcheck() -> Vec<String> {
                 check("and a failed write still shows in red", rebuilt.save_pending && rebuilt.style.is_alert(rebuilt.status) && get_text(rebuilt.status) == SAVE_FAILED, get_text(rebuilt.status));
             }
             None => check("a rebuild leaves a window", false, String::new()),
+        }
+        // The new window is made out of sight and takes the old one's place once it's drawn.
+        if let Some(rebuilt) = CURRENT.with(|c| c.get()) {
+            use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+            let cloaked = |hwnd: HWND| {
+                let mut value = 0u32;
+                let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut value as *mut _ as *mut _, 4);
+                value != 0
+            };
+            check("a rebuild keeps the old window until the new one is drawn", IsWindow(Some(root)).as_bool() && cloaked(rebuilt), String::new());
+            pump();
+            let settings_windows = {
+                let mut count = 0;
+                let mut after = None;
+                while let Ok(found) = FindWindowExW(None, after, w!("OrbitSettings"), PCWSTR::null()) {
+                    count += 1;
+                    after = Some(found);
+                }
+                count
+            };
+            check("then the old one goes and the new one shows", !IsWindow(Some(root)).as_bool() && !cloaked(rebuilt) && settings_windows == 1, format!("{settings_windows} windows"));
+            check("and it's still the current one", CURRENT.with(|c| c.get()) == Some(rebuilt), String::new());
+            // Two rebuilds asked for before the first one has taken its place.
+            if let Some(s) = state(rebuilt) {
+                let (context, settings, dir) = (snippet_context(s), s.base.clone(), s.dir.clone());
+                reopen(snippet_context(s), s.base.clone(), s.dir.clone(), &[]);
+                reopen(context, settings, dir, &[]);
+                pump();
+                let mut shown = Vec::new();
+                let mut after = None;
+                while let Ok(found) = FindWindowExW(None, after, w!("OrbitSettings"), PCWSTR::null()) {
+                    shown.push(found);
+                    after = Some(found);
+                }
+                let current = CURRENT.with(|c| c.get());
+                check("two rebuilds at once still end with one window, in sight", shown.len() == 1 && current == shown.first().copied() && !current.is_some_and(cloaked), format!("{} windows", shown.len()));
+            }
         }
     }
     out.extend(skipped);

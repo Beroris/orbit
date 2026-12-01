@@ -153,6 +153,60 @@ pub(crate) fn capture(hwnd: HWND) -> Option<(i32, i32, Vec<u8>)> {
     }
 }
 
+/// Lays an open drop-down's list over the window's picture where it is on the screen, growing the
+/// picture if it reaches past it. Windows rounds the real one and draws its edge and shadow, which
+/// no capture sees, so the corners and edge are put in here, as Windows draws them.
+fn with_open_menu(hwnd: HWND, width: i32, height: i32, pixels: Vec<u8>) -> (i32, i32, Vec<u8>) {
+    let Some((menu, place, edge)) = forms::preview_menu() else { return (width, height, pixels) };
+    let Some((menu_width, menu_height, menu_pixels)) = capture(menu) else { return (width, height, pixels) };
+    let mut origin = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut origin);
+    }
+    let (left, top) = (place.left - origin.x, place.top - origin.y);
+    let (out_width, out_height) = (width.max(left + menu_width), height.max(top + menu_height));
+    let mut out = vec![0u8; (out_width * out_height * 4) as usize];
+    for row in 0..height {
+        let from = (row * width * 4) as usize;
+        let to = (row * out_width * 4) as usize;
+        out[to..to + (width * 4) as usize].copy_from_slice(&pixels[from..from + (width * 4) as usize]);
+    }
+    let radius = 8.0 * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(menu) } as f32 / 96.0;
+    for y in 0..menu_height {
+        for x in 0..menu_width {
+            let (ox, oy) = (left + x, top + y);
+            if ox < 0 || oy < 0 {
+                continue;
+            }
+            // How far inside the rounded outline this pixel's centre is.
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let cx = px.clamp(radius, menu_width as f32 - radius);
+            let cy = py.clamp(radius, menu_height as f32 - radius);
+            let inside = radius - ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            let inside = if px > radius && px < menu_width as f32 - radius || py > radius && py < menu_height as f32 - radius {
+                px.min(py).min(menu_width as f32 - px).min(menu_height as f32 - py)
+            } else {
+                inside
+            };
+            if inside <= 0.0 {
+                continue;
+            }
+            let at = ((oy * out_width + ox) * 4) as usize;
+            let from = ((y * menu_width + x) * 4) as usize;
+            let mut color = [menu_pixels[from], menu_pixels[from + 1], menu_pixels[from + 2]];
+            if inside < 1.0 {
+                color = [edge.2, edge.1, edge.0];
+            }
+            let cover = inside.min(1.0);
+            for channel in 0..3 {
+                out[at + channel] = (out[at + channel] as f32 * (1.0 - cover) + color[channel] as f32 * cover).round() as u8;
+            }
+            out[at + 3] = 255;
+        }
+    }
+    (out_width, out_height, out)
+}
+
 /// Cuts a window's picture down to its client area.
 fn inside_frame(hwnd: HWND, width: i32, height: i32, pixels: Vec<u8>) -> (i32, i32, Vec<u8>) {
     unsafe {
@@ -294,7 +348,7 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
                 "hotkeys-filled" => ("hotkeys", true, false),
                 "hotkeys-text" => ("hotkeys", true, true),
                 "hotkeys-recording" | "hotkeys-held" | "hotkeys-replace" | "hotkeys-hover" | "hotkeys-narrow" | "hotkeys-replace-narrow" | "hotkeys-search" | "hotkeys-bad-text" => ("hotkeys", true, false),
-                "general-listening" | "general-problem" | "general-saved" | "general-failed" | "general-narrow" | "general-find" | "general-find-go" | "general-find-none" => ("general", false, false),
+                "general-menu" | "general-listening" | "general-problem" | "general-saved" | "general-failed" | "general-narrow" | "general-find" | "general-find-go" | "general-find-none" => ("general", false, false),
                 "general-screens" | "general-screens-hover" | "general-screens-narrow" => {
                     stand_in_screens(kind.ends_with("-hover"));
                     ("general", false, false)
@@ -338,6 +392,7 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
                 "general-find-go" => "find-go",
                 "general-find-none" => "find-none",
                 "data-armed" => "armed",
+                "general-menu" => "menu",
                 _ => "",
             };
             let Some(index) = crate::settings_win::preview_page_index(page) else { return 3 };
@@ -357,9 +412,15 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
             if preview.arm_delete {
                 crate::settings_win::preview_arm_first_link();
             }
+            // An open list stays where it opened, so the page is scrolled to it first.
+            let menu = state.starts_with("menu");
+            if menu && preview.scroll != 0 {
+                crate::settings_win::preview_scroll(preview.scroll);
+                settle(100);
+            }
             crate::settings_win::preview_state(state);
             // A page opens at its top. Scrolling there again would undo a search going down it.
-            if preview.scroll != 0 {
+            if preview.scroll != 0 && !menu {
                 crate::settings_win::preview_scroll(preview.scroll);
             }
         }
@@ -382,6 +443,7 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
     let Some((width, height, pixels)) = capture(hwnd) else { return 5 };
     // Settings has no frame of its own on screen, so its picture is only what's inside the frame.
     let (width, height, pixels) = if crate::settings_win::is_settings(hwnd) { inside_frame(hwnd, width, height, pixels) } else { (width, height, pixels) };
+    let (width, height, pixels) = with_open_menu(hwnd, width, height, pixels);
     match std::fs::write(&preview.out, encode_png(width as u32, height as u32, &pixels)) {
         Ok(()) => 0,
         Err(_) => 6,
