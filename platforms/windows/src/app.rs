@@ -1390,6 +1390,8 @@ impl App {
                 if rows != 0 {
                     // The list is there at once, and its picture glides after it: see `motion::Slide`.
                     self.view.scroll_by(-rows);
+                    // Rows scrolled into sight ask for their icons, as a move of the selection does.
+                    self.request_visible_icons();
                     // Scrolling is using the mouse, so what comes under the pointer is lit.
                     self.start_pointing();
                     self.redraw();
@@ -2417,6 +2419,7 @@ impl App {
             "wheel" => {
                 self.keyed = false;
                 self.view.scroll_by(2);
+                self.request_visible_icons();
             }
             "menu" => self.open_action_menu(),
             "menu-close" => self.close_menu(),
