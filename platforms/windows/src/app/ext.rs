@@ -94,6 +94,7 @@ impl App {
             primary: Some(Op::OpenFile(path.clone())),
             keys: None,
             accessory: Some(files::kind_of(hit)),
+            group: crate::rows::GROUP_USE,
             source: RowSource::File { path, is_folder: hit.is_folder },
         }
     }
@@ -600,6 +601,7 @@ impl App {
             primary,
             keys: None,
             accessory: (!item.accessory.is_empty()).then_some(item.accessory),
+            group: crate::rows::GROUP_USE,
             source: RowSource::Extension { ext, command: command.to_string(), item: item.id, actions: item.actions, meters: item.meters, tags: item.tags, number: item.number },
         }
     }

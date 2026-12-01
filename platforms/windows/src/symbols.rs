@@ -8,6 +8,7 @@ use windows::Win32::Foundation::RECT;
 
 type P = (f32, f32);
 
+#[derive(Clone)]
 enum Shape {
     /// A line through these points, closed back to the first or not.
     Path(Vec<P>, bool),
@@ -117,6 +118,14 @@ fn shapes(glyph: char) -> Option<Vec<Shape>> {
     Some(match glyph {
         // Search
         '\u{E721}' => vec![Ring((10.5, 10.5), 6.5), line((15.4, 15.4), (20.0, 20.0))],
+        // Game: a controller, with its cross on the left and two buttons on the right
+        '\u{E7FC}' => vec![
+            Frame(2.5, 6.5, 19.0, 11.0, 5.5),
+            line((6.3, 12.0), (10.3, 12.0)),
+            line((8.3, 10.0), (8.3, 14.0)),
+            Dot((14.6, 13.4), 1.15),
+            Dot((17.5, 10.6), 1.15),
+        ],
         // Filter: a funnel
         '\u{E71C}' => vec![round_closed(&[(3.5, 4.5), (20.5, 4.5), (14.0, 12.5), (14.0, 19.0), (10.0, 20.5), (10.0, 12.5)], 1.8)],
         // Note
@@ -540,6 +549,327 @@ fn cut_around(points: &[P], closed: bool, a: P, b: P, gap: f32) -> Vec<Shape> {
     runs.into_iter().filter(|run| run.len() > 1).map(|run| Path(run, false)).collect()
 }
 
+// --- The redrawn set ------------------------------------------------------------------------
+//
+// Three of the icon styles fill their slot rather than sitting small in it: every symbol in one
+// grey, the same with one part of each in the amber of Orbit's ring, and solid shapes in each
+// command's colour. They share one set of drawings. Most are the shapes above, with one of them
+// named as the part to pick out and a plan for filling them in. A few are drawn again for it.
+
+/// Whether symbols are the redrawn set wherever they show, as they are while one of those styles
+/// is chosen: so the sliders that stand for settings in the list aren't a gear in a menu.
+static REDRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_redrawn(on: bool) {
+    REDRAWN.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn redrawn() -> bool {
+    REDRAWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Which part of a symbol of the redrawn set to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cut {
+    /// All of it in line, for one ink.
+    Whole,
+    /// All but the one part that's picked out.
+    Rest,
+    /// Only the part that's picked out, for another ink over the rest.
+    Point,
+    /// Filled in, with its details cut out of it.
+    Solid,
+}
+
+/// One step in drawing a symbol of the redrawn set. They're taken in order.
+enum Step {
+    /// A shape as the lines above draw it: an outline stroked, a dot or a fill filled.
+    Line(Shape),
+    /// The same, as the part that's picked out.
+    Hot(Shape),
+    /// What a shape encloses, filled, and that much bigger all round.
+    Area(Shape, f32),
+    /// The same, as the part that's picked out.
+    HotArea(Shape, f32),
+    /// A stroke this wide along a shape.
+    Stroke(Shape, f32),
+    /// Takes what a shape encloses, and that much more all round, out of everything so far.
+    Clear(Shape, f32),
+    /// Takes a stroke this wide along a shape out of everything so far.
+    Notch(Shape, f32),
+}
+
+use Step::{Area, Clear, Hot, HotArea, Line, Notch, Stroke};
+
+/// How wide a detail cut out of a solid shape is, and a stroke standing beside one.
+const NOTCH: f32 = 1.9;
+const BESIDE: f32 = 2.4;
+/// How wide the strokes are of a symbol that has nothing to fill in.
+const HEAVY: f32 = 2.7;
+/// How much bigger a solid shape is than its outline, so it ends where the outline's stroke did.
+const GROWN: f32 = 0.5;
+
+/// An arc of a circle from `a` to `b`, as an SVG path's arcs go, as the points after `a`.
+fn arc_to(a: P, b: P, radius: f32, large: bool, clockwise: bool, into: &mut Vec<P>) {
+    let half = ((a.0 - b.0) / 2.0, (a.1 - b.1) / 2.0);
+    let reach = half.0.hypot(half.1).max(0.001);
+    let radius = radius.max(reach);
+    let lift = (radius * radius - reach * reach).max(0.0).sqrt() / reach * if large != clockwise { 1.0 } else { -1.0 };
+    let center = ((a.0 + b.0) / 2.0 + lift * half.1, (a.1 + b.1) / 2.0 - lift * half.0);
+    let from = (a.1 - center.1).atan2(a.0 - center.0);
+    let mut sweep = (b.1 - center.1).atan2(b.0 - center.0) - from;
+    if clockwise && sweep < 0.0 {
+        sweep += std::f32::consts::TAU;
+    } else if !clockwise && sweep > 0.0 {
+        sweep -= std::f32::consts::TAU;
+    }
+    let steps = (sweep.abs() / 0.2).ceil().max(1.0) as usize;
+    for step in 1..=steps {
+        let angle = from + sweep * step as f32 / steps as f32;
+        into.push((center.0 + radius * angle.cos(), center.1 + radius * angle.sin()));
+    }
+}
+
+/// A curve from `a` to `b` pulled towards two points on the way, as the points after `a`.
+fn bend(a: P, first: P, second: P, b: P, into: &mut Vec<P>) {
+    for step in 1..=12 {
+        let t = step as f32 / 12.0;
+        let u = 1.0 - t;
+        let (wa, w1, w2, wb) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        into.push((wa * a.0 + w1 * first.0 + w2 * second.0 + wb * b.0, wa * a.1 + w1 * first.1 + w2 * second.1 + wb * b.1));
+    }
+}
+
+/// A cloud: a flat bottom from `left` to `right` at `floor`, and three humps over it.
+fn cloud(start: P, humps: [(P, f32); 3]) -> Shape {
+    let mut points = vec![start];
+    let mut at = start;
+    for (to, radius) in humps {
+        arc_to(at, to, radius, false, true, &mut points);
+        at = to;
+    }
+    Path(points, true)
+}
+
+/// A drop, from its point at `top` round a belly of this radius centred at `middle`.
+fn drop_shape(top: P, middle: P, radius: f32) -> Shape {
+    let (left, right) = ((middle.0 - radius, middle.1), (middle.0 + radius, middle.1));
+    let rise = middle.1 - top.1;
+    let mut points = vec![top];
+    bend(top, (top.0 - radius * 0.43, top.1 + rise * 0.29), (left.0, left.1 - rise * 0.355), left, &mut points);
+    arc_to(left, right, radius, false, false, &mut points);
+    bend(right, (right.0, right.1 - rise * 0.355), (top.0 + radius * 0.43, top.1 + rise * 0.29), top, &mut points);
+    Path(points, true)
+}
+
+/// The steps for a symbol in line, with its one part picked out.
+fn line_steps(glyph: char) -> Option<Vec<Step>> {
+    let dots = |centres: &[P], radius: f32| centres.iter().map(|&centre| Line(Dot(centre, radius))).collect::<Vec<Step>>();
+    Some(match glyph {
+        // Snippet: the braces, with what goes between them
+        '\u{E943}' => vec![Line(brace(false)), Line(brace(true)), Hot(Dot((12.0, 12.0), 1.5))],
+        // Clipboard: its clip is the part
+        '\u{E77F}' => {
+            let board = clipboard().swap_remove(0);
+            vec![Line(board), Line(line((8.6, 12.4), (15.4, 12.4))), Line(line((8.6, 16.0), (12.8, 16.0))), HotArea(Frame(8.6, 2.4, 6.8, 4.6, 1.8), 0.0)]
+        }
+        // Paste: the arrow going into it
+        '\u{F112}' => {
+            let mut parts = clipboard();
+            let clip = parts.pop()?;
+            let board = parts.pop()?;
+            vec![Line(board), Line(clip), Hot(line((12.0, 10.0), (12.0, 17.5))), Hot(head((12.0, 17.5), 90.0, 3.6))]
+        }
+        // Calculator: six keys, now that there's room for them, and the last is the part
+        '\u{E8EF}' => {
+            let mut out = vec![Line(Frame(5.0, 3.0, 14.0, 18.0, 3.2)), Line(line((8.6, 7.6), (15.4, 7.6)))];
+            out.extend(dots(&[(8.8, 12.2), (12.0, 12.2), (15.2, 12.2), (8.8, 16.2), (12.0, 16.2)], 1.05));
+            out.push(Hot(Dot((15.2, 16.2), 1.5)));
+            out
+        }
+        // Weather: the sun going behind a cloud
+        '\u{E706}' => {
+            let cloud = cloud((6.5, 19.5), [((6.0, 12.35), 3.6), ((15.4, 11.0), 5.0), ((15.5, 19.5), 4.25)]);
+            vec![HotArea(Dot((16.4, 7.4), 3.3), 0.0), Clear(cloud.clone(), 0.9), Line(cloud)]
+        }
+        // Speed: a dial, and its needle
+        '\u{EC4A}' => vec![Line(Arc((12.0, 13.5), 8.5, 150.0, 390.0)), Hot(line((12.0, 13.5), (15.7, 9.2))), Hot(Dot((12.0, 13.5), 1.5))],
+        // Colour: a drop of it, with the light on it
+        '\u{F10F}' => vec![Line(drop_shape((12.0, 3.2), (12.0, 14.2), 6.0)), Hot(Arc((12.0, 14.8), 2.8, 90.0, 180.0))],
+        // Settings: three sliders, one of them the part
+        '\u{E713}' => vec![
+            Line(line((4.0, 7.0), (13.5, 7.0))),
+            Line(line((17.5, 7.0), (20.0, 7.0))),
+            Line(line((4.0, 12.0), (7.0, 12.0))),
+            Line(line((11.0, 12.0), (20.0, 12.0))),
+            Line(line((4.0, 17.0), (12.5, 17.0))),
+            Line(line((16.5, 17.0), (20.0, 17.0))),
+            Line(Ring((15.5, 7.0), 2.0)),
+            Line(Ring((14.5, 17.0), 2.0)),
+            Hot(Ring((9.0, 12.0), 2.0)),
+        ],
+        _ => {
+            let shapes = shapes(glyph)?;
+            let hot = hot_parts(glyph, shapes.len());
+            shapes.into_iter().enumerate().map(|(at, shape)| if hot.contains(&at) { Hot(shape) } else { Line(shape) }).collect()
+        }
+    })
+}
+
+/// Which of a symbol's shapes is the one part picked out: the needle, the cursor, the space bar.
+/// Usually the last drawn. A symbol that's all one stroke has none, nor has an arrow or a tick.
+fn hot_parts(glyph: char, count: usize) -> Vec<usize> {
+    match glyph {
+        '\u{E74D}' | '\u{E77B}' => vec![0],
+        '\u{E70B}' | '\u{E825}' | '\u{EB9F}' | '\u{F10E}' | '\u{E7AC}' => vec![1],
+        '\u{F110}' => vec![2],
+        '\u{E7FC}' => vec![3],
+        '\u{F113}' => vec![4],
+        '\u{E711}' | '\u{E8B5}' | '\u{E896}' | '\u{E8A7}' => vec![1, 2],
+        '\u{E8D7}' | '\u{E8AB}' => vec![2, 3],
+        '\u{F108}' | '\u{E78B}' => vec![3, 4],
+        '\u{E710}' | '\u{E72B}' | '\u{E72A}' | '\u{E735}' | '\u{E74A}' | '\u{E74B}' | '\u{E751}' | '\u{F111}' | '\u{E8D2}' | '\u{E769}' => Vec::new(),
+        _ if count > 1 => vec![count - 1],
+        _ => Vec::new(),
+    }
+}
+
+/// The steps for a symbol filled in.
+fn solid_steps(glyph: char) -> Option<Vec<Step>> {
+    let holes = |centres: &[P], radius: f32| centres.iter().map(|&centre| Clear(Dot(centre, radius), 0.0)).collect::<Vec<Step>>();
+    Some(match glyph {
+        '\u{E943}' => vec![Stroke(brace(false), HEAVY), Stroke(brace(true), HEAVY), Line(Dot((12.0, 12.0), 1.8))],
+        '\u{E77F}' | '\u{F112}' => {
+            let clip = Frame(8.0, 1.8, 8.0, 5.4, 2.2);
+            let mut out = vec![Area(Frame(4.5, 4.0, 15.0, 17.5, 3.6), 0.0), Clear(clip.clone(), 0.8), Area(clip, 0.0)];
+            if glyph == '\u{F112}' {
+                out.extend([Notch(line((12.0, 10.6), (12.0, 17.6)), NOTCH), Notch(head((12.0, 17.6), 90.0, 3.4), NOTCH)]);
+            } else {
+                out.extend([Notch(line((8.6, 12.6), (15.4, 12.6)), NOTCH), Notch(line((8.6, 16.2), (12.8, 16.2)), NOTCH)]);
+            }
+            out
+        }
+        '\u{E8EF}' => {
+            let mut out = vec![Area(Frame(4.5, 2.5, 15.0, 19.0, 3.6), 0.0), Clear(Frame(7.8, 5.8, 8.4, 3.6, 1.2), 0.0)];
+            out.extend(holes(&[(8.8, 13.0), (12.0, 13.0), (15.2, 13.0), (8.8, 17.0), (12.0, 17.0), (15.2, 17.0)], 1.2));
+            out
+        }
+        '\u{E706}' => {
+            let cloud = cloud((6.3, 20.0), [((5.5, 12.1), 4.0), ((15.5, 10.5), 5.4), ((15.6, 20.0), 4.7)]);
+            vec![Area(Dot((16.6, 7.2), 3.9), 0.0), Clear(cloud.clone(), 0.8), Area(cloud, 0.0)]
+        }
+        '\u{EC4A}' => {
+            let mut dome = vec![(2.8, 15.2)];
+            arc_to((2.8, 15.2), (21.2, 15.2), 9.2, false, true, &mut dome);
+            dome.push((21.2, 16.8));
+            arc_to((21.2, 16.8), (19.2, 18.8), 2.0, false, true, &mut dome);
+            dome.push((4.8, 18.8));
+            arc_to((4.8, 18.8), (2.8, 16.8), 2.0, false, true, &mut dome);
+            vec![Area(Path(dome, true), 0.0), Notch(line((12.0, 15.0), (15.8, 10.2)), NOTCH), Clear(Dot((12.0, 15.0), 1.5), 0.0)]
+        }
+        '\u{F10F}' => vec![Area(drop_shape((12.0, 2.4), (12.0, 14.2), 6.6), 0.0), Notch(Arc((12.0, 14.8), 3.0, 90.0, 180.0), NOTCH)],
+        '\u{E713}' => {
+            let mut out: Vec<Step> = [7.0, 12.0, 17.0].iter().map(|&y| Stroke(line((4.0, y), (20.0, y)), 2.2)).collect();
+            for knob in [(15.5, 7.0), (9.0, 12.0), (14.5, 17.0)] {
+                out.extend([Clear(Dot(knob, 2.9), 0.75), Area(Dot(knob, 2.9), 0.0)]);
+            }
+            out
+        }
+        // A filled star is its outline filled, not that with its middle cut out again.
+        '\u{E735}' => vec![Area(Path(soften(&star(), 2.0, true), true), 0.3)],
+        // A person: the head, and the shoulders closed along the bottom.
+        '\u{E77B}' => {
+            let mut parts = shapes(glyph)?;
+            let (shoulders, head) = (parts.pop()?, parts.pop()?);
+            vec![Area(head, GROWN), Area(shoulders, GROWN)]
+        }
+        _ => {
+            let shapes = shapes(glyph)?;
+            if heavy_when_solid(glyph, &shapes) { shapes.into_iter().map(|shape| Stroke(shape, HEAVY)).collect() } else { filled_in(shapes) }
+        }
+    })
+}
+
+/// Whether a shape is an outline that goes all the way round something.
+fn closed(shape: &Shape) -> bool {
+    matches!(shape, Frame(..) | Ring(..) | Moon(..) | Path(_, true))
+}
+
+/// Symbols with nothing to fill in, whose strokes get heavier instead: those that don't start
+/// with an outline, and a few that would lose what they are if it were filled, such as the search
+/// glass and the star that isn't a favourite yet.
+fn heavy_when_solid(glyph: char, shapes: &[Shape]) -> bool {
+    matches!(glyph, '\u{E721}' | '\u{E734}' | '\u{F109}' | '\u{E8D7}') || !shapes.first().is_some_and(closed)
+}
+
+/// How far `p` is outside what a shape encloses. Negative is inside.
+fn outside(shape: &Shape, p: P) -> f32 {
+    match shape {
+        Path(points, _) | Fill(points) => {
+            let distance = path_distance(p, points, true);
+            if inside(p, points) { -distance } else { distance }
+        }
+        Arc(center, radius, ..) | Ring(center, radius) | Dot(center, radius) => length(p, *center) - radius,
+        Frame(x, y, w, h, r) => crate::gfx::round_rect_distance(p.0 - x, p.1 - y, *w, *h, *r),
+        Moon(center, radius, bite, bite_radius) => (length(p, *center) - radius).max(bite_radius - length(p, *bite)),
+    }
+}
+
+/// A few points along a shape, for telling whether it lies inside another.
+fn probes(shape: &Shape) -> Vec<P> {
+    match shape {
+        Path(points, _) | Fill(points) => points.clone(),
+        Arc(center, radius, from, to) => [*from, (from + to) / 2.0, *to].iter().map(|&degrees| at(*center, *radius, degrees)).collect(),
+        Ring(center, radius) | Moon(center, radius, ..) => (0..4).map(|k| at(*center, *radius, k as f32 * 90.0)).collect(),
+        Dot(center, _) => vec![*center],
+        Frame(x, y, w, h, _) => vec![(x + w / 2.0, *y), (x + w, y + h / 2.0), (x + w / 2.0, y + h), (*x, y + h / 2.0)],
+    }
+}
+
+/// Roughly how much a closed shape encloses, in square units.
+fn extent(shape: &Shape) -> f32 {
+    match shape {
+        Frame(_, _, w, h, _) => w * h,
+        Ring(_, radius) | Moon(_, radius, ..) | Dot(_, radius) | Arc(_, radius, ..) => std::f32::consts::PI * radius * radius,
+        Path(points, _) | Fill(points) => {
+            let mut twice = 0.0;
+            for at in 0..points.len() {
+                let (a, b) = (points[at], points[(at + 1) % points.len()]);
+                twice += a.0 * b.1 - b.0 * a.1;
+            }
+            twice.abs() / 2.0
+        }
+    }
+}
+
+/// Fills a symbol's lines in. Each outline that isn't inside another becomes a solid shape. What's
+/// drawn inside one is cut out of it: dots and small shapes as holes, lines as notches. What's
+/// beside them stays a stroke, a little heavier.
+fn filled_in(shapes: Vec<Shape>) -> Vec<Step> {
+    let within = |shape: &Shape, body: &Shape| probes(shape).iter().all(|&p| outside(body, p) < 0.6);
+    let bodies: Vec<usize> = (0..shapes.len())
+        .filter(|&at| closed(&shapes[at]) && !(0..shapes.len()).any(|other| other != at && closed(&shapes[other]) && within(&shapes[at], &shapes[other]) && !within(&shapes[other], &shapes[at])))
+        .collect();
+    let mut out: Vec<Step> = bodies.iter().map(|&at| Area(shapes[at].clone(), GROWN)).collect();
+    let mut beside = Vec::new();
+    for (at, shape) in shapes.iter().enumerate() {
+        if bodies.contains(&at) {
+            continue;
+        }
+        let held = bodies.iter().any(|&body| within(shape, &shapes[body]));
+        match (held, shape) {
+            (true, Dot(..)) => out.push(Clear(shape.clone(), 0.15)),
+            (true, Fill(..)) => out.push(Clear(shape.clone(), 0.0)),
+            (true, _) if closed(shape) && extent(shape) < 45.0 => out.push(Clear(shape.clone(), 0.0)),
+            (true, _) => out.push(Notch(shape.clone(), NOTCH)),
+            (false, Dot(..) | Fill(..)) => beside.push(Line(shape.clone())),
+            (false, _) => beside.push(Stroke(shape.clone(), BESIDE)),
+        }
+    }
+    out.extend(beside);
+    out
+}
+
 /// Whether Orbit draws this symbol itself.
 #[cfg(test)]
 fn has(glyph: char) -> bool {
@@ -627,20 +957,49 @@ pub fn draw_turned(buffer: &Backbuffer, glyph: char, size: f32, heavy: bool, deg
         crate::text::Align::Center => (rect.left + rect.right) as f32 / 2.0 - size / 2.0,
     };
     let top = (rect.top + rect.bottom) as f32 / 2.0 - size / 2.0;
+    // With the redrawn set chosen, it's that set's drawing here too, at this size and weight.
+    let weight = if heavy { Weight::Heavy } else { Weight::Light };
+    place(buffer, glyph, size, weight, degrees, redrawn().then_some(Cut::Whole), ink, left, top)
+}
+
+/// Draws one cut of `glyph` from the redrawn set, `size` pixels square, in the middle of `rect`.
+/// The grid's own margins are all the room it leaves, so a symbol fills the slot it's given.
+/// Returns false, having drawn nothing, for a symbol Orbit doesn't draw itself.
+pub fn draw_cut(buffer: &Backbuffer, glyph: char, size: f32, cut: Cut, ink: Rgb, rect: RECT) -> bool {
+    let left = (rect.left + rect.right) as f32 / 2.0 - size / 2.0;
+    let top = (rect.top + rect.bottom) as f32 / 2.0 - size / 2.0;
+    place(buffer, glyph, size, Weight::Slot, 0.0, Some(cut), ink, left, top)
+}
+
+/// How wide a symbol's strokes are.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Weight {
+    Light,
+    /// For a symbol on a coloured tile.
+    Heavy,
+    /// For a symbol that fills its slot.
+    Slot,
+}
+
+/// Blends a symbol in with its top left corner at `left`, `top`. With no cut, it's the first
+/// drawing of it, all in line.
+#[allow(clippy::too_many_arguments)]
+fn place(buffer: &Backbuffer, glyph: char, size: f32, weight: Weight, degrees: f32, cut: Option<Cut>, ink: Rgb, left: f32, top: f32) -> bool {
     // Worked out once for each size, turn and place within a pixel, then only blended after that:
     // measuring every pixel's distance from every stroke took most of a frame.
     let (left_px, top_px) = (left.floor(), top.floor());
     let key = MaskKey {
         glyph,
         size: size.to_bits(),
-        heavy,
+        weight,
+        cut,
         degrees: degrees.to_bits(),
         offset: (((left - left_px) * 64.0) as u8, ((top - top_px) * 64.0) as u8),
     };
     MASKS.with(|masks| {
         let mut masks = masks.borrow_mut();
         if !masks.contains_key(&key) {
-            let Some(mask) = rasterize(glyph, size, heavy, degrees, left - left_px, top - top_px) else { return false };
+            let Some(mask) = rasterize(glyph, size, weight, degrees, cut, left - left_px, top - top_px) else { return false };
             if masks.len() >= MASKS_MOST {
                 masks.clear();
             }
@@ -657,7 +1016,8 @@ pub fn draw_turned(buffer: &Backbuffer, glyph: char, size: f32, heavy: bool, deg
 struct MaskKey {
     glyph: char,
     size: u32,
-    heavy: bool,
+    weight: Weight,
+    cut: Option<Cut>,
     degrees: u32,
     /// Where it starts within its first pixel, in 64ths.
     offset: (u8, u8),
@@ -685,8 +1045,12 @@ pub fn forget_masks() {
 }
 
 /// Measures how much of each pixel the symbol covers, starting `fx`, `fy` into its first pixel.
-fn rasterize(glyph: char, size: f32, heavy: bool, degrees: f32, fx: f32, fy: f32) -> Option<Mask> {
-    let shapes = shapes(glyph)?;
+fn rasterize(glyph: char, size: f32, weight: Weight, degrees: f32, cut: Option<Cut>, fx: f32, fy: f32) -> Option<Mask> {
+    let steps: Vec<Step> = match cut {
+        None => shapes(glyph)?.into_iter().map(Line).collect(),
+        Some(Cut::Solid) => solid_steps(glyph)?,
+        Some(_) => line_steps(glyph)?,
+    };
     // Each pixel is turned back the other way to find where it falls on the grid.
     let (sin, cos) = (-degrees).to_radians().sin_cos();
     let turn = |p: P| {
@@ -698,10 +1062,19 @@ fn rasterize(glyph: char, size: f32, heavy: bool, degrees: f32, fx: f32, fy: f32
     };
     let unit = size / 24.0;
     // Strokes 2 units wide, or 2.4 on a tile, but never under a pixel and a quarter, or a pixel and
-    // a half on a tile, so that small ones don't go thin.
-    let width = if heavy { (2.4f32).max(1.5 / unit) } else { (2.0f32).max(1.25 / unit) };
+    // a half on a tile, so that small ones don't go thin. A symbol that fills its slot is bigger,
+    // so its strokes are 1.8 units, which is about as wide on the screen.
+    let width = match weight {
+        Weight::Light => (2.0f32).max(1.25 / unit),
+        Weight::Heavy => (2.4f32).max(1.5 / unit),
+        Weight::Slot => (1.8f32).max(1.4 / unit),
+    };
     let half = width / 2.0;
-    let reach = half * unit + 1.0;
+    // A stroke or a notch of a width of its own, which doesn't go thin either.
+    let own = |wide: f32| wide.max(1.25 / unit) / 2.0;
+    let area = |signed: f32| (0.5 - signed * unit).clamp(0.0, 1.0);
+    // Room for the heaviest stroke and for a solid shape grown past its outline.
+    let reach = (half.max(HEAVY / 2.0) + GROWN) * unit + 1.0;
     let (x0, x1) = ((fx - reach).floor() as i32, (fx + size + reach).ceil() as i32);
     let (y0, y1) = ((fy - reach).floor() as i32, (fy + size + reach).ceil() as i32);
     let (w, h) = ((x1 - x0).max(0), (y1 - y0).max(0));
@@ -709,13 +1082,30 @@ fn rasterize(glyph: char, size: f32, heavy: bool, degrees: f32, fx: f32, fy: f32
     for py in y0..y1 {
         for px in x0..x1 {
             let p = turn(((px as f32 + 0.5 - fx) / unit, (py as f32 + 0.5 - fy) / unit));
-            let mut amount = 0.0f32;
-            for shape in &shapes {
-                amount = amount.max(coverage_of(shape, p, half, unit));
-                if amount >= 1.0 {
-                    break;
+            // What's drawn, and apart from it, the one part that's picked out.
+            let (mut rest, mut point) = (0.0f32, 0.0f32);
+            for step in &steps {
+                match step {
+                    Line(shape) => rest = rest.max(coverage_of(shape, p, half, unit)),
+                    Hot(shape) => point = point.max(coverage_of(shape, p, half, unit)),
+                    Area(shape, grown) => rest = rest.max(area(outside(shape, p) - grown)),
+                    HotArea(shape, grown) => point = point.max(area(outside(shape, p) - grown)),
+                    Stroke(shape, wide) => rest = rest.max(coverage_of(shape, p, own(*wide), unit)),
+                    Clear(shape, grown) => {
+                        let left = 1.0 - area(outside(shape, p) - grown);
+                        (rest, point) = (rest.min(left), point.min(left));
+                    }
+                    Notch(shape, wide) => {
+                        let left = 1.0 - coverage_of(shape, p, own(*wide), unit);
+                        (rest, point) = (rest.min(left), point.min(left));
+                    }
                 }
             }
+            let amount = match cut {
+                Some(Cut::Rest) => rest,
+                Some(Cut::Point) => point,
+                _ => rest.max(point),
+            };
             coverage[((py - y0) * w + (px - x0)) as usize] = (amount * 255.0).round() as u8;
         }
     }
@@ -750,23 +1140,48 @@ fn blend_mask(buffer: &Backbuffer, mask: &Mask, left: i32, top: i32, ink: Rgb) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn every_symbol_orbit_uses_is_drawn() {
-        // Every symbol named in rows.rs, so a new one can't quietly come from the thin icon font.
-        let named: Vec<(&str, char)> = include_str!("rows.rs")
+    /// Every symbol named in rows.rs.
+    fn named_symbols() -> Vec<(&'static str, char)> {
+        include_str!("rows.rs")
             .lines()
             .filter_map(|line| {
                 let (name, value) = line.trim().strip_prefix("pub const GLYPH_")?.split_once(": char = '\\u{")?;
                 Some((name, char::from_u32(u32::from_str_radix(value.split('}').next()?, 16).ok()?)?))
             })
-            .collect();
+            .collect()
+    }
+
+    /// Those, and the ones named only where they're used.
+    const UNNAMED: [char; 7] = ['\u{E72E}', '\u{E708}', '\u{E751}', '\u{E74A}', '\u{E74B}', '\u{E72A}', '\u{E8A5}'];
+
+    #[test]
+    fn every_symbol_orbit_uses_is_drawn() {
+        // So a new one can't quietly come from the thin icon font.
+        let named = named_symbols();
         assert!(named.len() > 50, "found {}", named.len());
         for (name, glyph) in named {
             assert!(has(glyph), "GLYPH_{name} ({:X}) isn't drawn", glyph as u32);
         }
-        for glyph in ['\u{E72E}', '\u{E708}', '\u{E751}', '\u{E74A}', '\u{E74B}', '\u{E72A}', '\u{E8A5}'] {
+        for glyph in UNNAMED {
             assert!(has(glyph), "{:X}", glyph as u32);
         }
+    }
+
+    #[test]
+    fn every_symbol_is_drawn_in_the_styles_that_fill_their_place() {
+        let ink = crate::gfx::Rgb(230, 230, 236);
+        let drawn = |glyph: char, cut: Cut| {
+            let buffer = crate::gfx::Backbuffer::new(40, 40).unwrap();
+            assert!(draw_cut(&buffer, glyph, 24.0, cut, ink, RECT { left: 8, top: 8, right: 32, bottom: 32 }), "{:X} {cut:?}", glyph as u32);
+            buffer.snapshot().iter().filter(|&&pixel| pixel != 0).count()
+        };
+        for glyph in named_symbols().into_iter().map(|each| each.1).chain(UNNAMED) {
+            let (whole, rest, point, solid) = (drawn(glyph, Cut::Whole), drawn(glyph, Cut::Rest), drawn(glyph, Cut::Point), drawn(glyph, Cut::Solid));
+            assert!(whole > 20 && solid > 20, "{:X}: {whole} in line, {solid} solid", glyph as u32);
+            // The part picked out is never all of a symbol, and with it the rest makes the whole.
+            assert!(rest > 20 && rest + point >= whole, "{:X}: {rest} and {point} of {whole}", glyph as u32);
+        }
+        forget_masks();
     }
 
     /// Draws the symbols named in ORBIT_SYMBOLS (as hex code points, comma separated) to the raw
@@ -787,6 +1202,46 @@ mod tests {
             assert!(draw(&sheet, *glyph, 48.0, false, ink, big, crate::text::Align::Center), "{:X}", *glyph as u32);
             let small = RECT { left: x, top: y + 70, right: x + cell_w, bottom: y + 94 };
             draw(&sheet, *glyph, 15.0, false, ink, small, crate::text::Align::Center);
+        }
+        sheet.write_raw(std::path::Path::new(&out)).unwrap();
+    }
+
+    /// Every symbol Orbit names, in each way it's drawn, to the raw file named in
+    /// ORBIT_STYLE_SHEET: the first set, then the set that fills its place in one grey, with its
+    /// one part in amber, and solid in the command's colour. Each large, with the size the list
+    /// uses under it. ORBIT_STYLE_SHEET_LIGHT draws it on the light theme's background.
+    #[test]
+    #[ignore = "writes a picture for looking at"]
+    fn style_sheet() {
+        use crate::gfx::Rgb;
+        let Ok(out) = std::env::var("ORBIT_STYLE_SHEET") else { return };
+        let light = std::env::var("ORBIT_STYLE_SHEET_LIGHT").is_ok();
+        let mut named = named_symbols();
+        named.extend([("lock", '\u{E72E}'), ("sleep", '\u{E708}'), ("return", '\u{E751}'), ("up", '\u{E74A}'), ("down", '\u{E74B}'), ("forward", '\u{E72A}'), ("file", '\u{E8A5}'), ("power", '\u{E7E8}')]);
+        named.dedup_by_key(|each| each.1);
+        let mut seen = Vec::new();
+        named.retain(|each| !seen.contains(&each.1) && { seen.push(each.1); true });
+        let (across, part, cell_w, cell_h) = (5, 56, 240, 92);
+        let lines = named.len().div_ceil(across) as i32;
+        let mut sheet = crate::gfx::Backbuffer::new(across as i32 * cell_w, lines * cell_h).unwrap();
+        let (paper, grey, quiet, amber) = if light {
+            (Rgb(250, 250, 251), Rgb(78, 78, 86), Rgb(105, 105, 114), Rgb(190, 126, 10))
+        } else {
+            (Rgb(20, 20, 20), Rgb(180, 180, 180), Rgb(149, 149, 149), Rgb(249, 184, 44))
+        };
+        sheet.fill(paper);
+        for (at, (name, glyph)) in named.iter().enumerate() {
+            println!("{at:>3} {name} {:X}", *glyph as u32);
+            let (x, y) = ((at % across) as i32 * cell_w + 8, (at / across) as i32 * cell_h);
+            let colour = crate::rows::coloured_symbol(crate::rows::tile_colors(*glyph), !light);
+            for (size, top, tall) in [(48.0, y + 4, 52), (24.0, y + 60, 28)] {
+                let slot = |column: i32| RECT { left: x + column * part, top, right: x + (column + 1) * part, bottom: top + tall };
+                assert!(draw(&sheet, *glyph, size * 16.0 / 24.0, false, quiet, slot(0), crate::text::Align::Center), "{name}");
+                assert!(draw_cut(&sheet, *glyph, size, Cut::Whole, grey, slot(1)), "{name}");
+                assert!(draw_cut(&sheet, *glyph, size, Cut::Rest, quiet, slot(2)), "{name}");
+                assert!(draw_cut(&sheet, *glyph, size, Cut::Point, amber, slot(2)), "{name}");
+                assert!(draw_cut(&sheet, *glyph, size, Cut::Solid, colour, slot(3)), "{name}");
+            }
         }
         sheet.write_raw(std::path::Path::new(&out)).unwrap();
     }

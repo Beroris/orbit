@@ -7,6 +7,7 @@ pub mod calc;
 pub mod currency;
 pub mod emoji;
 pub mod extension;
+pub mod games;
 pub mod github;
 pub mod hotkeys;
 pub mod import;

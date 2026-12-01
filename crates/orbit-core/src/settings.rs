@@ -47,6 +47,8 @@ pub struct Settings {
     pub speedtest_accepted: bool,
     /// How the typing test is set up, and the best result for each kind of test.
     pub typing: crate::typing::TypingSettings,
+    /// The best score in each of the small games, by the game's id.
+    pub game_best: BTreeMap<String, u32>,
     pub launch_at_login: bool,
     /// Look for a new version on GitHub, once a day.
     pub check_updates: bool,
@@ -152,6 +154,8 @@ pub struct LauncherSettings {
     /// Which screen the launcher opens on.
     #[serde(deserialize_with = "or_default")]
     pub screen: LauncherScreen,
+    /// Tabs under the search box that narrow it to apps, commands, quicklinks or notes.
+    pub scope_tabs: bool,
 }
 
 /// Which screen the launcher opens on.
@@ -336,6 +340,12 @@ pub enum IconStyle {
     GreyTiles,
     /// The symbol in its colour, on a faint square of that colour.
     TintedTiles,
+    /// A bigger, rounder symbol that fills its place, every one in the same grey.
+    Grey,
+    /// The same, with one part of each symbol in amber.
+    Amber,
+    /// A filled shape in the command's own colour.
+    Solid,
 }
 
 /// Apps that commonly hold secrets. A best effort, not a guarantee: see docs/PRIVACY.md.
@@ -389,6 +399,7 @@ impl Default for Settings {
             weather_place: None,
             speedtest_accepted: false,
             typing: Default::default(),
+            game_best: BTreeMap::new(),
             launch_at_login: false,
             check_updates: true,
             onboarded: false,
@@ -402,7 +413,7 @@ impl Default for LauncherSettings {
         LauncherSettings {
             hotkey: None,
             preserve_query: false,
-            max_visible_rows: 8,
+            max_visible_rows: 9,
             focus_running_app: true,
             hotkey_toggles_app: true,
             keyboard: crate::vim::KeyboardMode::Standard,
@@ -414,6 +425,7 @@ impl Default for LauncherSettings {
             excluded_apps: Vec::new(),
             pass_through_in_games: true,
             screen: LauncherScreen::Active,
+            scope_tabs: false,
         }
     }
 }
@@ -578,6 +590,11 @@ mod tests {
         s.icon_style = IconStyle::TintedTiles;
         assert!(s.to_json().contains(r#""icon_style": "tinted_tiles""#), "{}", s.to_json());
         assert_eq!(Settings::parse(&s.to_json()).0.icon_style, IconStyle::TintedTiles);
+        for (style, name) in [(IconStyle::Grey, "grey"), (IconStyle::Amber, "amber"), (IconStyle::Solid, "solid")] {
+            s.icon_style = style;
+            assert!(s.to_json().contains(&format!("\"icon_style\": \"{name}\"")), "{name}");
+            assert_eq!(Settings::parse(&s.to_json()).0.icon_style, style);
+        }
         // A style from a later version loses only itself.
         let (parsed, outcome) = Settings::parse(r#"{"icon_style":"neon","low_resource_mode":true}"#);
         assert!(matches!(outcome, LoadOutcome::Loaded));

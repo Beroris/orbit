@@ -212,16 +212,9 @@ pub struct Slide {
     key: u64,
     /// Where the list was scrolled to when last drawn.
     at: Option<usize>,
-    /// How far below its place the list is drawn, in pixels. Less than nothing is above it.
+    /// How far below its place the list is drawn, in pixels. Less than nothing is above it. The
+    /// selection's highlight is as far from its place: it stays on its row.
     shift: f32,
-    /// The same for the selection's highlight, which isn't always the same distance: scrolling
-    /// can push it onto another row, and then it has less far to go than the rows do.
-    lift: f32,
-    /// Where the highlight's own place was when last drawn.
-    seen: Option<i32>,
-    /// The list was scrolled since the last frame, and the highlight has yet to hear of it.
-    turned: bool,
-    least: f32,
     last: Option<Instant>,
 }
 
@@ -236,39 +229,14 @@ impl Slide {
         if let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last).as_secs_f32();
             self.shift = glide_step(self.shift, 0.0, elapsed, SCROLL_EASE_MS, least);
-            self.lift = glide_step(self.lift, 0.0, elapsed, SCROLL_EASE_MS, least);
         }
         self.last = Some(now);
-        self.least = least;
-        self.turned = was != scroll;
-        if self.turned {
+        if was != scroll {
             // What's drawn stays where it was, and sets off from there.
             self.shift = glide_step(self.shift + span(was, scroll) as f32, 0.0, SCROLL_HEAD_START, SCROLL_EASE_MS, least);
             self.at = Some(scroll);
         }
         self.shift.round() as i32
-    }
-
-    /// How far below its place to draw the selection's highlight, whose place this frame starts
-    /// at `top`. After a scroll it carries on from where it was, whichever row it's on now: with
-    /// its row if that's the same one, and hardly moving if the scroll pushed it onto the next.
-    pub fn carry(&mut self, top: i32) -> i32 {
-        if self.turned {
-            self.turned = false;
-            self.lift = match self.seen {
-                Some(seen) => glide_step(seen as f32 + self.lift - top as f32, 0.0, SCROLL_HEAD_START, SCROLL_EASE_MS, self.least),
-                None => self.shift,
-            };
-        }
-        self.seen = Some(top);
-        self.lift.round() as i32
-    }
-
-    /// There's no highlight this frame.
-    pub fn carry_nothing(&mut self) {
-        self.turned = false;
-        self.seen = None;
-        self.lift = 0.0;
     }
 
     /// How far below its place the list was last drawn.
@@ -277,7 +245,7 @@ impl Slide {
     }
 
     pub fn moving(&self) -> bool {
-        self.shift != 0.0 || self.lift != 0.0
+        self.shift != 0.0
     }
 
     /// The list is where it's scrolled to, at once.
@@ -319,12 +287,15 @@ pub struct Motion {
     pub page: Option<u64>,
     /// The last frame drawn wasn't the final one: something was still on its way.
     pub unsettled: bool,
+    /// One of the small games is being played, which needs a frame every time the screen can show one.
+    pub playing: bool,
 }
 
 impl Motion {
     /// Whether anything drawn inside the launcher is still on its way.
     pub fn moving(&self, now: Instant) -> bool {
-        self.selection.moving(now)
+        self.playing
+            || self.selection.moving(now)
             || self.menu_selection.moving(now)
             || self.caret.moving(now)
             || self.menu_open.is_some_and(|(_, start)| start.is_some_and(|start| progress(start, MENU, now) < 1.0))
@@ -613,26 +584,6 @@ mod tests {
         slide.aim(1, 5, rows_apart, start, true, 160.0);
         assert_eq!(slide.aim(2, 0, rows_apart, start, true, 160.0), 0, "another list");
         assert!(!slide.moving());
-    }
-
-    #[test]
-    fn the_highlight_stays_with_its_row_or_stays_put() {
-        let start = Instant::now();
-        // The selected row is the same one, 88 pixels higher: the highlight rides up with it.
-        let mut slide = Slide::default();
-        slide.aim(1, 0, rows_apart, start, true, 160.0);
-        assert_eq!(slide.carry(300), 0);
-        let shift = slide.aim(1, 2, rows_apart, start, true, 160.0);
-        assert_eq!(slide.carry(300 - 88), shift, "exactly as far from its place as the rows are");
-        let shift = slide.aim(1, 2, rows_apart, start + Duration::from_millis(40), true, 160.0);
-        assert_eq!(slide.carry(300 - 88), shift, "all the way there");
-        // The selection was on the top row, which scrolled away, so it's on the new top row: the
-        // highlight's place hasn't moved, and nor does it, while the rows go by under it.
-        let mut slide = Slide::default();
-        slide.aim(1, 0, rows_apart, start, true, 160.0);
-        assert_eq!(slide.carry(70), 0);
-        assert!(slide.aim(1, 2, rows_apart, start, true, 160.0) > 0);
-        assert_eq!(slide.carry(70), 0);
     }
 
     #[test]

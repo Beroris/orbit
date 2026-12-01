@@ -39,6 +39,8 @@ pub const GLYPH_CALC: char = '\u{E8EF}';
 pub const GLYPH_CURRENCY: char = '\u{E825}';
 pub const GLYPH_WEATHER: char = '\u{E706}';
 pub const GLYPH_SPEED: char = '\u{EC4A}';
+/// A game controller, for the small games.
+pub const GLYPH_GAME: char = '\u{E7FC}';
 pub const GLYPH_LINK: char = '\u{E71B}';
 pub const GLYPH_WEB: char = '\u{E774}';
 pub const GLYPH_COPY: char = '\u{E8C8}';
@@ -165,6 +167,7 @@ pub fn tile_colors(glyph: char) -> (Rgb, Rgb) {
         GLYPH_NOTE => YELLOW,
         GLYPH_SNIPPET | GLYPH_IMAGE => VIOLET,
         GLYPH_SPEED => PURPLE,
+        GLYPH_GAME => ORANGE,
         GLYPH_TYPING => YELLOW,
         GLYPH_CLIPBOARD => TEAL,
         GLYPH_CALC | GLYPH_COMMAND | GLYPH_KEYBOARD => INDIGO,
@@ -194,7 +197,8 @@ pub fn tile_colors(glyph: char) -> (Rgb, Rgb) {
 
 /// How Orbit's own commands' symbols are drawn: the setting, kept where every window draws from.
 static ICON_STYLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-const ICON_STYLES: [IconStyle; 4] = [IconStyle::Plain, IconStyle::Coloured, IconStyle::GreyTiles, IconStyle::TintedTiles];
+const ICON_STYLES: [IconStyle; 7] =
+    [IconStyle::Plain, IconStyle::Coloured, IconStyle::GreyTiles, IconStyle::TintedTiles, IconStyle::Grey, IconStyle::Amber, IconStyle::Solid];
 
 pub fn icon_style() -> IconStyle {
     ICON_STYLES[ICON_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize % ICON_STYLES.len()]
@@ -203,6 +207,13 @@ pub fn icon_style() -> IconStyle {
 pub fn set_icon_style(style: IconStyle) {
     let at = ICON_STYLES.iter().position(|each| *each == style).unwrap_or(0);
     ICON_STYLE.store(at as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::symbols::set_redrawn(fills_its_place(style));
+}
+
+/// Whether a style draws the bigger symbols that fill their place, rather than the first, smaller
+/// set.
+pub fn fills_its_place(style: IconStyle) -> bool {
+    matches!(style, IconStyle::Grey | IconStyle::Amber | IconStyle::Solid)
 }
 
 /// A symbol drawn in its colour, light enough to read on dark and deep enough on light.
@@ -273,7 +284,16 @@ pub struct Row {
     pub keys: Option<String>,
     /// Text on the right in place of `kind`, for rows whose kind isn't known in advance.
     pub accessory: Option<String>,
+    /// Which group of a menu's entries it's in. A menu draws a line between one group and the next.
+    pub group: u8,
 }
+
+/// A menu's entries that do something with the item: open it, copy it, show where it is.
+pub const GROUP_USE: u8 = 0;
+/// Those that arrange it: favourites, its hotkey and alias, pinning, editing.
+pub const GROUP_KEEP: u8 = 1;
+/// Those that take it away, last, where they're hardest to pick by mistake.
+pub const GROUP_AWAY: u8 = 2;
 
 impl Row {
     pub fn info(title: impl Into<String>, subtitle: impl Into<String>, glyph: char) -> Row {
@@ -287,6 +307,7 @@ impl Row {
             primary: None,
             keys: None,
             accessory: None,
+            group: GROUP_USE,
         }
     }
 
@@ -306,6 +327,24 @@ impl Row {
         self.keys = Some(keys.into());
         self
     }
+
+    /// The same entry, among those that arrange the item.
+    pub fn kept(mut self) -> Row {
+        self.group = GROUP_KEEP;
+        self
+    }
+
+    /// The same entry, among those that take the item away.
+    pub fn away(mut self) -> Row {
+        self.group = GROUP_AWAY;
+        self
+    }
+}
+
+/// Puts a menu's entries in their groups, each group in the order its entries were given.
+pub fn in_groups(mut menu: Vec<Row>) -> Vec<Row> {
+    menu.sort_by_key(|row| row.group);
+    menu
 }
 
 /// Everything a row can do. Rows are rebuilt per keystroke, so these stay cheap to clone.
@@ -362,6 +401,8 @@ pub enum Op {
     LinkArgsNext,
     /// Insert the snippet with clipboard content the user has just reviewed.
     InsertPending,
+    /// Enter in one of the small games: start it, pause it, carry on, or play again.
+    GameEnter,
     /// Start listening for a new hotkey for this item.
     RecordHotkey { action: Action, title: String },
     ClearHotkey(Action),
@@ -491,6 +532,8 @@ pub fn primary_label(op: &Op) -> &'static str {
         Op::SpeedTestStart => "Start test",
         Op::SpeedTestStop => "Stop",
         Op::TypingRestart => "New test",
+        // The footer says what Enter does to the game as it is: start it, pause it, play again.
+        Op::GameEnter => "Play",
         Op::TypingMode(_) | Op::TypingWords(_) => "Choose",
         Op::TypingPunctuation | Op::TypingNumbers => "Switch",
         Op::TimerStart(_) | Op::StopwatchStart => "Start",
@@ -683,12 +726,13 @@ pub struct HotkeyChoice {
 fn hotkey_rows(out: &mut Vec<Row>, row: &Row, choice: Option<HotkeyChoice>) {
     let Some(HotkeyChoice { action, current }) = choice else { return };
     let record = Op::RecordHotkey { action: action.clone(), title: row.title.clone() };
+    // Neither shows the item's own hotkey: a menu entry's keys are the ones that run that entry.
     match current {
-        Some(label) => {
-            out.push(Row::op("Change hotkey…", "", GLYPH_KEYBOARD, record).with_keys(label));
-            out.push(Row::op("Remove hotkey", "", GLYPH_DELETE, Op::ClearHotkey(action)));
+        Some(_) => {
+            out.push(Row::op("Change hotkey…", "", GLYPH_KEYBOARD, record).kept());
+            out.push(Row::op("Remove hotkey", "", GLYPH_DELETE, Op::ClearHotkey(action)).kept());
         }
-        None => out.push(Row::op("Set hotkey…", "", GLYPH_KEYBOARD, record)),
+        None => out.push(Row::op("Set hotkey…", "", GLYPH_KEYBOARD, record).kept()),
     }
 }
 
@@ -710,34 +754,34 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
                 out.push(Row::op("Open a new window", "", GLYPH_NEW_WINDOW, Op::AppNewWindow(id.to_string())).with_keys("Ctrl+Enter"));
                 out.push(Row::op("Run as administrator", "", GLYPH_SHIELD, Op::AppAsAdmin(id.to_string())).with_keys("Ctrl+Shift+Enter"));
                 out.push(Row::op("Open file location", "", GLYPH_FOLDER, Op::AppFolder(id.to_string())).with_keys("Ctrl+Shift+E"));
-                // No key for this one, so it can only be chosen on purpose.
-                if row.kind == "Switch to" {
-                    out.push(Row::op("End task", "Closes it without asking about unsaved work", GLYPH_END_TASK, Op::AppEndTask(id.to_string())));
-                }
+            }
+            if is_pinned {
+                out.push(Row::op("Remove from favourites", "", GLYPH_STAR_FILLED, Op::TogglePin(key.clone())).with_keys("Ctrl+Shift+F").kept());
+                out.push(Row::op("Move up in favourites", "", GLYPH_ARROW_UP, Op::MoveFavorite(key.clone(), -1)).with_keys("Ctrl+Shift+Up").kept());
+                out.push(Row::op("Move down in favourites", "", GLYPH_ARROW_DOWN, Op::MoveFavorite(key.clone(), 1)).with_keys("Ctrl+Shift+Down").kept());
+            } else {
+                out.push(Row::op("Add to favourites", "", GLYPH_STAR, Op::TogglePin(key.clone())).with_keys("Ctrl+Shift+F").kept());
             }
             hotkey_rows(&mut out, row, hotkey);
-            if is_pinned {
-                out.push(Row::op("Remove from favourites", "", GLYPH_STAR_FILLED, Op::TogglePin(key.clone())).with_keys("Ctrl+Shift+F"));
-                out.push(Row::op("Move up in favourites", "", GLYPH_ARROW_UP, Op::MoveFavorite(key.clone(), -1)).with_keys("Ctrl+Shift+Up"));
-                out.push(Row::op("Move down in favourites", "", GLYPH_ARROW_DOWN, Op::MoveFavorite(key.clone(), 1)).with_keys("Ctrl+Shift+Down"));
-            } else {
-                out.push(Row::op("Add to favourites", "", GLYPH_STAR, Op::TogglePin(key.clone())).with_keys("Ctrl+Shift+F"));
+            out.push(Row::op("Set alias…", "", GLYPH_TAG, Op::AliasPrompt { key: key.clone(), title: row.title.clone() }).with_keys("Ctrl+Shift+A").kept());
+            out.push(Row::op("Hide from search", "", GLYPH_HIDE, Op::HideItem(key.clone())).with_keys("Ctrl+Shift+H").away());
+            // No key for this one, so it can only be chosen on purpose, and it's the very last.
+            if let (Some(id), "Switch to") = (app_item_id, row.kind) {
+                out.push(Row::op("End task", "Closes it without asking about unsaved work", GLYPH_END_TASK, Op::AppEndTask(id.to_string())).away());
             }
-            out.push(Row::op("Set alias…", "", GLYPH_TAG, Op::AliasPrompt { key: key.clone(), title: row.title.clone() }).with_keys("Ctrl+Shift+A"));
-            out.push(Row::op("Hide from search", "", GLYPH_HIDE, Op::HideItem(key.clone())).with_keys("Ctrl+Shift+H"));
         }
         RowSource::Note { id, pinned } => {
             out.push(Row::op("Copy contents", "", GLYPH_COPY, Op::NoteCopy(*id)).with_keys("Ctrl+Enter"));
             hotkey_rows(&mut out, row, hotkey);
             let label = if *pinned { "Unpin note" } else { "Pin note" };
-            out.push(Row::op(label, "", GLYPH_PIN, Op::NotePin(*id, !*pinned)).with_keys("Ctrl+Shift+P"));
-            out.push(Row::op("Move to trash", "Kept for 30 days", GLYPH_DELETE, Op::NoteTrash(*id)).with_keys("Ctrl+Shift+Del"));
+            out.push(Row::op(label, "", GLYPH_PIN, Op::NotePin(*id, !*pinned)).with_keys("Ctrl+Shift+P").kept());
+            out.push(Row::op("Move to trash", "Kept for 30 days", GLYPH_DELETE, Op::NoteTrash(*id)).with_keys("Ctrl+Shift+Del").away());
         }
         RowSource::Snippet { id } => {
             out.push(Row::op("Copy text", "", GLYPH_COPY, Op::SnippetCopy(*id)).with_keys("Ctrl+Enter"));
             hotkey_rows(&mut out, row, hotkey);
-            out.push(Row::op("Edit snippet", "", GLYPH_EDIT, Op::SnippetEdit(*id)).with_keys("Ctrl+E"));
-            out.push(Row::op("Delete snippet", "", GLYPH_DELETE, Op::SnippetDelete(*id)).with_keys("Ctrl+Shift+Del"));
+            out.push(Row::op("Edit snippet", "", GLYPH_EDIT, Op::SnippetEdit(*id)).with_keys("Ctrl+E").kept());
+            out.push(Row::op("Delete snippet", "", GLYPH_DELETE, Op::SnippetDelete(*id)).with_keys("Ctrl+Shift+Del").away());
         }
         RowSource::Clip { id, pinned, kind, formatted } => {
             match kind {
@@ -751,8 +795,8 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
             }
             out.push(Row::op("Copy", "", GLYPH_COPY, Op::ClipCopy(*id)).with_keys("Ctrl+Enter"));
             let label = if *pinned { "Unpin" } else { "Pin" };
-            out.push(Row::op(label, "", GLYPH_PIN, Op::ClipPin(*id, !*pinned)).with_keys("Ctrl+Shift+P"));
-            out.push(Row::op("Delete from history", "", GLYPH_DELETE, Op::ClipDelete(*id)).with_keys("Ctrl+Shift+Del"));
+            out.push(Row::op(label, "", GLYPH_PIN, Op::ClipPin(*id, !*pinned)).with_keys("Ctrl+Shift+P").kept());
+            out.push(Row::op("Delete from history", "", GLYPH_DELETE, Op::ClipDelete(*id)).with_keys("Ctrl+Shift+Del").away());
         }
         RowSource::Secret { tool, id, url } => {
             if *tool == Tool::OnePassword {
@@ -765,12 +809,12 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
             } else {
                 out.push(Row::op("Copy code", "", GLYPH_COPY, Op::CopySecret { tool: *tool, id: id.clone(), field: Field::OneTimeCode }).with_keys("Ctrl+Enter"));
             }
-            out.push(Row::op("Refresh the list", "", GLYPH_REFRESH, Op::RefreshVault(*tool)).with_keys("Ctrl+R"));
+            out.push(Row::op("Refresh the list", "", GLYPH_REFRESH, Op::RefreshVault(*tool)).with_keys("Ctrl+R").kept());
         }
         RowSource::Emoji { at, pinned } => {
             out.push(Row::op("Copy", "", GLYPH_COPY, Op::EmojiCopy(*at)).with_keys("Ctrl+Enter"));
             let label = if *pinned { "Unpin" } else { "Pin to the top" };
-            out.push(Row::op(label, "", GLYPH_PIN, Op::EmojiPin(*at, !*pinned)).with_keys("Ctrl+Shift+P"));
+            out.push(Row::op(label, "", GLYPH_PIN, Op::EmojiPin(*at, !*pinned)).with_keys("Ctrl+Shift+P").kept());
             out.push(Row::op("Copy code point", "", GLYPH_COPY, Op::EmojiCopyCode(*at)).with_keys("Ctrl+Shift+C"));
         }
         RowSource::Answer { other, other_formatted, reverse, .. } => {
@@ -796,21 +840,21 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
             if let Some(url) = url {
                 out.push(Row::op("Open result on Speedtest.net", "", GLYPH_OPEN, Op::OpenUrl(url.clone())).with_keys("Ctrl+O"));
             }
-            out.push(Row::op("Ookla\u{2019}s End User License Agreement", "", GLYPH_FILE, Op::OpenUrl(crate::speedtest::EULA.into())));
-            out.push(Row::op("Ookla\u{2019}s Terms of Use", "", GLYPH_FILE, Op::OpenUrl(crate::speedtest::TERMS.into())));
-            out.push(Row::op("Ookla\u{2019}s Privacy Policy", "", GLYPH_SHIELD, Op::OpenUrl(crate::speedtest::PRIVACY.into())));
+            out.push(Row::op("Ookla\u{2019}s End User License Agreement", "", GLYPH_FILE, Op::OpenUrl(crate::speedtest::EULA.into())).kept());
+            out.push(Row::op("Ookla\u{2019}s Terms of Use", "", GLYPH_FILE, Op::OpenUrl(crate::speedtest::TERMS.into())).kept());
+            out.push(Row::op("Ookla\u{2019}s Privacy Policy", "", GLYPH_SHIELD, Op::OpenUrl(crate::speedtest::PRIVACY.into())).kept());
         }
         RowSource::TypingTest { summary, options } => typing_rows(&mut out, summary.as_deref(), options),
         RowSource::Clock { stopwatch: false, started, .. } => {
             if *started {
                 out.push(Row::op("Add 1 minute", "", GLYPH_ADD, Op::TimerAdd(60)));
                 out.push(Row::op("Add 5 minutes", "", GLYPH_ADD, Op::TimerAdd(300)));
-                out.push(Row::op("Cancel timer", "", GLYPH_END_TASK, Op::TimerCancel).with_keys("Ctrl+Shift+Del"));
+                out.push(Row::op("Cancel timer", "", GLYPH_END_TASK, Op::TimerCancel).with_keys("Ctrl+Shift+Del").away());
             }
         }
         RowSource::Clock { stopwatch: true, started, .. } => {
             if *started {
-                out.push(Row::op("Reset", "", GLYPH_RESET, Op::StopwatchReset).with_keys("Ctrl+Shift+Del"));
+                out.push(Row::op("Reset", "", GLYPH_RESET, Op::StopwatchReset).with_keys("Ctrl+Shift+Del").away());
             }
         }
         RowSource::Colour(colour) => {
@@ -830,8 +874,8 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
             if !*is_folder {
                 out.push(Row::op("Open with\u{2026}", "", GLYPH_OPEN_WITH, Op::OpenFileWith(path.clone())).with_keys("Ctrl+O"));
             }
-            out.push(Row::op("Copy path", path.clone(), GLYPH_TEXT, Op::CopyPath(path.clone())).with_keys("Ctrl+Shift+C"));
-            out.push(Row::op(if *is_folder { "Copy folder" } else { "Copy file" }, "To paste into a folder or an email", GLYPH_COPY, Op::CopyFile(path.clone())).with_keys("Ctrl+Shift+F"));
+            out.push(Row::op("Copy path", path.clone(), GLYPH_TEXT, Op::CopyPath(path.clone())).with_keys("Ctrl+Shift+C").kept());
+            out.push(Row::op(if *is_folder { "Copy folder" } else { "Copy file" }, "To paste into a folder or an email", GLYPH_COPY, Op::CopyFile(path.clone())).with_keys("Ctrl+Shift+F").kept());
             if *is_folder {
                 out.push(Row::op("Open in Terminal", "", GLYPH_COMMAND, Op::TerminalHere(path.clone())).with_keys("Ctrl+Shift+T"));
             }
@@ -853,7 +897,7 @@ pub fn menu_for(row: &Row, app_item_id: Option<&str>, is_pinned: bool, hotkey: O
             }
         }
     }
-    out
+    in_groups(out)
 }
 
 pub fn time_ago(unix: i64, now: i64) -> String {
@@ -1114,7 +1158,7 @@ mod tests {
     }
 
     #[test]
-    fn menus_offer_a_hotkey_and_show_the_current_one() {
+    fn menus_offer_a_hotkey_without_showing_it_as_a_shortcut() {
         let app = Row {
             source: RowSource::Catalog { item: 0, key: "app:x".into() },
             primary: Some(Op::RunItem { item: 0, key: "app:x".into() }),
@@ -1127,7 +1171,7 @@ mod tests {
 
         let bound = menu_for(&app, Some("x"), false, Some(HotkeyChoice { action, current: Some("Hyper+C".into()) }));
         let change = bound.iter().find(|r| r.title == "Change hotkey…").unwrap();
-        assert_eq!(change.keys.as_deref(), Some("Hyper+C"));
+        assert_eq!(change.keys, None, "the item's hotkey isn't a key for this entry");
         assert!(bound.iter().any(|r| r.title == "Remove hotkey"));
     }
 

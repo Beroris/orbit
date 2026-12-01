@@ -101,9 +101,38 @@ pub fn word_starts(original: &str) -> u64 {
     starts
 }
 
+/// What's left of `name` after `typed`, when `typed` is how it starts, whatever the case: "refox"
+/// for "fi" and "Firefox". This is what the search box offers to finish. Nothing when `typed` is
+/// empty, isn't the start of the name, or is already all of it.
+pub fn completion<'a>(name: &'a str, typed: &str) -> Option<&'a str> {
+    if typed.is_empty() {
+        return None;
+    }
+    let mut rest = name.char_indices();
+    for c in typed.chars() {
+        let (_, n) = rest.next()?;
+        if !n.to_lowercase().eq(c.to_lowercase()) {
+            return None;
+        }
+    }
+    rest.next().map(|(at, _)| &name[at..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_finished_from_how_it_starts() {
+        assert_eq!(completion("Firefox", "fi"), Some("refox"));
+        assert_eq!(completion("Firefox", "FI"), Some("refox"), "whatever the case typed");
+        assert_eq!(completion("Visual Studio Code", "visual "), Some("Studio Code"), "a space typed is part of the name");
+        assert_eq!(completion("Firefox", "fox"), None, "only from the start");
+        assert_eq!(completion("Firefox", "firefox"), None, "nothing is left to offer");
+        assert_eq!(completion("Firefox", "firefoxes"), None);
+        assert_eq!(completion("Firefox", ""), None);
+        assert_eq!(completion("Über", "ü"), Some("ber"), "letters outside ASCII keep their place");
+    }
 
     #[test]
     fn folds_case_and_diacritics() {

@@ -306,6 +306,7 @@ pub fn glyph_for_builtin(command: Builtin) -> char {
         Builtin::ShowHelp => '\u{E897}',
         Builtin::SpeedTest => crate::rows::GLYPH_SPEED,
         Builtin::TypingTest => crate::rows::GLYPH_TYPING,
+        Builtin::Snake | Builtin::OrbitRun | Builtin::StarDrift => crate::rows::GLYPH_GAME,
         Builtin::Weather => crate::rows::GLYPH_WEATHER,
         Builtin::WindowLeft => crate::rows::GLYPH_WIN_LEFT,
         Builtin::WindowRight => crate::rows::GLYPH_WIN_RIGHT,
