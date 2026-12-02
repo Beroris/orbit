@@ -3,8 +3,8 @@
 
 use crate::rows::Row;
 
-pub const COLUMNS: usize = 10;
-pub const CELL_DIP: i32 = 64;
+pub const COLUMNS: usize = 12;
+pub const CELL_DIP: i32 = 52;
 pub const HEADER_DIP: i32 = 30;
 
 /// One line down the grid.
@@ -150,35 +150,35 @@ mod tests {
 
     #[test]
     fn lines_break_at_titles_and_at_the_edge() {
-        let grid = Grid::new(&rows(&[12, 3]), 400);
+        let grid = Grid::new(&rows(&[14, 3]), 400);
         assert_eq!(
             grid.lines,
             [
                 Line::Title(0),
-                Line::Cells { start: 1, count: 10 },
-                Line::Cells { start: 11, count: 2 },
-                Line::Title(13),
-                Line::Cells { start: 14, count: 3 },
+                Line::Cells { start: 1, count: 12 },
+                Line::Cells { start: 13, count: 2 },
+                Line::Title(15),
+                Line::Cells { start: 16, count: 3 },
             ]
         );
     }
 
     #[test]
     fn moving_down_keeps_the_column_and_skips_titles() {
-        let grid = Grid::new(&rows(&[12, 3]), 400);
-        assert_eq!(grid.row_vertically(5, 1), 12, "a short line: the nearest tile on it");
-        assert_eq!(grid.row_vertically(11, 1), 14, "over the title");
-        assert_eq!(grid.row_vertically(14, -1), 11);
-        assert_eq!(grid.row_vertically(16, 1), 16, "nothing below");
+        let grid = Grid::new(&rows(&[14, 3]), 400);
+        assert_eq!(grid.row_vertically(5, 1), 14, "a short line: the nearest tile on it");
+        assert_eq!(grid.row_vertically(13, 1), 16, "over the title");
+        assert_eq!(grid.row_vertically(16, -1), 13);
+        assert_eq!(grid.row_vertically(18, 1), 18, "nothing below");
         assert_eq!(grid.row_vertically(3, -1), 3, "only a title above");
-        assert_eq!(grid.row_vertically(1, 2), 14, "two lines down");
+        assert_eq!(grid.row_vertically(1, 2), 16, "two lines down");
     }
 
     #[test]
     fn a_click_finds_its_tile_and_titles_do_nothing() {
-        let grid = Grid::new(&rows(&[12]), 400);
+        let grid = Grid::new(&rows(&[14]), 400);
         assert_eq!(grid.row_at(0, 5, HEADER_DIP + 2, 700), Some(1));
-        assert_eq!(grid.row_at(0, 699, HEADER_DIP + 2, 700), Some(10));
+        assert_eq!(grid.row_at(0, 699, HEADER_DIP + 2, 700), Some(12));
         assert_eq!(grid.row_at(0, 5, 5, 700), None, "on a title");
         assert_eq!(grid.row_at(0, 200, HEADER_DIP + CELL_DIP + 2, 700), None, "past the end of a short line");
         assert_eq!(grid.row_at(1, 5, 2, 700), Some(1), "scrolled by one line");
@@ -197,7 +197,7 @@ mod tests {
         let grid = Grid::new(&rows(&[100, 10]), CELL_DIP * 3);
         assert_eq!(grid.scroll_to_show(1, 0), 0);
         let bottom = grid.scroll_to_show(100, 0);
-        assert!(grid.layout(bottom).iter().any(|&(line, _, _)| line == Line::Cells { start: 91, count: 10 }));
+        assert!(grid.layout(bottom).iter().any(|&(line, _, _)| line == Line::Cells { start: 97, count: 4 }));
         assert_eq!(grid.scroll_to_show(1, 5), 0, "back up, and the title comes too");
         let second = grid.scroll_to_show(102, 0);
         assert!(grid.layout(second).iter().any(|&(line, _, _)| matches!(line, Line::Cells { start: 102, .. })));

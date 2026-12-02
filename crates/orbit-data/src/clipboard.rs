@@ -229,6 +229,19 @@ impl Store {
         Ok((id, purged))
     }
 
+    /// Moves an item to the top, as if it had just been copied: used when it's pasted or copied
+    /// from history. Returns its new id, or `None` if it's gone.
+    pub fn touch_clip(&self, id: i64) -> Result<Option<i64>> {
+        let changed = self
+            .clip
+            .prepare_cached("UPDATE clip_items SET created_at = ?2 WHERE id = ?1")?
+            .execute(params![id, now_unix()])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.bump_clip(id).map(Some)
+    }
+
     fn bump_clip(&self, id: i64) -> Result<i64> {
         self.clip.execute(
             "INSERT INTO clip_items(kind, text, preview, hash, size, source_app, created_at, pinned, blob_path, width, height, html, rtf)
@@ -367,6 +380,21 @@ mod tests {
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].preview, "first");
         assert_eq!(recent[1].preview, "second");
+    }
+
+    #[test]
+    fn touching_an_item_moves_it_to_the_top_with_its_content() {
+        let s = Store::open_in_memory().unwrap();
+        let formats = Formats { html: Some(b"<b>old</b>".to_vec()), rtf: None };
+        let old = s.add_clip(&NewClip::text("old".into(), "").with_formats(formats.clone()), &POLICY).unwrap().0;
+        add(&s, "newer");
+        let moved = s.touch_clip(old).unwrap().expect("still there");
+        let recent = s.recent_clips(10).unwrap();
+        assert_eq!(recent.len(), 2);
+        assert_eq!((recent[0].id, recent[0].preview.as_str()), (moved, "old"));
+        assert_eq!(s.clip_formats(moved).unwrap(), formats);
+        assert_eq!(s.search_clips("old", 5).unwrap().len(), 1);
+        assert_eq!(s.touch_clip(old).unwrap(), None, "the old id is gone");
     }
 
     #[test]

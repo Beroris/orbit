@@ -417,6 +417,8 @@ pub struct App {
     root_tab: RootTab,
     pub hovered_button: Option<&'static str>,
     pub pressed_button: Option<&'static str>,
+    /// The left button last went down as the second click of a double click.
+    double_press: bool,
     vim_mode: VimMode,
     vim_keys: VimKeys,
     insert_target: HWND,
@@ -1142,6 +1144,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             root_tab: RootTab::All,
             hovered_button: None,
             pressed_button: None,
+            double_press: false,
             vim_mode: VimMode::Insert,
             vim_keys: VimKeys::default(),
             insert_target: HWND::default(),
@@ -1340,6 +1343,7 @@ impl App {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 // A click without moving the pointer first is using it all the same.
                 self.keyed = false;
+                self.double_press = message == WM_LBUTTONDBLCLK;
                 let (x, y) = self.panel_point(lparam);
                 self.pressed_button = self.footer_button_at(x, y);
                 if self.pressed_button.is_some() {
@@ -4605,8 +4609,17 @@ impl App {
                 self.view.scroll = scroll;
             }
             self.after_selection_change();
+            // With "select first", one click picks a result and a double click acts on it. Menus,
+            // and the pages that are lists of choices, act on one click either way.
+            let choices = matches!(self.view.scope, Scope::Actions { .. } | Scope::Confirm(_) | Scope::SetAlias { .. } | Scope::SetHotkey { .. });
+            let select_first = self.settings.launcher.click == orbit_core::settings::ClickMode::Select && !choices;
             if right {
                 self.open_action_menu();
+            } else if select_first && self.menu.is_none() && !self.double_press {
+                unsafe {
+                    let _ = SetFocus(Some(self.edit));
+                }
+                self.redraw();
             } else {
                 self.activate_selected(false, qpc());
             }

@@ -53,7 +53,7 @@ const WINDOW_RADIUS: i32 = 22;
 const ROW_RADIUS: i32 = 12;
 const TILE_RADIUS: i32 = 8;
 /// A tile in the emoji grid.
-const CELL_RADIUS: i32 = 13;
+const CELL_RADIUS: i32 = 9;
 const CAP_RADIUS: i32 = 6;
 const PILL_HEIGHT: i32 = 30;
 /// How far down the light from above reaches.
@@ -127,7 +127,7 @@ const PREVIEW_RADIUS: i32 = 8;
 const DETAIL_ROWS_FOR_IMAGES: usize = 4;
 
 // The emoji grid.
-const EMOJI_DIP: i32 = 44;
+const EMOJI_DIP: i32 = 28;
 const EMOJI_CACHE_MAX: usize = 240;
 
 /// A menu is open, so clicks in the search band are for it and not the search box. Read while `App`
@@ -155,8 +155,6 @@ const ALPHA_KEYCAP: u8 = 8;
 const ALPHA_KEYCAP_ON_SELECTION: u8 = 16;
 const ALPHA_CAP_RIM: u8 = 40;
 const ALPHA_TILE: u8 = 14;
-/// Around the selected emoji: enough to find it, without a hard box round it.
-const ALPHA_CELL_RIM: u8 = 60;
 const ALPHA_PILL: u8 = 12;
 const ALPHA_PILL_RIM: u8 = 16;
 const ALPHA_SHEEN: u8 = 4;
@@ -3217,7 +3215,7 @@ fn draw_grid(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, grid: &Gr
     let (theme, fonts, dpi) = (paint.theme, paint.fonts, paint.dpi);
     let list_top = scale(INPUT_HEIGHT + PADDING, dpi);
     let inset = scale(ROW_INSET, dpi);
-    let tile_radius = scale(CELL_RADIUS, dpi) as f32;
+    let cell_radius = scale(CELL_RADIUS, dpi) as f32;
     let size = scale(EMOJI_DIP, dpi);
 
     if list.rows.is_empty() {
@@ -3235,22 +3233,18 @@ fn draw_grid(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, grid: &Gr
             text::draw(buffer, title, &fonts.section, theme.tertiary, rect, Align::Left);
         }
     }
-    // Every tile, then the highlight over them, wherever it's got to, then the emoji over that.
+    // The emoji sit on the sheet itself, with no tile each. The one under the pointer gets a faint
+    // fill, and the selection, wherever it's got to, a clearly stronger one.
     let highlight = list.highlight.or_else(|| cells.iter().find(|cell| cell.index == list.selected).map(|cell| cell.rect));
-    for cell in cells {
-        let RECT { left, top, right, bottom } = cell.rect;
-        buffer.fill_round_rect_alpha(left, top, right - left, bottom - top, tile_radius, paint.tile.0, paint.tile.1);
-    }
     if let Some(cell) = cells.iter().find(|cell| Some(cell.index) == list.hover && cell.index != list.selected) {
-        draw_hover(buffer, paint, cell.rect, tile_radius);
+        draw_hover(buffer, paint, cell.rect, cell_radius);
     }
     if let Some(RECT { left, top, right, bottom }) = highlight {
         let (w, h) = (right - left, bottom - top);
-        // Over a tile, this comes to the same as the pressed look the selected tile used to have.
-        let lift = if paint.hc { paint.pressed } else { (paint.pressed.0, ALPHA_PRESSED - ALPHA_TILE) };
-        buffer.fill_round_rect_alpha(left, top, w, h, tile_radius, lift.0, lift.1);
-        let (rim, alpha) = if paint.hc { (theme.accent, 255) } else { (theme.overlay, ALPHA_CELL_RIM) };
-        buffer.stroke_round_rect_alpha(left, top, w, h, tile_radius, (paint.thin as f32 * 1.25).max(1.25), rim, alpha);
+        buffer.fill_round_rect_alpha(left, top, w, h, cell_radius, paint.pressed.0, paint.pressed.1);
+        if paint.hc {
+            buffer.stroke_round_rect_alpha(left, top, w, h, cell_radius, (paint.thin as f32 * 1.5).max(1.5), theme.accent, 255);
+        }
     }
     for cell in cells {
         if cache.len() >= EMOJI_CACHE_MAX && !cache.contains_key(&cell.at) {
@@ -4012,9 +4006,9 @@ mod tests {
         let (width, _) = window_size(96, 8);
         let top = INPUT_HEIGHT + PADDING;
         assert_eq!(grid_row_at(&grid, 0, ROW_INSET + 2, top + 2, width, 96), Some(0));
-        assert_eq!(grid_row_at(&grid, 0, width - ROW_INSET - 2, top + 2, width, 96), Some(9));
-        assert_eq!(grid_row_at(&grid, 0, ROW_INSET + 2, top + crate::grid::CELL_DIP + 2, width, 96), Some(10));
-        assert_eq!(grid_row_at(&grid, 0, (ROW_INSET + 2) * 2, (top + crate::grid::CELL_DIP + 2) * 2, width * 2, 192), Some(10));
+        assert_eq!(grid_row_at(&grid, 0, width - ROW_INSET - 2, top + 2, width, 96), Some(11));
+        assert_eq!(grid_row_at(&grid, 0, ROW_INSET + 2, top + crate::grid::CELL_DIP + 2, width, 96), Some(12));
+        assert_eq!(grid_row_at(&grid, 0, (ROW_INSET + 2) * 2, (top + crate::grid::CELL_DIP + 2) * 2, width * 2, 192), Some(12));
         assert_eq!(grid_row_at(&grid, 0, ROW_INSET + 2, top - 2, width, 96), None, "above the grid");
         assert_eq!(grid_row_at(&grid, 0, ROW_INSET - 2, top + 2, width, 96), None, "left of it");
     }
