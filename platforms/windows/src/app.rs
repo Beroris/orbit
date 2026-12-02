@@ -4609,11 +4609,13 @@ impl App {
                 self.view.scroll = scroll;
             }
             self.after_selection_change();
-            // A clip is picked with one click and pasted with two, so a click can't paste by mistake.
-            let clip = matches!(self.view.selected_row(), Some(Row { source: RowSource::Clip { .. }, .. }));
+            // With "select first", one click picks a result and a double click acts on it. Menus,
+            // and the pages that are lists of choices, act on one click either way.
+            let choices = matches!(self.view.scope, Scope::Actions { .. } | Scope::Confirm(_) | Scope::SetAlias { .. } | Scope::SetHotkey { .. });
+            let select_first = self.settings.launcher.click == orbit_core::settings::ClickMode::Select && !choices;
             if right {
                 self.open_action_menu();
-            } else if clip && self.menu.is_none() && !self.double_press {
+            } else if select_first && self.menu.is_none() && !self.double_press {
                 unsafe {
                     let _ = SetFocus(Some(self.edit));
                 }

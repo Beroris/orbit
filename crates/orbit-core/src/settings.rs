@@ -156,6 +156,20 @@ pub struct LauncherSettings {
     pub screen: LauncherScreen,
     /// Tabs under the search box that narrow it to apps, commands, quicklinks or notes.
     pub scope_tabs: bool,
+    /// What one click on a result does. Menus act on one click either way.
+    #[serde(deserialize_with = "or_default")]
+    pub click: ClickMode,
+}
+
+/// What one click on a result in the launcher does.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMode {
+    /// One click selects it, and a double click does its main action.
+    #[default]
+    Select,
+    /// One click does its main action.
+    Open,
 }
 
 /// Which screen the launcher opens on.
@@ -426,6 +440,7 @@ impl Default for LauncherSettings {
             pass_through_in_games: true,
             screen: LauncherScreen::Active,
             scope_tabs: false,
+            click: ClickMode::Select,
         }
     }
 }

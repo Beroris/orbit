@@ -301,6 +301,7 @@ struct Controls {
     icon_style: HWND,
     keyboard: HWND,
     keyboard_note: HWND,
+    click: HWND,
     /// What the launcher follows to choose its screen, and the picture of the screens.
     screen_mode: HWND,
     screen: HWND,
@@ -2483,6 +2484,10 @@ const KEYBOARD: &[(&str, orbit_core::vim::KeyboardMode)] = &[
     ("Standard", orbit_core::vim::KeyboardMode::Standard),
     ("Vim keys with Alt", orbit_core::vim::KeyboardMode::VimKeys),
     ("Full Vim", orbit_core::vim::KeyboardMode::Vim),
+];
+const CLICKS: &[(&str, orbit_core::settings::ClickMode)] = &[
+    ("Selects it, double-click opens", orbit_core::settings::ClickMode::Select),
+    ("Opens it", orbit_core::settings::ClickMode::Open),
 ];
 const APPEARANCE: &[(&str, Appearance)] =
     &[("Match Windows", Appearance::System), ("Light", Appearance::Light), ("Dark", Appearance::Dark)];
@@ -5785,6 +5790,7 @@ fn collect(state: &State) -> (Settings, Option<String>) {
     s.appearance = APPEARANCE[selected(c.appearance).min(APPEARANCE.len() - 1)].1;
     s.icon_style = chosen_icon_style(state);
     s.launcher.keyboard = KEYBOARD[selected(c.keyboard).min(KEYBOARD.len() - 1)].1;
+    s.launcher.click = CLICKS[selected(c.click).min(CLICKS.len() - 1)].1;
     if let Some(screen) = screen_picker::choice(c.screen) {
         s.launcher.screen = screen;
     }
@@ -7898,6 +7904,10 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         let keyboard = b.combo("Keyboard", &keyboard_names, keyboard_at, 0);
         let keyboard_note = b.note(keyboard_description(KEYBOARD[keyboard_at].1));
         b.line();
+        let click_names: Vec<&str> = CLICKS.iter().map(|c| c.0).collect();
+        let click_at = CLICKS.iter().position(|c| c.1 == settings.launcher.click).unwrap_or(0);
+        let click = b.combo("Clicking a result", &click_names, click_at, 0);
+        b.line();
         let focus_running = b.switch("Enter switches to an app that's already running", settings.launcher.focus_running_app, 0);
         b.line();
         let toggles_app = b.switch("Pressing an app's hotkey again minimizes it", settings.launcher.hotkey_toggles_app, 0);
@@ -8290,6 +8300,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             icon_style,
             keyboard,
             keyboard_note,
+            click,
             screen_mode,
             screen,
             low_resource,
