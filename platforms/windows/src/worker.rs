@@ -382,6 +382,12 @@ fn run(
                         let _ = png_for(&dir, &blob);
                     }
                     reply(Resp::Clip { kind, text, blob, purpose, formats });
+                    // Pasting or copying an item from history counts as copying it again.
+                    if matches!(purpose, Purpose::Insert | Purpose::InsertPlain | Purpose::Copy)
+                        && matches!(store.touch_clip(id), Ok(Some(_)))
+                    {
+                        reply(Resp::Changed);
+                    }
                 }
             }
             Req::ClipSetPinned { id, pinned } => {
