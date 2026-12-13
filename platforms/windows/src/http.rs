@@ -1,0 +1,136 @@
+//! Plain HTTP requests with WinHTTP, for the extensions that ask a web service or an app on this PC
+//! (AI and Spotlight). Each request is one call that blocks until the whole answer is in, so it
+//! only runs off the UI thread.
+
+use windows::Win32::Networking::WinHttp::*;
+use windows::core::PCWSTR;
+
+/// Closes a WinHTTP handle when it goes.
+struct Net(*mut core::ffi::c_void);
+
+impl Drop for Net {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// What came back: the status code and the body.
+pub struct Answer {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+
+/// Why a request didn't get an answer at all.
+#[derive(Debug, PartialEq)]
+pub enum Failure {
+    /// The address isn't one Orbit can ask.
+    BadAddress,
+    /// Nothing answered: offline, refused or timed out.
+    Unreachable,
+    /// More came back than `limit`.
+    TooBig,
+}
+
+/// The parts of `http://host:port/path` or `https://…`.
+pub(crate) fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
+    let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        (true, rest)
+    } else {
+        (false, url.strip_prefix("http://")?)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => (&rest[..at], rest[at..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => (host.to_string(), port.parse().ok()?),
+        _ => (authority.to_string(), if secure { 443 } else { 80 }),
+    };
+    (!host.is_empty()).then_some((secure, host, port, path))
+}
+
+/// Sends `method` to `url` with `headers` ("Name: value" each) and `body`, and reads at most
+/// `limit` bytes back. `wait_ms` is how long to wait for the answer to start, which for a model
+/// thinking is long.
+pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize) -> Result<Answer, Failure> {
+    let (secure, host, port, path) = split_url(url).ok_or(Failure::BadAddress)?;
+    unsafe {
+        let agent = crate::util::wide(&format!("Orbit/{}", env!("CARGO_PKG_VERSION")));
+        let session = Net(WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        if session.0.is_null() {
+            return Err(Failure::Unreachable);
+        }
+        // Resolving, connecting and sending give up quickly. Waiting for the answer can be long.
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, wait_ms as i32);
+        let host = crate::util::wide(&host);
+        let connection = Net(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0));
+        if connection.0.is_null() {
+            return Err(Failure::Unreachable);
+        }
+        let verb = crate::util::wide(method);
+        let path = crate::util::wide(&path);
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let request = Net(WinHttpOpenRequest(connection.0, PCWSTR(verb.as_ptr()), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));
+        if request.0.is_null() {
+            return Err(Failure::Unreachable);
+        }
+        let option = |option: u32, value: u32| {
+            let _ = WinHttpSetOption(Some(request.0), option, Some(&value.to_le_bytes()));
+        };
+        option(WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES);
+        option(WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH);
+        let headers: Vec<u16> = headers.iter().map(|header| format!("{header}\r\n")).collect::<String>().encode_utf16().collect();
+        let body = body.unwrap_or(&[]);
+        let length = body.len() as u32;
+        let data = (!body.is_empty()).then_some(body.as_ptr() as *const core::ffi::c_void);
+        WinHttpSendRequest(request.0, (!headers.is_empty()).then_some(&headers[..]), data, length, length, 0).map_err(|_| Failure::Unreachable)?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(|_| Failure::Unreachable)?;
+        let (mut status, mut size) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| Failure::Unreachable)?;
+        let mut body = Vec::new();
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let mut read = 0u32;
+            WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read).map_err(|_| Failure::Unreachable)?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+            if body.len() > limit {
+                return Err(Failure::TooBig);
+            }
+        }
+        Ok(Answer { status, body })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_split_into_their_parts() {
+        assert_eq!(split_url("https://api.anthropic.com/v1/messages"), Some((true, "api.anthropic.com".into(), 443, "/v1/messages".into())));
+        assert_eq!(split_url("http://127.0.0.1:4128/api/tool/play"), Some((false, "127.0.0.1".into(), 4128, "/api/tool/play".into())));
+        assert_eq!(split_url("http://localhost:11434"), Some((false, "localhost".into(), 11434, "/".into())));
+        assert_eq!(split_url("ftp://example.com/"), None);
+        assert_eq!(split_url("https://user@example.com/"), None, "no sign-in in the address");
+        assert_eq!(split_url("https://:80/"), None);
+    }
+}

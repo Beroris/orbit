@@ -679,9 +679,24 @@ pub fn form_height(form: &InlineForm, dpi: u32) -> i32 {
     height
 }
 
-/// The clipboard shows what's selected beside its list, once there's anything in it.
+/// The clipboard shows what's selected beside its list, once there's anything in it. So does an
+/// extension's list when any of its items has a detail to show, such as an answer.
 pub fn is_split(scope: &Scope, rows: &[Row]) -> bool {
-    *scope == Scope::Clipboard && rows.iter().any(|row| matches!(row.source, RowSource::Clip { .. }))
+    match scope {
+        Scope::Clipboard => rows.iter().any(|row| matches!(row.source, RowSource::Clip { .. })),
+        Scope::Extension { .. } => rows.iter().any(|row| matches!(&row.source, RowSource::Extension { detail, .. } if !detail.is_empty())),
+        _ => false,
+    }
+}
+
+/// Where an item's detail is drawn, beside the list.
+pub fn detail_room(width: i32, height: i32, dpi: u32) -> RECT {
+    RECT {
+        left: split_x(dpi) + scale(PANEL_PAD, dpi),
+        top: scale(INPUT_HEIGHT + PADDING, dpi) + scale(6, dpi),
+        right: width - scale(PANEL_PAD, dpi),
+        bottom: height - scale(FOOTER_HEIGHT, dpi) - scale(PADDING, dpi),
+    }
 }
 
 /// Where the list ends and the preview starts.
@@ -1699,7 +1714,14 @@ pub fn render(app: &mut App) {
                 if let Some(above) = above {
                     buffer.fade_back_up(0, &above, gone, whole);
                 }
-                if split {
+                if split && matches!(list.scope, Scope::Extension { .. }) {
+                    let detail = match list.rows.get(list.selected).map(|row| &row.source) {
+                        Some(RowSource::Extension { detail, .. }) => detail.as_str(),
+                        _ => "",
+                    };
+                    let scroll = if app.detail_scroll.0 == list.selected { app.detail_scroll.1 } else { 0 };
+                    app.detail_scroll = (list.selected, draw_detail_panel(buffer, &paint, detail, scroll, width, height));
+                } else if split {
                     draw_side_panel(buffer, &paint, app.clip_preview.as_deref(), width, height);
                 }
             }
@@ -3089,6 +3111,23 @@ impl FooterFade {
 }
 
 /// Beside the clipboard's list: what the selected item holds, and the facts about it.
+/// The selected item's detail beside an extension's list, scrolled down by `scroll` pixels as far as
+/// it goes. Gives back the scroll it was drawn at.
+fn draw_detail_panel(buffer: &mut Backbuffer, paint: &Paint, detail: &str, scroll: i32, width: i32, height: i32) -> i32 {
+    let (theme, fonts, dpi, thin) = (paint.theme, paint.fonts, paint.dpi, paint.thin);
+    let list_top = scale(INPUT_HEIGHT + PADDING, dpi);
+    let footer_top = height - scale(FOOTER_HEIGHT, dpi);
+    buffer.fill_rect_alpha(split_x(dpi), list_top, thin, footer_top - list_top - scale(PADDING, dpi), paint.divider.0, paint.divider.1);
+    if detail.is_empty() {
+        return 0;
+    }
+    let room = detail_room(width, height, dpi);
+    let tall = text::wrapped_height(detail, &fonts.small, room.right - room.left);
+    let scroll = scroll.clamp(0, (tall - (room.bottom - room.top)).max(0));
+    text::draw_wrapped_scrolled(buffer, detail, &fonts.small, theme.text, room, scroll);
+    scroll
+}
+
 fn draw_side_panel(buffer: &mut Backbuffer, paint: &Paint, preview: Option<&ClipPreview>, width: i32, height: i32) {
     let (theme, fonts, dpi, thin) = (paint.theme, paint.fonts, paint.dpi, paint.thin);
     let divider = split_x(dpi);

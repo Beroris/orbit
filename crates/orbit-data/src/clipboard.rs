@@ -333,6 +333,18 @@ impl Store {
         Ok(path.filter(|p| !p.is_empty()))
     }
 
+    /// Deletes every text clip that is exactly `text`, pinned or not, such as a key Orbit was given
+    /// that must not stay in history.
+    pub fn delete_clips_with_text(&self, text: &str) -> Result<usize> {
+        let hash = content_hash(text.as_bytes()) as i64;
+        let trimmed = text.trim();
+        let mut removed = self.clip.prepare_cached("DELETE FROM clip_items WHERE kind = 'text' AND hash = ?1 AND text = ?2")?.execute(params![hash, text])?;
+        if trimmed != text {
+            removed += self.clip.prepare_cached("DELETE FROM clip_items WHERE kind = 'text' AND text = ?1")?.execute(params![trimmed])?;
+        }
+        Ok(removed)
+    }
+
     /// Deletes everything not pinned, or everything if `include_pinned`. Compacts the file so
     /// deleted content does not linger in free pages. Returns removed blob paths.
     pub fn clear_clips(&self, include_pinned: bool) -> Result<Vec<String>> {

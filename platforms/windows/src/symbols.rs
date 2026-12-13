@@ -282,6 +282,21 @@ fn shapes(glyph: char) -> Option<Vec<Shape>> {
             line((0.75, 12.0), (3.75, 12.0)),
             line((1.75, 15.5), (3.75, 15.5)),
         ],
+        // Chat, for AI: a speech bubble with its tail at the bottom left, and three dots in it
+        '\u{E8F2}' => vec![
+            round_closed(&[(3.5, 4.5), (20.5, 4.5), (20.5, 16.0), (11.0, 16.0), (6.5, 20.0), (7.0, 16.0), (3.5, 16.0)], 3.0),
+            Dot((8.25, 10.25), 1.2),
+            Dot((12.0, 10.25), 1.2),
+            Dot((15.75, 10.25), 1.2),
+        ],
+        // Music: two notes on one beam
+        '\u{E8D6}' => vec![
+            line((9.0, 17.5), (9.0, 6.0)),
+            line((19.0, 15.5), (19.0, 4.0)),
+            line((9.0, 6.0), (19.0, 4.0)),
+            Ring((6.5, 17.5), 2.5),
+            Ring((16.5, 15.5), 2.5),
+        ],
         // Star, and filled
         '\u{E734}' => vec![Path(soften(&star(), 2.0, true), true)],
         '\u{E735}' => vec![Path(soften(&star(), 2.0, true), true), Fill(soften(&star(), 2.0, true))],

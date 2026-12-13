@@ -15,6 +15,8 @@ Settings → Extensions lists every extension in one table, these first. Each ha
 | **Speed Test** | On | Speed Test | |
 | **Typing Test** | On | Typing Test | |
 | **GitHub** | Off | My Issues, My Pull Requests, GitHub Notifications, Starred Repositories | `ghi`, `ghp`, `ghn`, `ghs` |
+| **AI** | Off | Ask AI | `ai` |
+| **Spotlight** | Off, offered once Spotlight is found | Play on Spotlight, Spotlight Now Playing | `sp`, `np` |
 
 - **Everything** is described at the end.
 - **Typing Test** draws a test where the list would be, with Monkeytype's English word lists (the 200 or 1,000 most common words) and its short and medium quotes, which are built into Orbit. What you type goes to the test, not the search box. The bar at the top, or Ctrl+K, chooses a timed test of 15, 30, 60 or 120 seconds, 10, 25, 50 or 100 words, or a quote, and turns punctuation and numbers on. The test starts on the first key, Backspace goes back into a word left with a mistake in it, and Tab or Enter starts again with new words. Scores are worked out as Monkeytype does: wpm counts the words typed right, raw counts every key, and consistency is how steady raw speed was. The best wpm for each kind of test is kept in `settings.json`, if accuracy was at least 75%. Ctrl+Enter copies a result.
@@ -24,7 +26,10 @@ Settings → Extensions lists every extension in one table, these first. Each ha
   - **Filters.** The drop-down at the right of the search box, or Ctrl+P, narrows a list: open ones only, leaving out what was merged or closed; pull requests you created, ones waiting for your review, ones that need attention (conflicts, failing checks or changes requested) and drafts; issues you created or are assigned; and, when a list spans more than one, a single repository. Only filters with something in them are offered, each with how many. The choice is kept for each list until Orbit quits.
   - The action menu also copies an item's link, its reference such as `acme/web#482`, and a pull request's branch name.
 
-Their ids (`files`, `1password`, `ente-auth`, `weather`, `speed-test`, `typing-test`, `github`) are taken: a folder extension with one of them is listed as broken and never runs.
+- **AI** answers questions with your own key. Type `ai`, a space and a question, then Enter; the answer shows beside the list, and the next question follows on from it until **New Chat**. Choose a provider once, in the list itself: copy an API key from Anthropic, OpenAI or OpenRouter and choose **Use the API key you copied**, or choose **Use Ollama on this PC** to run models locally with no key. Orbit tells the provider from how the key starts, takes it from the clipboard, empties the clipboard and drops it from clipboard history, and keeps it in `ai-key.bin`, encrypted with Windows' DPAPI for your Windows account. It's never in `settings.json`. **Change Model** lists the provider's own models (Anthropic starts on `claude-opus-5-5`, OpenRouter on `openrouter/auto`, the others on the first they list), and **Forget Key** in the list or in Settings removes the key. Enter copies an answer and Ctrl+Enter pastes it.
+- **Spotlight** plays and controls music in Spotlight, a Spotify player, when it's installed on this PC. When Orbit finds it, the launcher offers its commands once, at the top of the list, and Settings only shows it then. `sp` and a song, artist, album or playlist searches Spotify; Enter plays, and Ctrl+K plays a song next or adds it to the queue. `np` shows what's playing, what's up next, and controls for pause, skip, like, shuffle and volume. Orbit asks Spotlight's own Remote control on `127.0.0.1`, with the key from Spotlight's settings on this PC, so Remote control has to be on in Spotlight's Settings.
+
+Their ids (`files`, `1password`, `ente-auth`, `weather`, `speed-test`, `typing-test`, `github`, `ai`, `spotlight`) are taken: a folder extension with one of them is listed as broken and never runs.
 
 ## Aliases and hotkeys
 
@@ -145,6 +150,12 @@ An item can show up to three **tags** before its `accessory`, each a word or two
 ```json
 {"id": "482", "title": "Move settings to the new layout", "section": "Open", "color": "green",
  "tags": [{"text": "Conflicts", "color": "red"}, {"text": "Draft", "color": "grey"}]}
+```
+
+An item can carry a **`detail`**: longer text, such as an answer or a description, up to 64 KB. When any item in the list has one, the list moves over to the left and the selected item's detail is shown on the right, as the clipboard's preview is, wrapped and kept as written, line breaks included. The mouse wheel over it scrolls a long one.
+
+```json
+{"id": "q1", "title": "How do I undo a commit?", "detail": "git reset --soft HEAD~1\n\nThe changes stay staged."}
 ```
 
 An item can show up to three **meters** on the right in place of `accessory`, each a short label over a bar, for how full something is:

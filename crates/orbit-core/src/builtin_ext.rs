@@ -19,6 +19,8 @@ pub enum BuiltinExt {
     SpeedTest,
     TypingTest,
     GitHub,
+    Ai,
+    Spotlight,
 }
 
 /// A command of an extension that answers with a list, as its manifest would say it.
@@ -81,9 +83,37 @@ const GITHUB: &[ListCommand] = &[
     },
 ];
 
+const AI: &[ListCommand] = &[ListCommand {
+    id: "ask",
+    title: "Ask AI",
+    subtitle: "Ask a question, with your own key",
+    keyword: "ai",
+    keywords: "chat assistant claude gpt llm question answer",
+    placeholder: "Ask anything, then press Enter\u{2026}",
+}];
+
+const SPOTLIGHT: &[ListCommand] = &[
+    ListCommand {
+        id: "play",
+        title: "Play on Spotlight",
+        subtitle: "Find a song, artist, album or playlist and play it",
+        keyword: "sp",
+        keywords: "music spotify song artist album playlist play search queue",
+        placeholder: "Search music\u{2026}",
+    },
+    ListCommand {
+        id: "player",
+        title: "Spotlight Now Playing",
+        subtitle: "What's playing, with play, pause, skip and volume",
+        keyword: "np",
+        keywords: "music spotify now playing pause resume next previous skip volume like",
+        placeholder: "Now playing\u{2026}",
+    },
+];
+
 impl BuiltinExt {
     /// In the order Settings lists them.
-    pub const ALL: [BuiltinExt; 7] = [
+    pub const ALL: [BuiltinExt; 9] = [
         BuiltinExt::Files,
         BuiltinExt::OnePassword,
         BuiltinExt::EnteAuth,
@@ -91,6 +121,8 @@ impl BuiltinExt {
         BuiltinExt::SpeedTest,
         BuiltinExt::TypingTest,
         BuiltinExt::GitHub,
+        BuiltinExt::Ai,
+        BuiltinExt::Spotlight,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -102,6 +134,8 @@ impl BuiltinExt {
             BuiltinExt::SpeedTest => "speed-test",
             BuiltinExt::TypingTest => "typing-test",
             BuiltinExt::GitHub => "github",
+            BuiltinExt::Ai => "ai",
+            BuiltinExt::Spotlight => "spotlight",
         }
     }
 
@@ -118,6 +152,8 @@ impl BuiltinExt {
             BuiltinExt::SpeedTest => "Speed Test",
             BuiltinExt::TypingTest => "Typing Test",
             BuiltinExt::GitHub => "GitHub",
+            BuiltinExt::Ai => "AI",
+            BuiltinExt::Spotlight => "Spotlight",
         }
     }
 
@@ -131,6 +167,8 @@ impl BuiltinExt {
             BuiltinExt::SpeedTest => "Your internet speed, by Ookla",
             BuiltinExt::TypingTest => "How fast you type, with Monkeytype\u{2019}s words",
             BuiltinExt::GitHub => "Your issues, pull requests and stars",
+            BuiltinExt::Ai => "Answers from Claude, ChatGPT and others, with your own key",
+            BuiltinExt::Spotlight => "Play and control music in Spotlight",
         }
     }
 
@@ -143,6 +181,8 @@ impl BuiltinExt {
             BuiltinExt::SpeedTest => settings.extensions.speed_test,
             BuiltinExt::TypingTest => settings.extensions.typing_test,
             BuiltinExt::GitHub => settings.extensions.github,
+            BuiltinExt::Ai => settings.extensions.ai,
+            BuiltinExt::Spotlight => settings.extensions.spotlight,
         }
     }
 
@@ -160,6 +200,11 @@ impl BuiltinExt {
             BuiltinExt::SpeedTest => settings.extensions.speed_test = on,
             BuiltinExt::TypingTest => settings.extensions.typing_test = on,
             BuiltinExt::GitHub => settings.extensions.github = on,
+            BuiltinExt::Ai => settings.extensions.ai = on,
+            BuiltinExt::Spotlight => {
+                settings.extensions.spotlight = on;
+                settings.extensions.spotlight_offered = true;
+            }
         }
     }
 
@@ -178,6 +223,8 @@ impl BuiltinExt {
     pub const fn list_commands(self) -> &'static [ListCommand] {
         match self {
             BuiltinExt::GitHub => GITHUB,
+            BuiltinExt::Ai => AI,
+            BuiltinExt::Spotlight => SPOTLIGHT,
             _ => &[],
         }
     }
@@ -246,6 +293,8 @@ mod tests {
     fn the_new_ones_start_off() {
         let settings = Settings::default();
         assert!(!BuiltinExt::GitHub.is_on(&settings));
+        assert!(!BuiltinExt::Ai.is_on(&settings));
+        assert!(!BuiltinExt::Spotlight.is_on(&settings));
         assert!(BuiltinExt::Files.is_on(&settings));
     }
 
@@ -267,6 +316,7 @@ mod tests {
         settings.extensions.keywords.insert("github/issues".into(), "is".into());
         assert_eq!(command_keyword(&settings, "github", "issues", "ghi"), "is");
         settings.extensions.keywords.insert("github/issues".into(), String::new());
+        assert_eq!(command_keyword(&settings, "ai", "ask", "ai"), "ai");
         assert_eq!(command_keyword(&settings, "github", "issues", "ghi"), "", "an empty one means no keyword");
     }
 

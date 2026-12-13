@@ -25,6 +25,8 @@ Related: [SHORTCUT_SEMANTICS.md](SHORTCUT_SEMANTICS.md), [DATA_PORTABILITY.md](D
 | Speed test | Runs only when opened, after Ookla's terms are accepted | No | What Ookla's Speedtest CLI prints about the test (see below) | That the terms were accepted, in `settings.json`. The last result in memory only |
 | Typing test | Runs only when opened | No | What you type while it's open, which goes to the test and nowhere else | Your best wpm for each kind of test, and how the test is set up, in `settings.json`. The test itself in memory only |
 | GitHub | Off | No | Your open issues and pull requests and those closed in the last two weeks, notifications and starred repositories, through GitHub's `gh` tool (see below) | Nothing written. Each list in memory for a minute, and the filter chosen for it until Orbit quits |
+| AI | Off | No | Your question and the earlier turns of the chat, to the provider you chose (Anthropic, OpenAI or OpenRouter, or Ollama on this PC), with your own key (see below) | The key, encrypted for your Windows account, in `ai-key.bin`, and the provider and model in `ai.json`. The chat only in memory, until Orbit quits |
+| Spotlight | Off | No | Nothing leaves this PC: requests go to Spotlight's Remote control on `127.0.0.1` (see below) | Nothing |
 | Pick Colour | Runs only when chosen | No | One still picture of every display, while you pick (see below) | Nothing written. The picked colour in memory while it's shown |
 | Toggles, window layouts, End task | Run only when chosen | No | The window in front (layouts), the app you chose (End task) | Nothing. They change the Windows setting, window or app you chose |
 | File search | On, if Everything is installed and running | No | What you type in Everything's search, and in the launcher from three characters on, sent to Everything on this PC (see below) | Nothing written. Opening a file adds one to Everything's own count for it |
@@ -35,7 +37,7 @@ The defaults are checked by the test `defaults_are_conservative` in `crates/orbi
 
 ## Network and telemetry
 
-Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below. Weather, Speed Test and GitHub are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
+Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below, as are AI, which asks the provider you choose with your own key, and Spotlight, which only talks to Spotlight on this PC. Weather, Speed Test, GitHub, AI and Spotlight are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
 
 ### Updates
 
@@ -100,6 +102,22 @@ It runs GitHub's own command-line tool, `gh`, with no window, so it's `gh` that 
 - **An old token in the environment.** `gh` prefers a `GITHUB_TOKEN` or `GH_TOKEN` environment variable to its own sign-in, and an old one makes every request fail. When `gh` has a sign-in of its own, Orbit runs it with those two variables removed. Your environment isn't changed.
 - **Installing and signing in.** GitHub's card in Settings can install `gh` with Windows Package Manager (`winget install --id GitHub.cli`), and opens `gh auth login --web` in a console window of its own, asking for the `notifications` scope. You sign in in your browser, on GitHub.
 
+
+### AI
+
+It's off until you turn it on in Settings → Extensions, and asks nothing until you press Enter on a question. The code is `platforms/windows/src/ai.rs`, using WinHTTP (`platforms/windows/src/http.rs`).
+
+- **Who.** Only the provider you chose: `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, or Ollama at `127.0.0.1:11434` on this PC. Orbit has no server of its own in between, and the provider bills your account.
+- **What it sends.** Your question, up to the last 12 questions and answers of this chat so a follow-up makes sense, a short instruction to answer briefly as plain text, the model's name and your key. **Change Model** asks the provider for its list of models. No cookies, no Windows sign-in, and the user agent `Orbit/<version>`.
+- **The key.** Orbit reads it from the clipboard only when you choose **Use the API key you copied**, then empties the clipboard and deletes any copy of it from clipboard history. It's kept in `ai-key.bin` in the data folder, encrypted with Windows' DPAPI (`CryptProtectData`), so another Windows account or another PC can't read it. It's never shown, logged or written to `settings.json`. **Forget Key** deletes it and `ai.json`.
+- **The chat.** Questions and answers are kept in memory only, and go when Orbit quits or you choose **New Chat**.
+
+### Spotlight
+
+It's off until you turn it on, or say yes when Orbit offers it after finding Spotlight on this PC. To find it, Orbit looks for `%LOCALAPPDATA%\Programs\Spotlight\Spotlight.exe` and Spotlight's settings file. The code is `platforms/windows/src/spotlight.rs`.
+
+- **Who.** Only Spotlight's own Remote control, at `http://127.0.0.1:4128`, on this PC. Spotlight then talks to Spotify as it always does.
+- **What it sends.** What you search for, what to play or queue, and the controls you choose, with the Remote control key, which Orbit reads from Spotlight's settings file each time and never keeps or shows.
 
 ## Keyboard hook: HyperKey and snippet expansion
 

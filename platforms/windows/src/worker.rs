@@ -92,6 +92,8 @@ pub enum Req {
     ClipGet { id: i64, purpose: Purpose },
     ClipSetPinned { id: i64, pinned: bool },
     ClipDelete { id: i64 },
+    /// Forgets every copy of this text, such as an API key Orbit was handed.
+    ClipForgetText { text: String },
     ClipClear,
     SetClipPolicy(RetentionPolicy),
     SetClipPersist(bool),
@@ -398,6 +400,10 @@ fn run(
                 if let Ok(Some(path)) = store.delete_clip(id) {
                     remove_blobs(&dir, &[path]);
                 }
+                reply(Resp::Changed);
+            }
+            Req::ClipForgetText { text } => {
+                let _ = store.delete_clips_with_text(&text);
                 reply(Resp::Changed);
             }
             Req::ClipClear => {

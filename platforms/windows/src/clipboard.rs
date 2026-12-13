@@ -451,8 +451,29 @@ pub fn write_files(paths: &[&str]) -> bool {
 /// The clipboard's text, for use in a snippet. Content its owner marked as not to be kept, such
 /// as a password manager's copy, reads as nothing.
 pub fn read_text() -> Option<String> {
+    read_text_from(false)
+}
+
+/// Takes the clipboard's text for something the user asked to have read, such as an API key just
+/// copied from a password manager, even if its owner marked it as not to be kept, and empties the
+/// clipboard after, so it's there no longer.
+pub fn take_text() -> Option<String> {
+    let text = read_text_from(true);
+    if text.is_some() {
+        if let Some(guard) = ClipboardGuard::open() {
+            unsafe {
+                if EmptyClipboard().is_ok() {
+                    guard.wrote();
+                }
+            }
+        }
+    }
+    text
+}
+
+fn read_text_from(even_kept_back: bool) -> Option<String> {
     let _guard = ClipboardGuard::open()?;
-    if app_opted_out() {
+    if !even_kept_back && app_opted_out() {
         return None;
     }
     unsafe {

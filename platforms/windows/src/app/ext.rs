@@ -602,7 +602,7 @@ impl App {
             keys: None,
             accessory: (!item.accessory.is_empty()).then_some(item.accessory),
             group: crate::rows::GROUP_USE,
-            source: RowSource::Extension { ext, command: command.to_string(), item: item.id, actions: item.actions, meters: item.meters, tags: item.tags, number: item.number },
+            source: RowSource::Extension { ext, command: command.to_string(), item: item.id, actions: item.actions, meters: item.meters, tags: item.tags, number: item.number, detail: item.detail },
         }
     }
 
@@ -815,6 +815,22 @@ impl App {
             ActionKind::Copy(text) => self.execute(Op::Copy(text)),
             ActionKind::Paste(text) => self.execute(Op::PasteText(text)),
             ActionKind::SetQuery(text) => self.execute(Op::SetQuery(text)),
+            ActionKind::Callback(action_id) if ext == BuiltinExt::Ai.id() && action_id == "key" => {
+                // The key is read here, on the launcher's own thread, which owns the clipboard,
+                // and then cleared from it and from Orbit's clipboard history.
+                self.leave_menu();
+                let copied = crate::clipboard::take_text();
+                if let Some(text) = copied.clone().filter(|text| !text.trim().is_empty()) {
+                    self.worker.send(crate::worker::Req::ClipForgetText { text });
+                }
+                match crate::ai::take_key(copied) {
+                    Ok(said) => {
+                        self.report(&said);
+                        self.refresh_results();
+                    }
+                    Err(why) => self.report(&why),
+                }
+            }
             ActionKind::Callback(action_id) => {
                 let query = self.open_extension_list().map(|(_, _, query)| query).unwrap_or_default();
                 let filter = self.chosen_filter(&ext, &command);
@@ -828,7 +844,13 @@ impl App {
                         self.on_extension(Event { ext: builtin.id().to_string(), run: 0, kind: EventKind::Said(said) });
                     } else {
                         self.providers.action(builtin, &command, &item, &action_id, id, &query, &filter, self.send, WM_ORBIT_EXTENSION);
-                        self.status = Some(if action_id == "read" { "Marking as read\u{2026}".into() } else { "Refreshing\u{2026}".into() });
+                        self.status = Some(match action_id.as_str() {
+                            "read" => "Marking as read\u{2026}".into(),
+                            "ask" | "ask-new" => "Thinking\u{2026}".into(),
+                            "models" => "Getting models\u{2026}".into(),
+                            _ if builtin == BuiltinExt::Spotlight => "Telling Spotlight\u{2026}".into(),
+                            _ => "Refreshing\u{2026}".into(),
+                        });
                     }
                     self.redraw();
                     return;

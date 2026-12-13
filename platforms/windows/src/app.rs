@@ -329,6 +329,9 @@ pub struct App {
     pub icons: IconCache,
     /// What the clipboard's side panel shows, for the clip last asked for.
     pub clip_preview: Option<Box<ClipPreview>>,
+    /// How far the selected item's detail is scrolled beside an extension's list, and which row
+    /// that was for. Another row starts at the top.
+    pub detail_scroll: (usize, i32),
     clip_preview_wanted: Option<i64>,
     /// Links whose sites have been asked for an icon since Orbit started. `None` until the first time.
     link_icons_asked: Option<HashSet<String>>,
@@ -1035,6 +1038,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             max_items: settings.clipboard.max_items,
             retention_days: settings.clipboard.retention_days,
         };
+        crate::ai::set_dir(&options.data_dir);
         let worker = worker::start(options.data_dir.clone(), settings.clipboard.persist, policy, send, WM_ORBIT_DATA);
         let catalog = Catalog::new(apps.unwrap_or_default(), &settings);
         let theme = ui::resolve_theme(settings.appearance);
@@ -1087,6 +1091,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             emoji_filter: Default::default(),
             icons: IconCache::new(icon_capacity),
             clip_preview: None,
+            detail_scroll: (0, 0),
             clip_preview_wanted: None,
             link_icons_asked: None,
             link_icons_at: None,
@@ -1382,6 +1387,20 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let delta = (wparam.0 >> 16) as i16 as i32;
+                // Over an item's detail beside the list, the wheel scrolls the detail.
+                if matches!(self.view.scope, Scope::Extension { .. }) && ui::is_split(&self.view.scope, &self.view.rows) {
+                    let mut point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
+                    unsafe {
+                        let _ = ScreenToClient(self.main, &mut point);
+                    }
+                    if point.x - ui::frame_margin(self.dpi) >= ui::split_x(self.dpi) {
+                        let step = ui::scale(48, self.dpi);
+                        let at = if self.detail_scroll.0 == self.view.selected { self.detail_scroll.1 } else { 0 };
+                        self.detail_scroll = (self.view.selected, (at - delta * step / 120).max(0));
+                        self.redraw();
+                        return Some(LRESULT(0));
+                    }
+                }
                 // A notch of the wheel is 120, and scrolls a couple of rows, or a line of tiles.
                 // A touchpad, or a wheel that turns freely, sends less at a time, and it adds up.
                 let a_notch = wheel_rows(self.view.visible_rows).min(if self.view.grid.is_some() { 1 } else { i32::MAX });
@@ -5157,6 +5176,12 @@ impl App {
     /// What an empty search shows: favourites in the order you put them, what you use often,
     /// then a few commands. Sections with nothing in them leave no title behind.
     fn push_home_rows(&mut self) {
+        // Spotlight, found on this PC: its commands are offered once, at the top, until answered.
+        if !self.settings.extensions.spotlight && !self.settings.extensions.spotlight_offered && (!self.previewing || std::env::var_os("ORBIT_PREVIEW_SPOTLIGHT_OFFER").is_some()) && crate::spotlight::installed() {
+            self.view.rows.push(Row::header("Spotlight is on this PC"));
+            self.view.rows.push(Row::op("Add Spotlight\u{2019}s commands", "Play, pause and skip music from Orbit. You can turn them off in Settings", crate::rows::GLYPH_MUSIC, Op::SpotlightOffer(true)));
+            self.view.rows.push(Row::op("No thanks", "Orbit won\u{2019}t ask again. They stay in Settings, under Extensions", crate::rows::GLYPH_HIDE, Op::SpotlightOffer(false)));
+        }
         let favourites: Vec<u32> = self.settings.pinned.iter().filter_map(|key| self.catalog.index.find_key(key)).collect();
         if !favourites.is_empty() {
             self.view.rows.push(Row::header("Favourites"));
@@ -6331,6 +6356,22 @@ impl App {
             Op::ClipDelete(id) => {
                 self.worker.send(Req::ClipDelete { id });
                 self.go_back_or_hide();
+            }
+            Op::SpotlightOffer(add) => {
+                let mut settings = self.settings.clone();
+                settings.extensions.spotlight_offered = true;
+                if add {
+                    orbit_core::builtin_ext::BuiltinExt::Spotlight.set_on(&mut settings, true);
+                }
+                self.apply_settings(settings);
+                self.reopen_settings();
+                self.refresh_results();
+                if add {
+                    self.report(match crate::spotlight::remote_state() {
+                        crate::spotlight::Remote::On(_) => "Spotlight's commands are in. Type sp and a space to play something.",
+                        _ => "Spotlight's commands are in. Turn on Remote control in Spotlight's Settings so Orbit can reach it.",
+                    });
+                }
             }
             Op::EnableClipboard => {
                 let mut settings = self.settings.clone();

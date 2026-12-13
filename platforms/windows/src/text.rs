@@ -441,6 +441,25 @@ pub fn draw_wrapped(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, rect
     render(engine, buffer, &block, ink, ink, rect.left as f32, rect.top as f32, rect);
 }
 
+/// Draws `text` wrapped as `draw_wrapped` does, moved up by `scroll` pixels and cut to `rect`, for
+/// text taller than its room.
+pub fn draw_wrapped_scrolled(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, rect: RECT, scroll: i32) {
+    let Some(engine) = engine() else { return };
+    if text.is_empty() {
+        return;
+    }
+    let units: Vec<u16> = text.encode_utf16().map(|unit| if unit < 0x20 && !matches!(unit, 0x09 | 0x0A | 0x0D) { 0x20 } else { unit }).collect();
+    let Some(block) = layout(engine, &units, face, (rect.right - rect.left).max(1) as f32, 100_000.0) else { return };
+    unsafe {
+        if block.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).is_err() {
+            let _ = block.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        let _ = block.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = block.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    render(engine, buffer, &block, ink, ink, rect.left as f32, (rect.top - scroll) as f32, rect);
+}
+
 /// How tall `text` is when wrapped as `draw_wrapped` wraps it, `width` across.
 pub fn wrapped_height(text: &str, face: &Face, width: i32) -> i32 {
     let Some(engine) = engine() else { return 0 };

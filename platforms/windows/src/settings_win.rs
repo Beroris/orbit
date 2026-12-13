@@ -358,6 +358,10 @@ struct ExtControls {
 
 /// GitHub's tool is being installed from Settings.
 const ID_GITHUB: i32 = 153;
+/// Forgets AI's key and provider.
+const ID_AI_FORGET: i32 = 154;
+/// Opens Spotlight, to turn on its Remote control.
+const ID_SPOTLIGHT_OPEN: i32 = 155;
 /// GitHub's tool was installed, or its sign-in window closed. A message to say may come with it.
 const WM_SETTINGS_GITHUB: u32 = WM_APP + 52;
 /// The page someone chose is laid out and can be drawn.
@@ -1020,6 +1024,10 @@ fn extension_rows(items: &[SearchItem], entries: &[ExtEntry], settings: &Setting
     let query = query.trim().to_lowercase();
     let mut rows = vec![SearchRow::Header(COLUMN_TITLES)];
     for (e, entry) in entries.iter().enumerate() {
+        // Spotlight's row is only for a PC that has Spotlight, or where it's already on.
+        if entry.builtin == Some(BuiltinExt::Spotlight) && !settings.extensions.spotlight && !crate::spotlight::installed() {
+            continue;
+        }
         let commands = ext_commands(items, e);
         let named = query.is_empty() || entry.name.to_lowercase().contains(&query) || entry.about.to_lowercase().contains(&query);
         let matching: Vec<usize> = commands.iter().copied().filter(|&at| named || command_matches(settings, &items[at], &query)).collect();
@@ -5907,7 +5915,7 @@ const PAGE_WORDS: [&str; 10] = [
     "copy paste history",
     "text expansion",
     "quicklinks bookmarks websites programs",
-    "plugins integrations files everything 1password ente passwords two-factor 2fa otp weather forecast speed test typing test monkeytype wpm github pull requests issues",
+    "plugins integrations files everything 1password ente passwords two-factor 2fa otp weather forecast speed test typing test monkeytype wpm github pull requests issues ai claude chatgpt openai openrouter ollama api key spotlight music spotify",
     "backup export import folder reset",
 ];
 
@@ -5933,6 +5941,8 @@ const FIND_WORDS: &[(&str, &str)] = &[
     ("Speed Test", "internet bandwidth ookla"),
     ("Typing Test", "monkeytype wpm words per minute keyboard practice"),
     ("GitHub", "issues pull requests notifications stars gh"),
+    ("AI", "claude chatgpt openai openrouter ollama api key chat"),
+    ("Spotlight", "music spotify play pause skip remote control"),
     ("Everything", "files file search find voidtools"),
     ("Export", "backup"),
     ("Delete all data", "reset wipe erase"),
@@ -7259,6 +7269,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     ID_EVERYTHING => everything_pressed(s, hwnd),
                     ID_UPDATE => update_pressed(s),
                     ID_GITHUB => github_pressed(s, hwnd),
+                    ID_AI_FORGET => {
+                        if confirm_in_place(s, HWND(lparam.0 as *mut _), "Forget key") {
+                            crate::ai::forget();
+                            let _ = EnableWindow(HWND(lparam.0 as *mut _), false);
+                            show_status(s, "AI's key is gone from this PC.", MESSAGE_MS);
+                        }
+                    }
+                    ID_SPOTLIGHT_OPEN => {
+                        if let Some(exe) = std::env::var_os("LOCALAPPDATA").map(|local| std::path::PathBuf::from(local).join("Programs").join("Spotlight").join("Spotlight.exe")).filter(|exe| exe.is_file()) {
+                            crate::launch::spawn(crate::launch::LaunchRequest::open(&exe.to_string_lossy()), s.context.main, crate::app::WM_ORBIT_LAUNCH_FAILED);
+                        }
+                    }
                     x if (ID_EXT_REMOVE..ID_EXT_REMOVE + 200).contains(&x) => {
                         if confirm_in_place(s, HWND(lparam.0 as *mut _), LABEL_REMOVE) {
                             let folder = s.controls.ext.removes.iter().find(|(at, _)| *at == x).map(|(_, folder)| folder.clone());
@@ -8202,6 +8224,29 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         let (github_status, github_button) = b.titled_action("GitHub CLI", &text, label, ID_GITHUB, ButtonKind::Normal);
         let _ = EnableWindow(github_button, can_press);
         b.end_card();
+
+        b.begin_card();
+        card_title(&mut b, BuiltinExt::Ai);
+        b.note("Type ai and a space in the launcher, then a question. It goes from this PC straight to the provider you chose, with your own key, and is billed to your account there. Orbit keeps the key encrypted for your Windows account, never in settings.json, and keeps a chat only until it quits.");
+        b.line();
+        let (_, ai_button) = b.titled_action("Your key", &crate::ai::status(), "Forget key", ID_AI_FORGET, ButtonKind::Danger);
+        let _ = EnableWindow(ai_button, crate::ai::is_set_up());
+        b.end_card();
+
+        if crate::spotlight::installed() || settings.extensions.spotlight {
+        b.begin_card();
+        card_title(&mut b, BuiltinExt::Spotlight);
+        b.note("Type sp and a space to play something, or np for what's playing. Orbit asks Spotlight on this PC, through the Remote control in Spotlight's Settings, and nothing leaves this PC.");
+        b.line();
+        let (spotlight_text, spotlight_on) = match (crate::spotlight::installed(), crate::spotlight::remote_state()) {
+            (false, _) => ("Spotlight isn't installed on this PC.", false),
+            (true, crate::spotlight::Remote::On(_)) => ("Remote control is on, so Orbit can reach it.", true),
+            (true, _) => ("Turn on Remote control in Spotlight's Settings so Orbit can reach it.", true),
+        };
+        let (_, spotlight_button) = b.titled_action("Spotlight", spotlight_text, "Open Spotlight", ID_SPOTLIGHT_OPEN, ButtonKind::Normal);
+        let _ = EnableWindow(spotlight_button, spotlight_on);
+        b.end_card();
+        }
 
         b.heading("From folders");
         b.begin_card();

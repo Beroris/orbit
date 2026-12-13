@@ -267,6 +267,9 @@ pub struct Item {
     /// The filters it's shown under, for a list Orbit makes itself, which filters for itself. An
     /// extension from a folder is sent the filter and answers with what it covers.
     pub facets: Vec<String>,
+    /// Longer text, such as an answer, shown beside the list while the item is selected. A list
+    /// with any item that has one is split like the clipboard's.
+    pub detail: String,
 }
 
 /// One of a few colours a tag or symbol can take, each drawn to read on light and dark.
@@ -456,7 +459,31 @@ fn parse_item(value: &Value, at: usize) -> Option<Item> {
         tint: tone_of(value),
         section: text(value, "section", 60),
         facets: Vec::new(),
+        detail: detail_of(value),
     })
+}
+
+/// The most of an item's `detail` that's kept.
+pub const MAX_DETAIL: usize = 64 * 1024;
+
+/// An item's `detail`: kept whole, line breaks and all, up to [`MAX_DETAIL`] bytes. Other control
+/// characters are taken out.
+fn detail_of(value: &Value) -> String {
+    let Some(text) = value.get("detail").and_then(Value::as_str) else { return String::new() };
+    let mut kept = String::with_capacity(text.len().min(MAX_DETAIL));
+    for c in text.chars() {
+        if kept.len() + c.len_utf8() > MAX_DETAIL {
+            kept.push('\u{2026}');
+            break;
+        }
+        match c {
+            '\r' => {}
+            '\n' | '\t' => kept.push(c),
+            c if c.is_control() => {}
+            c => kept.push(c),
+        }
+    }
+    kept
 }
 
 /// `"color": "green"`, or the British spelling.

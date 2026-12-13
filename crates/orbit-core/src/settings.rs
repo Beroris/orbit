@@ -70,6 +70,15 @@ pub struct ExtensionSettings {
     pub typing_test: bool,
     /// GitHub, through GitHub's `gh` command-line tool. Off until turned on.
     pub github: bool,
+    /// AI, with the user's own key for a provider they choose. Off until turned on. Which
+    /// provider and model are in `ai.json` beside the settings, and the key, encrypted for this
+    /// Windows account, in `ai-key.bin`. Neither is in this file.
+    pub ai: bool,
+    /// Commands for the Spotlight music player, through its Remote control. Off until turned on,
+    /// and offered once when Spotlight is found on this PC.
+    pub spotlight: bool,
+    /// The offer to add Spotlight's commands was answered, either way, so it isn't made again.
+    pub spotlight_offered: bool,
     /// Extensions from folders that the user turned on, by id.
     pub enabled: Vec<String>,
     /// A command's keyword where the user changed it from the extension's own, keyed `id/command`.
@@ -84,6 +93,9 @@ impl Default for ExtensionSettings {
             speed_test: true,
             typing_test: true,
             github: false,
+            ai: false,
+            spotlight: false,
+            spotlight_offered: false,
             enabled: Vec::new(),
             keywords: BTreeMap::new(),
         }

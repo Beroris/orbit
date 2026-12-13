@@ -113,6 +113,10 @@ pub const GLYPH_TEXT: char = '\u{E8D2}';
 pub const GLYPH_PAUSE: char = '\u{E769}';
 pub const GLYPH_ARROW_UP: char = '\u{E74A}';
 pub const GLYPH_ARROW_DOWN: char = '\u{E74B}';
+/// Speech bubbles, for AI.
+pub const GLYPH_CHAT: char = '\u{E8F2}';
+/// A note of music, for Spotlight.
+pub const GLYPH_MUSIC: char = '\u{E8D6}';
 
 /// The symbol of an extension that comes with Orbit.
 pub fn extension_glyph(ext: orbit_core::builtin_ext::BuiltinExt) -> char {
@@ -125,6 +129,8 @@ pub fn extension_glyph(ext: orbit_core::builtin_ext::BuiltinExt) -> char {
         BuiltinExt::SpeedTest => GLYPH_SPEED,
         BuiltinExt::TypingTest => GLYPH_TYPING,
         BuiltinExt::GitHub => GLYPH_GITHUB,
+        BuiltinExt::Ai => GLYPH_CHAT,
+        BuiltinExt::Spotlight => GLYPH_MUSIC,
     }
 }
 
@@ -267,7 +273,7 @@ pub enum RowSource {
     File { path: String, is_folder: bool },
     /// An item in an extension's list, with everything it offers to do, and the meters, tags and
     /// number it shows.
-    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag>, number: String },
+    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag>, number: String, detail: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,6 +400,8 @@ pub enum Op {
     ClipPin(i64, bool),
     ClipDelete(i64),
     EnableClipboard,
+    /// The answer to the offer to add Spotlight's commands: add them, or don't ask again.
+    SpotlightOffer(bool),
     SaveAlias { key: String },
     /// Fill in a quicklink's blanks, starting from what was typed after its alias.
     LinkArgs { id: String, values: Vec<String> },
@@ -552,13 +560,27 @@ pub fn primary_label(op: &Op) -> &'static str {
         Op::EverythingRetry => "Try again",
         Op::OpenExtensionsSettings => "Open Settings",
         Op::OpenFilterMenu => "Filter",
+        Op::SpotlightOffer(true) => "Add",
+        Op::SpotlightOffer(false) => "Dismiss",
         Op::ExtFilter(_) => "Show",
         Op::ExtAction { action, .. } => match action.kind {
             ActionKind::Open(_) => "Open",
             ActionKind::Reveal(_) => "Show in folder",
             ActionKind::Copy(_) => "Copy",
             ActionKind::Paste(_) => "Paste",
-            ActionKind::Callback(_) => "Run",
+            // A few common words say what it does better than "Run".
+            ActionKind::Callback(_) => match action.title.as_str() {
+                "Play" => "Play",
+                "Pause" => "Pause",
+                "Ask" => "Ask",
+                "Use This Model" => "Use",
+                "Use Copied Key" => "Use key",
+                "Use Ollama" => "Use",
+                "New Chat" => "Start",
+                "Forget Key" => "Forget",
+                "Change Model" => "Choose",
+                _ => "Run",
+            },
             ActionKind::SetQuery(_) => "Search",
         },
         _ => "Run",
@@ -1116,7 +1138,7 @@ mod tests {
         let item = orbit_core::github::items("pulls", json, 1_794_268_800).unwrap().remove(0);
         let first = item.actions[0].clone();
         let pull = Row {
-            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new(), number: String::new() },
+            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new(), number: String::new(), detail: String::new() },
             primary: Some(Op::ExtAction { ext: "github".into(), command: "pulls".into(), item: item.id, action: first }),
             ..Row::info("Change", "", GLYPH_GITHUB)
         };
