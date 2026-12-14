@@ -111,12 +111,20 @@ pub const GLYPH_NEW_WINDOW: char = '\u{E78B}';
 pub const GLYPH_OPEN_WITH: char = '\u{E7AC}';
 pub const GLYPH_TEXT: char = '\u{E8D2}';
 pub const GLYPH_PAUSE: char = '\u{E769}';
+/// The cards under the search box, and what they and their menus show.
+pub const GLYPH_WIDGETS: char = '\u{F0E2}';
+pub const GLYPH_NEXT: char = '\u{E893}';
+pub const GLYPH_PREVIOUS: char = '\u{E892}';
+pub const GLYPH_FORWARD: char = '\u{E72A}';
+pub const GLYPH_LESS: char = '\u{E738}';
 pub const GLYPH_ARROW_UP: char = '\u{E74A}';
 pub const GLYPH_ARROW_DOWN: char = '\u{E74B}';
 /// Speech bubbles, for AI.
 pub const GLYPH_CHAT: char = '\u{E8F2}';
 /// A note of music, for Spotlight.
 pub const GLYPH_MUSIC: char = '\u{E8D6}';
+/// A heart, for liking a song.
+pub const GLYPH_HEART: char = '\u{EB51}';
 
 /// The symbol of an extension that comes with Orbit.
 pub fn extension_glyph(ext: orbit_core::builtin_ext::BuiltinExt) -> char {
@@ -428,6 +436,8 @@ pub enum Op {
     PasteSecret { tool: Tool, id: String, field: Field },
     /// A command from a menu, as if it had been searched for and run.
     RunBuiltin(Builtin),
+    /// Something a card under the search box does, or that's done to it.
+    Widget(crate::widgets::Act),
     EmojiPaste(u16),
     EmojiCopy(u16),
     EmojiPin(u16, bool),
@@ -563,6 +573,21 @@ pub fn primary_label(op: &Op) -> &'static str {
         Op::SpotlightOffer(true) => "Add",
         Op::SpotlightOffer(false) => "Dismiss",
         Op::ExtFilter(_) => "Show",
+        Op::Widget(act) => {
+            use crate::media::Command;
+            use crate::widgets::Act;
+            match act {
+                Act::Open(_) => "Open",
+                Act::Add(_) => "Add",
+                Act::Remove(_) => "Remove",
+                Act::Move(..) => "Move",
+                Act::Resize(..) => "Resize",
+                Act::Media(Command::Toggle) => "Play or pause",
+                Act::Media(Command::Next) => "Next",
+                Act::Media(Command::Previous) => "Previous",
+                Act::FindMusic => "Open",
+            }
+        }
         Op::ExtAction { action, .. } => match action.kind {
             ActionKind::Open(_) => "Open",
             ActionKind::Reveal(_) => "Show in folder",
@@ -573,6 +598,8 @@ pub fn primary_label(op: &Op) -> &'static str {
                 "Play" => "Play",
                 "Pause" => "Pause",
                 "Ask" => "Ask",
+                "Ask Again" => "Ask again",
+                "Stop" => "Stop",
                 "Use This Model" => "Use",
                 "Use Copied Key" => "Use key",
                 "Use Ollama" => "Use",
@@ -664,6 +691,8 @@ fn named_glyph(name: &str) -> Option<char> {
         "clock" => GLYPH_CLOCK,
         "download" => GLYPH_UPDATE,
         "play" => GLYPH_PLAY,
+        // Not one an extension can name: Orbit's own, for stopping an answer.
+        "pause" => GLYPH_PAUSE,
         "add" => GLYPH_ADD,
         "eye-off" => GLYPH_HIDE,
         "settings" => GLYPH_SETTINGS,

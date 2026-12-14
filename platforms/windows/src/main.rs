@@ -54,6 +54,8 @@ mod symbols;
 mod toggles;
 mod window_layout;
 mod weather;
+mod media;
+mod widgets;
 mod worker;
 
 use app::{Options, WM_ORBIT_TOGGLE};

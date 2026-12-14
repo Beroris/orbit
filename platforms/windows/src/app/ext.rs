@@ -461,6 +461,9 @@ impl App {
                 self.report(&format!("{} has no such command.", builtin.name()));
                 return None;
             };
+            if builtin == BuiltinExt::Ai {
+                self.enter_ai();
+            }
             return Some(Scope::Extension { ext: ext.to_string(), command: command.to_string(), title: spec.title.to_string(), placeholder: spec.placeholder.to_string() });
         }
         let Some(installed) = self.installed(ext) else {
@@ -487,10 +490,20 @@ impl App {
             }
             if let Some(tool) = crate::integrations::Tool::of_extension(builtin) {
                 self.execute(Op::OpenVault(tool));
+            } else if builtin.list_command(command).is_some() || builtin.builtins().is_empty() {
+                // A list comes first: Spotlight has lists and commands of Orbit's own.
+                if let Some(scope) = self.extension_scope(ext, command) {
+                    self.enter_scope(scope, qpc());
+                }
+            } else if let Some(list) = builtin.list_commands().first() {
+                // A list it once had, kept as someone's alias or hotkey: its search is what's
+                // left of it. Running one of its commands in its place would do something that
+                // was never asked for, such as pausing the music.
+                if let Some(scope) = self.extension_scope(ext, list.id) {
+                    self.enter_scope(scope, qpc());
+                }
             } else if let Some(&first) = builtin.builtins().first() {
                 self.run_builtin(first);
-            } else if let Some(scope) = self.extension_scope(ext, command) {
-                self.enter_scope(scope, qpc());
             }
             return;
         }
@@ -538,6 +551,11 @@ impl App {
         if let Some(builtin) = BuiltinExt::from_id(ext).filter(|builtin| builtin.is_provider()) {
             if !builtin.is_on(&self.settings) {
                 self.view.rows = vec![Row::info(format!("{} is turned off", builtin.name()), "Turn it on in Settings, under Extensions", GLYPH_WARNING)];
+                return;
+            }
+            // AI answers here and now: its thread, or its rows, never wait on anything.
+            if builtin == BuiltinExt::Ai {
+                self.show_ai(query);
                 return;
             }
             self.ext_requests += 1;
@@ -607,7 +625,7 @@ impl App {
     }
 
     /// An answer's items as rows, under a heading wherever their section changes.
-    fn extension_rows(&mut self, ext: &str, installed: Option<&Installed>, command: &str, items: Vec<Item>) -> Vec<Row> {
+    pub(super) fn extension_rows(&mut self, ext: &str, installed: Option<&Installed>, command: &str, items: Vec<Item>) -> Vec<Row> {
         let sectioned = items.iter().any(|item| !item.section.is_empty());
         let mut rows = Vec::with_capacity(items.len() + 2);
         let mut section: Option<String> = None;
@@ -705,7 +723,7 @@ impl App {
     }
 
     /// The extension whose list is showing, behind a menu or not, and the text typed in it.
-    fn open_extension_list(&self) -> Option<(String, String, String)> {
+    pub(super) fn open_extension_list(&self) -> Option<(String, String, String)> {
         let (scope, query) = match &self.menu {
             Some(menu) => (&menu.behind.scope, menu.behind.query.clone()),
             None => (&self.view.scope, self.read_query()),
@@ -726,6 +744,50 @@ impl App {
         let name = self.extension_name(&event.ext);
         let waited_on = |app: &App, id: u64| app.ext_waiting.as_ref().is_some_and(|(ext, waiting)| *ext == event.ext && *waiting == id);
         let showing = self.menu.is_none() && matches!(&self.view.scope, Scope::Extension { ext, .. } if *ext == event.ext);
+        // AI's rows are made at once from its own chat. All it ever waits for is its list of
+        // models, and when that has come, or couldn't, the rows are made again for what's typed
+        // now: the name of a model typed while it was on its way narrows the list straight away.
+        if builtin == Some(BuiltinExt::Ai) {
+            if let EventKind::Said(said) = event.kind {
+                // Only the list that's still wanted: one called off with Esc just as it arrived,
+                // or an older one, changes nothing.
+                let id = match &said {
+                    Message::Items { id, .. } | Message::Done { id, .. } | Message::Error { id, .. } => *id,
+                    Message::Notify { .. } => return,
+                };
+                if self.ai.listing != Some(id) {
+                    return;
+                }
+                self.ai.listing = None;
+                if waited_on(self, id) {
+                    self.ext_waiting = None;
+                }
+                let failed = match said {
+                    Message::Error { message, .. } => Some(message),
+                    _ => None,
+                };
+                if showing {
+                    if self.status.as_deref() == Some(GETTING_MODELS) {
+                        self.status = None;
+                    }
+                    if let Some(message) = failed {
+                        // Without the list the chat stays, with the question that was typed back
+                        // in the box and why under it.
+                        self.unpark_ai();
+                        self.refresh_results();
+                        self.report(&message);
+                    } else {
+                        self.refresh_results();
+                        self.redraw();
+                    }
+                } else if self.relist_ai_behind(failed.is_some())
+                    && let Some(message) = failed
+                {
+                    self.report(&message);
+                }
+            }
+            return;
+        }
         match event.kind {
             EventKind::Ended(why) => {
                 self.runners.ended(&event.ext, event.run);
@@ -765,15 +827,20 @@ impl App {
                 self.redraw();
             }
             EventKind::Said(Message::Done { id, message, close }) => {
-                if waited_on(self, id) {
+                let waited = waited_on(self, id);
+                if waited {
                     self.ext_waiting = None;
                 }
-                if close {
+                // Only the view that asked is closed, and only its footer cleared: not a launcher
+                // opened again since, and not one that has gone back or on to something else. An
+                // answer that a newer request has overtaken leaves the footer to that one.
+                let still_there = id > self.ext_before_view;
+                if close && waited && still_there {
                     self.hide(true);
                 }
                 if let Some(message) = message {
                     self.report(&message);
-                } else if self.visible {
+                } else if self.visible && waited && still_there {
                     self.status = None;
                     self.redraw();
                 }
@@ -831,6 +898,10 @@ impl App {
                     Err(why) => self.report(&why),
                 }
             }
+            // The thread's own actions are done at once. Only the list of models has to be fetched.
+            ActionKind::Callback(action_id) if ext == BuiltinExt::Ai.id() && self.run_ai_action(&action_id) => {}
+            // Enter held down on a song is one Play, not one for every repeat of the key.
+            ActionKind::Callback(_) if ext == BuiltinExt::Spotlight.id() && super::KEY_HELD.load(std::sync::atomic::Ordering::Relaxed) => {}
             ActionKind::Callback(action_id) => {
                 let query = self.open_extension_list().map(|(_, _, query)| query).unwrap_or_default();
                 let filter = self.chosen_filter(&ext, &command);
@@ -839,6 +910,9 @@ impl App {
                     self.ext_requests += 1;
                     let id = self.ext_requests;
                     self.ext_waiting = Some((ext, id));
+                    if builtin == BuiltinExt::Ai {
+                        self.ai.listing = Some(id);
+                    }
                     if self.previewing {
                         let said = crate::providers::preview(builtin, &command, id, &query, &filter, &self.dir);
                         self.on_extension(Event { ext: builtin.id().to_string(), run: 0, kind: EventKind::Said(said) });
@@ -846,11 +920,15 @@ impl App {
                         self.providers.action(builtin, &command, &item, &action_id, id, &query, &filter, self.send, WM_ORBIT_EXTENSION);
                         self.status = Some(match action_id.as_str() {
                             "read" => "Marking as read\u{2026}".into(),
-                            "ask" | "ask-new" => "Thinking\u{2026}".into(),
-                            "models" => "Getting models\u{2026}".into(),
+                            "models" => GETTING_MODELS.into(),
                             _ if builtin == BuiltinExt::Spotlight => "Telling Spotlight\u{2026}".into(),
                             _ => "Refreshing\u{2026}".into(),
                         });
+                        if builtin == BuiltinExt::Ai {
+                            // The list is on its way: the thread's row, and its Ask, make way.
+                            let query = self.read_query();
+                            self.show_ai(&query);
+                        }
                     }
                     self.redraw();
                     return;
@@ -889,6 +967,9 @@ fn reveal(path: &str, send: SendHwnd) {
     let request = LaunchRequest { file: "explorer.exe".into(), parameters: format!("/select,\"{path}\""), working_dir: String::new(), run_as_admin: false };
     launch::spawn(request, send, WM_ORBIT_LAUNCH_FAILED);
 }
+
+/// What the launcher says while AI's list of models is fetched.
+pub(super) const GETTING_MODELS: &str = "Getting models\u{2026}";
 
 impl App {
     /// Settings added an extension, or wants one taken away. The folder is looked at again either

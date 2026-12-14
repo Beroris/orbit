@@ -254,6 +254,42 @@ impl Slide {
     }
 }
 
+/// A place that follows where it's wanted, in pixels: the AI thread, behind the wheel. It closes
+/// on its target the way a list does on the place it was scrolled to, and bends to each new one.
+#[derive(Default)]
+pub struct Chase {
+    at: Option<f32>,
+    to: f32,
+    last: Option<Instant>,
+}
+
+impl Chase {
+    /// Where to draw this frame, on the way to `target`. `least` is the slowest it arrives, in
+    /// pixels a second.
+    pub fn aim(&mut self, target: f32, now: Instant, animate: bool, least: f32) -> f32 {
+        let Some(mut at) = self.at.filter(|_| animate) else {
+            *self = Chase { at: Some(target), to: target, last: None };
+            return target;
+        };
+        if at != target {
+            // The frame that answers the wheel is already moving.
+            let elapsed = self.last.map_or(SCROLL_HEAD_START, |last| now.saturating_duration_since(last).as_secs_f32());
+            at = glide_step(at, target, elapsed, SCROLL_EASE_MS, least);
+        }
+        *self = Chase { at: Some(at), to: target, last: (at != target).then_some(now) };
+        at
+    }
+
+    pub fn moving(&self) -> bool {
+        self.at.is_some_and(|at| at != self.to)
+    }
+
+    /// Wherever it's wanted next, it's there at once.
+    pub fn reset(&mut self) {
+        *self = Chase::default();
+    }
+}
+
 /// The last frame of one page, fading out over the first frames of the next.
 pub struct Crossfade {
     pub pixels: Vec<u32>,
@@ -283,6 +319,8 @@ pub struct Motion {
     pub crossfade: Option<Crossfade>,
     /// The list, following the wheel.
     pub scroll: Slide,
+    /// The AI thread, following the wheel.
+    pub thread: Chase,
     /// What page was drawn last, to tell when another has replaced it.
     pub page: Option<u64>,
     /// The last frame drawn wasn't the final one: something was still on its way.
@@ -302,6 +340,7 @@ impl Motion {
             || self.height.moving(RESIZE, now)
             || self.crossfade.as_ref().is_some_and(|fade| fade.remaining(now) > 0.0)
             || self.scroll.moving()
+            || self.thread.moving()
     }
 
     /// Whether frames are still needed, to draw again.
@@ -326,6 +365,7 @@ impl Motion {
         self.height.reset();
         self.crossfade = None;
         self.scroll.reset();
+        self.thread.reset();
         self.page = None;
         self.unsettled = false;
     }

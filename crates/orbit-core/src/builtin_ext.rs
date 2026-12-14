@@ -89,7 +89,7 @@ const AI: &[ListCommand] = &[ListCommand {
     subtitle: "Ask a question, with your own key",
     keyword: "ai",
     keywords: "chat assistant claude gpt llm question answer",
-    placeholder: "Ask anything, then press Enter\u{2026}",
+    placeholder: "Ask anything\u{2026}",
 }];
 
 const SPOTLIGHT: &[ListCommand] = &[
@@ -100,14 +100,6 @@ const SPOTLIGHT: &[ListCommand] = &[
         keyword: "sp",
         keywords: "music spotify song artist album playlist play search queue",
         placeholder: "Search music\u{2026}",
-    },
-    ListCommand {
-        id: "player",
-        title: "Spotlight Now Playing",
-        subtitle: "What's playing, with play, pause, skip and volume",
-        keyword: "np",
-        keywords: "music spotify now playing pause resume next previous skip volume like",
-        placeholder: "Now playing\u{2026}",
     },
 ];
 
@@ -215,6 +207,17 @@ impl BuiltinExt {
             BuiltinExt::Weather => &[Builtin::Weather],
             BuiltinExt::SpeedTest => &[Builtin::SpeedTest],
             BuiltinExt::TypingTest => &[Builtin::TypingTest],
+            // Each control is a command of its own in the search, to hide or give a hotkey.
+            BuiltinExt::Spotlight => &[
+                Builtin::SpotlightPlayPause,
+                Builtin::SpotlightNext,
+                Builtin::SpotlightPrevious,
+                Builtin::SpotlightLike,
+                Builtin::SpotlightShuffle,
+                Builtin::SpotlightRepeat,
+                Builtin::SpotlightVolumeUp,
+                Builtin::SpotlightVolumeDown,
+            ],
             _ => &[],
         }
     }

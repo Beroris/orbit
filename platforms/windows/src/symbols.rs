@@ -297,6 +297,8 @@ fn shapes(glyph: char) -> Option<Vec<Shape>> {
             Ring((6.5, 17.5), 2.5),
             Ring((16.5, 15.5), 2.5),
         ],
+        // Heart
+        '\u{EB51}' => vec![Path(soften(&[(12.0, 20.0), (3.8, 11.8), (3.8, 7.6), (7.0, 4.6), (9.6, 4.6), (12.0, 7.4), (14.4, 4.6), (17.0, 4.6), (20.2, 7.6), (20.2, 11.8)], 2.2, true), true)],
         // Star, and filled
         '\u{E734}' => vec![Path(soften(&star(), 2.0, true), true)],
         '\u{E735}' => vec![Path(soften(&star(), 2.0, true), true), Fill(soften(&star(), 2.0, true))],
@@ -506,6 +508,13 @@ fn shapes(glyph: char) -> Option<Vec<Shape>> {
         '\u{E8D2}' => vec![line((5.5, 5.0), (18.5, 5.0)), line((12.0, 5.0), (12.0, 19.5))],
         // Pause
         '\u{E769}' => vec![line((8.5, 5.0), (8.5, 19.0)), line((15.5, 5.0), (15.5, 19.0))],
+        // The next track and the one before: play, up against a bar
+        '\u{E893}' => vec![round_closed(&[(5.5, 5.5), (15.5, 12.0), (5.5, 18.5)], 2.2), line((18.5, 6.0), (18.5, 18.0))],
+        '\u{E892}' => vec![round_closed(&[(18.5, 5.5), (8.5, 12.0), (18.5, 18.5)], 2.2), line((5.5, 6.0), (5.5, 18.0))],
+        // Less: the other half of Add
+        '\u{E738}' => vec![line((5.0, 12.0), (19.0, 12.0))],
+        // Widgets: cards of different sizes side by side
+        '\u{F0E2}' => vec![Frame(3.5, 4.0, 8.5, 16.0, 2.6), Frame(14.5, 4.0, 6.0, 6.5, 2.2), Frame(14.5, 13.5, 6.0, 6.5, 2.2)],
         _ => return None,
     })
 }

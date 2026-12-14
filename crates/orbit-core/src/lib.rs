@@ -23,6 +23,7 @@ pub mod weather;
 pub mod timer;
 pub mod colour;
 pub mod update;
+pub mod widgets;
 
 pub use action::{Action, Builtin};
 pub use search::{Hit, MatchClass, QueryScratch, SearchIndex, SearchItem};

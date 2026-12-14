@@ -25,6 +25,9 @@ use windows::core::{s, w};
 
 use orbit_core::vim::VimMode;
 
+pub mod ai_thread;
+pub mod widget_row;
+
 pub const BASE_WIDTH: i32 = 720;
 /// The search box: low, to leave the room to the results, and tall enough for its 20 px words.
 pub const INPUT_HEIGHT: i32 = 58;
@@ -168,7 +171,8 @@ const LIT_STEP: f32 = 0.45;
 /// above the first, whole below the second. The second is where the first section's title starts,
 /// so nothing that's at rest is ever faded.
 fn list_fade_from() -> i32 {
-    top_dip() - 20
+    // Under the cards there's only the gap below them to fade in, so no row shows over a card.
+    if widgets_shown() && !tabs_shown() { top_dip() - 8 } else { top_dip() - 20 }
 }
 fn list_fade_to() -> i32 {
     top_dip() + PADDING - first_header_lift()
@@ -183,6 +187,27 @@ const TAB_DIP: i32 = 26;
 /// The first section title under the tabs has no room to reach up into, as it has under the
 /// search box alone, so it takes its own.
 const FIRST_HEADER_UNDER_TABS: i32 = 22;
+/// How tall the row of cards under the search box is, when it's shown: two rows' height, which it
+/// takes from the list as the tabs take one, so the launcher is no taller for it.
+pub const WIDGETS_HEIGHT: i32 = ROW_HEIGHT * WIDGETS_ROWS;
+/// How many of the list's rows the cards take the room of.
+pub const WIDGETS_ROWS: i32 = 2;
+
+thread_local! {
+    /// How much room the row of cards takes under the search box just now, in DIPs: its height on
+    /// the home search with nothing typed and cards on the row, and nothing otherwise. Set and
+    /// read as [`TABS_DIP`] is. The tabs, when both are shown, are under the cards.
+    static WIDGETS_DIP: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+/// Says whether the row of cards is under the search box. See [`WIDGETS_DIP`].
+pub fn set_widgets_shown(shown: bool) {
+    WIDGETS_DIP.with(|dip| dip.set(if shown { WIDGETS_HEIGHT } else { 0 }));
+}
+
+fn widgets_shown() -> bool {
+    WIDGETS_DIP.with(|dip| dip.get()) > 0
+}
 
 thread_local! {
     /// How much room the strip of tabs takes under the search box just now, in DIPs: its height on
@@ -201,20 +226,20 @@ fn tabs_shown() -> bool {
     TABS_DIP.with(|dip| dip.get()) > 0
 }
 
-/// Where the room for the list starts, in DIPs: under the search box, and under the tabs too
-/// when they're shown.
+/// Where the room for the list starts, in DIPs: under the search box, and under the cards and
+/// the tabs too when they're shown.
 fn top_dip() -> i32 {
-    INPUT_HEIGHT + TABS_DIP.with(|dip| dip.get())
+    INPUT_HEIGHT + WIDGETS_DIP.with(|dip| dip.get()) + TABS_DIP.with(|dip| dip.get())
 }
 
 /// How tall a section title at the very top is. See [`FIRST_HEADER_HEIGHT`].
 fn first_header_dip() -> i32 {
-    if tabs_shown() { FIRST_HEADER_UNDER_TABS } else { FIRST_HEADER_HEIGHT }
+    if tabs_shown() || widgets_shown() { FIRST_HEADER_UNDER_TABS } else { FIRST_HEADER_HEIGHT }
 }
 
 /// How far that title's words reach up past the top of the list.
 fn first_header_lift() -> i32 {
-    if tabs_shown() { 0 } else { FIRST_HEADER_LIFT }
+    if tabs_shown() || widgets_shown() { 0 } else { FIRST_HEADER_LIFT }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +608,8 @@ pub struct Fonts {
     /// The typing test's words, and the counter over them.
     pub typing: Face,
     pub typing_strong: Face,
+    /// A number on a card under the search box: the temperature, or the time left.
+    pub widget: Face,
 }
 
 impl Fonts {
@@ -611,6 +638,7 @@ impl Fonts {
             clock: ui(56.0, 300)?,
             typing: ui(22.0, 400)?,
             typing_strong: ui(22.0, 560)?,
+            widget: ui(22.0, 450)?,
         })
     }
 }
@@ -634,10 +662,10 @@ pub fn window_size(dpi: u32, rows: i32) -> (i32, i32) {
     (scale(BASE_WIDTH, dpi), scale(height, dpi))
 }
 
-/// How many of the launcher's `rows` the list has room for: one fewer under the tabs, which take
-/// a row's room rather than make the launcher taller.
+/// How many of the launcher's `rows` the list has room for: one fewer under the tabs, and two
+/// fewer under the cards, which take that room rather than make the launcher taller.
 pub fn rows_under_tabs(rows: i32) -> i32 {
-    rows - i32::from(tabs_shown())
+    rows - i32::from(tabs_shown()) - if widgets_shown() { WIDGETS_ROWS } else { 0 }
 }
 
 /// How tall the window needs to be for these rows, up to its full height. A short list gets a short
@@ -661,7 +689,7 @@ const POPOVER_MIN_ROWS: usize = 3;
 pub fn launcher_height(dpi: u32, scope: &Scope, rows: &[Row], grid: bool, fit: bool, visible_rows: i32) -> i32 {
     // The weather and the speed test are drawn rather than listed, so they always get the room.
     let drawn = matches!(scope, Scope::Form { .. } | Scope::Weather | Scope::SpeedTest | Scope::TypingTest | Scope::Game(_) | Scope::Timer | Scope::Stopwatch | Scope::Colour(_));
-    let height = if grid || !fit || is_split(scope, rows) || drawn { window_size(dpi, visible_rows).1 } else { fitted_height(dpi, rows, visible_rows) };
+    let height = if grid || !fit || is_split(scope, rows) || is_thread(scope, rows) || drawn { window_size(dpi, visible_rows).1 } else { fitted_height(dpi, rows, visible_rows) };
     height.max(popover_needs_height(POPOVER_MIN_ROWS, POPOVER_MIN_ROWS - 1, dpi, MenuSide::Right))
 }
 
@@ -687,6 +715,12 @@ pub fn is_split(scope: &Scope, rows: &[Row]) -> bool {
         Scope::Extension { .. } => rows.iter().any(|row| matches!(&row.source, RowSource::Extension { detail, .. } if !detail.is_empty())),
         _ => false,
     }
+}
+
+/// AI shows its chat as one thread, drawn in place of a list. One row stands behind it, to say
+/// what Enter and the actions do: see `crate::ai`. Its setup rows and its models are lists.
+pub fn is_thread(scope: &Scope, rows: &[Row]) -> bool {
+    matches!(scope, Scope::Extension { ext, .. } if ext == "ai") && matches!(rows, [Row { source: RowSource::Extension { item, .. }, .. }] if item.starts_with("thread:"))
 }
 
 /// Where an item's detail is drawn, beside the list.
@@ -1403,6 +1437,9 @@ pub fn render(app: &mut App) {
     app.step_game();
     let tabs = app.tabs_shown();
     set_tabs_shown(tabs);
+    let widgets = app.widgets_shown();
+    set_widgets_shown(widgets);
+    let tab_asks_ai = app.tab_asks_ai();
     let root_tab = app.tab();
     let full_rows = app.settings.launcher.max_visible_rows.clamp(3, 12) as i32;
     let (width, full_height) = window_size(dpi, full_rows);
@@ -1487,6 +1524,13 @@ pub fn render(app: &mut App) {
     // The row under the pointer, in the menu if one is open, else in the list.
     let hover = app.pointed_row();
     app.hovered_row = hover;
+    // The card under it, and the one the keys are on, on the row under the search box.
+    let pointed_card = if widgets { app.pointed_widget() } else { None };
+    app.widgets.pointed = pointed_card;
+    let card_focus = if widgets { app.widgets.focus.filter(|at| *at < app.settings.launcher.widgets.len()) } else { None };
+    let choosing_cards = matches!(&app.view.scope, Scope::Actions { of } if of == crate::widgets::MENU_TITLE);
+    // With the keys on a card, the keys the footer names are the card's.
+    let card_hints = card_focus.filter(|_| app.menu.is_none()).map(|at| app.widget_hints(at));
     // The typing test has its own caret, among its words.
     let caret_on = app.caret_on && !matches!(app.view.scope, Scope::SetHotkey { .. } | Scope::Confirm(_) | Scope::TypingTest | Scope::Game(_));
 
@@ -1589,6 +1633,22 @@ pub fn render(app: &mut App) {
                 }
             }
         }
+        if widgets {
+            let state = widget_row::RowState {
+                slots: &app.settings.launcher.widgets,
+                focus: card_focus,
+                pointed: pointed_card,
+                weather: &mut app.weather,
+                weather_on: app.settings.fetch_weather,
+                countdown: app.countdown.as_ref(),
+                stopwatch: &app.stopwatch,
+                media: &app.widgets.media,
+                notes: &app.widgets.notes,
+            };
+            let (cards, buttons) = widget_row::draw(buffer, &paint, state, width);
+            app.widgets.cards = cards;
+            app.widgets.buttons = buttons;
+        }
         if tabs {
             draw_tabs(buffer, &paint, root_tab, app.menu.is_none().then_some((app.hovered_button, app.pressed_button)), &mut app.footer_buttons);
         }
@@ -1596,16 +1656,21 @@ pub fn render(app: &mut App) {
         // in front. This is the sheet before anything is drawn on it, to mix back afterwards.
         // A section title at the very top reaches up past the top of the list, so this starts where
         // its words do. Starting at the list left the tops of its letters as bright as they were.
-        let behind = RECT { left: 0, top: scale(top_dip().min(list_fade_to()), dpi), right: width, bottom: height - scale(FOOTER_HEIGHT, dpi) };
+        // The cards step back with the list, except behind the menu that chooses them, where
+        // they're what the menu is changing.
+        let behind_top = if widgets && !choosing_cards { INPUT_HEIGHT } else { top_dip().min(list_fade_to()) };
+        let behind = RECT { left: 0, top: scale(behind_top, dpi), right: width, bottom: height - scale(FOOTER_HEIGHT, dpi) };
         let steps_back = !hc && app.menu.as_ref().is_some_and(|menu| menu.side != MenuSide::Drop);
         let bare = steps_back.then(|| buffer.save_area(behind));
 
-        // The list: the view's own rows, or what the menu opened over.
+        // The list: the view's own rows, or what the menu opened over. With the keys on a card,
+        // no row of it is the chosen one.
+        let chosen_row = |selected: usize| if card_focus.is_some() { usize::MAX } else { selected };
         let mut list = match &app.menu {
             Some(menu) => ListState {
                 rows: &menu.behind.rows,
                 scroll: menu.behind.scroll,
-                selected: menu.behind.selected,
+                selected: chosen_row(menu.behind.selected),
                 scope: &menu.behind.scope,
                 query: &menu.behind.query,
                 grid: menu.behind.grid.as_ref(),
@@ -1616,7 +1681,7 @@ pub fn render(app: &mut App) {
             None => ListState {
                 rows: &app.view.rows,
                 scroll: app.view.scroll,
-                selected: app.view.selected,
+                selected: chosen_row(app.view.selected),
                 scope: &app.view.scope,
                 query: &field.text,
                 grid: app.view.grid.as_ref(),
@@ -1631,6 +1696,10 @@ pub fn render(app: &mut App) {
             (Some(menu), Some(form)) if matches!(menu.behind.scope, Scope::Form { .. }) => Some(form),
             _ => None,
         };
+        // Left partway through a glide, the AI thread isn't drawn again to finish it.
+        if !is_thread(list.scope, list.rows) {
+            app.motion.thread.reset();
+        }
         // These stay drawn behind their Ctrl+K menu.
         if *list.scope == Scope::Weather {
             draw_weather(buffer, &paint, &mut app.weather, width, height);
@@ -1661,6 +1730,10 @@ pub fn render(app: &mut App) {
                 let mut untouched = Spots { prior: Vec::new(), now: Vec::new() };
                 draw_form(buffer, &paint, form, &parked, &parked, width, height, false, &app.icons, &mut untouched);
             }
+        } else if is_thread(list.scope, list.rows) {
+            // One conversation, not a list: nothing in it is chosen.
+            app.motion.selection.reset();
+            app.ai.drawn = ai_thread::draw(buffer, &paint, &app.ai.thread, app.ai.scroll, &mut app.motion.thread, now, animate, width, height);
         } else {
         // The selection glides from where it was to the row now chosen, as long as it's the same list,
         // scrolled the same: a list that's changed under it has it jump instead.
@@ -1731,7 +1804,9 @@ pub fn render(app: &mut App) {
         if let Some(bare) = bare {
             // As the menu comes in. The row it's about steps back less than the rest.
             let arrived = app.motion.menu_in(now);
-            let chosen = list.highlight.map(|rect| (rect, buffer.save_area(rect)));
+            // Behind the menu that chooses the cards, no row or card is what the menu is about.
+            let about = list.highlight.or_else(|| card_focus.and_then(|at| app.widgets.cards.get(at).copied())).filter(|_| !choosing_cards);
+            let chosen = about.map(|rect| (rect, buffer.save_area(rect)));
             buffer.mix_back_area(behind, &bare, 1.0 - (1.0 - BEHIND_MENU) * arrived);
             if let Some((rect, lit)) = chosen {
                 let back = (BEHIND_MENU_CHOSEN - BEHIND_MENU) / (1.0 - BEHIND_MENU);
@@ -1744,6 +1819,11 @@ pub fn render(app: &mut App) {
         let picking_app = matches!(&app.view.scope, Scope::Actions { of } if of == APP_PICKER_TITLE || of == CHANGE_PICKER_TITLE);
         let menu_kind = app.menu.as_ref().map(|menu| if menu.side == MenuSide::Right && !picking_app { MenuKind::Actions } else { MenuKind::Other });
         let mut hints = app.view.footer_hints(vim, menu_kind);
+        if let Some(card_hints) = card_hints {
+            hints = card_hints;
+        } else if tab_asks_ai {
+            hints.push(("Tab", "Ask AI"));
+        }
         // What Enter does to a game depends on where the game has got to.
         if let (Scope::Game(_), None, Some(game), Some(enter)) = (&app.view.scope, &app.menu, &app.game, hints.first_mut().filter(|hint| hint.0 == "Enter")) {
             enter.1 = game_enter_label(game.phase());
@@ -1767,10 +1847,12 @@ pub fn render(app: &mut App) {
                 },
                 _ => list.scope.label().into(),
             },
+            // Which model is answering, where a list would say where you are.
+            (None, false) if is_thread(list.scope, list.rows) && !app.ai.thread.model.is_empty() => app.ai.thread.model.as_str().into(),
             (None, false) => footer_note(list.scope, list.query, list.rows),
         };
         // A count or a place is something to read, not a name: it's set lighter than a report.
-        let is_note = app.status.is_none() && list.grid.is_none() && *list.scope == Scope::Root;
+        let is_note = app.status.is_none() && list.grid.is_none() && (*list.scope == Scope::Root || is_thread(list.scope, list.rows));
         let orbit_open = app.menu.as_ref().is_some_and(|menu| menu.side == MenuSide::Left);
         draw_footer(
             buffer,
@@ -1799,7 +1881,12 @@ pub fn render(app: &mut App) {
             };
             let geometry = popover_layout(width, height, dpi, menu.side, menu.shown, menu.gaps);
             // Ctrl+K's menu shows the icon of the row it's about beside its name.
-            let about = (menu_kind == Some(MenuKind::Actions)).then(|| menu.behind.rows.get(menu.behind.selected).map(|row| row.icon)).flatten();
+            // A card's menu shows the card's symbol, and the menu that chooses them shows none.
+            let about = match card_focus.and_then(|at| app.settings.launcher.widgets.get(at)) {
+                _ if choosing_cards => None,
+                Some(slot) if menu_kind == Some(MenuKind::Actions) => Some(RowIcon::Glyph(crate::widgets::glyph(slot.kind))),
+                _ => (menu_kind == Some(MenuKind::Actions)).then(|| menu.behind.rows.get(menu.behind.selected).map(|row| row.icon)).flatten(),
+            };
             // A menu rises from the footer, or drops from its button, and is there at once: it's
             // mostly opaque by the second frame, and only its last few pixels of travel take longer.
             let arrived = app.motion.menu_in(now);
@@ -3362,7 +3449,8 @@ fn draw_ghost(buffer: &mut Backbuffer, paint: &Paint, rest: &str, band: RECT, x:
 fn draw_tabs(buffer: &mut Backbuffer, paint: &Paint, active: RootTab, pointer: Option<(Option<&'static str>, Option<&'static str>)>, buttons: &mut Vec<(RECT, &'static str)>) {
     let (theme, fonts, dpi) = (paint.theme, paint.fonts, paint.dpi);
     let (height, pad, gap) = (scale(TAB_DIP, dpi), scale(10, dpi), scale(2, dpi));
-    let top = scale(INPUT_HEIGHT, dpi) + (scale(TABS_HEIGHT, dpi) - height) / 2;
+    // Under the search box, or under the cards when they're shown.
+    let top = scale(top_dip() - TABS_HEIGHT, dpi) + (scale(TABS_HEIGHT, dpi) - height) / 2;
     let mut x = scale(ROW_INSET, dpi);
     for tab in RootTab::ALL {
         let name = tab.button();
@@ -4089,6 +4177,33 @@ mod tests {
         titled.insert(0, Row::header("Suggestions"));
         assert_eq!(row_layout(&titled, 0, 96, 8)[0], (0, INPUT_HEIGHT + TABS_HEIGHT + PADDING, FIRST_HEADER_UNDER_TABS));
         set_tabs_shown(false);
+        assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top);
+    }
+
+    #[test]
+    fn the_cards_take_their_room_from_under_the_search_box() {
+        let rows = plain(4);
+        let (plain_top, plain_height) = (row_layout(&rows, 0, 96, 8)[0].1, window_size(96, 8).1);
+        set_widgets_shown(true);
+        assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top + WIDGETS_HEIGHT, "the list starts under them");
+        assert_eq!(window_size(96, 8).1, plain_height, "and the launcher is as tall as it was");
+        assert_eq!(rows_under_tabs(8), 6, "with two rows fewer");
+        let (full, last) = (plain(20), |rows: i32| row_layout(&plain(20), 0, 96, rows as usize).last().map(|&(_, top, height)| top + height));
+        assert_eq!(last(rows_under_tabs(8)), { set_widgets_shown(false); let ends = last(8); set_widgets_shown(true); ends }, "which end where the rows always end");
+        assert_eq!(fitted_height(96, &full, 8), plain_height);
+        assert_eq!(row_at(plain_top + WIDGETS_HEIGHT + 1, 96, &rows, 0, 6), Some(0), "a click finds a row where it's drawn");
+        assert_eq!(row_at(plain_top + 1, 96, &rows, 0, 6), None, "and none on the cards");
+        // A section title has nothing to reach up into under the cards, so it takes its own room.
+        let mut titled = plain(2);
+        titled.insert(0, Row::header("Suggestions"));
+        assert_eq!(row_layout(&titled, 0, 96, 8)[0], (0, INPUT_HEIGHT + WIDGETS_HEIGHT + PADDING, FIRST_HEADER_UNDER_TABS));
+        // The tabs, when both are shown, go under the cards, and the list under both.
+        set_tabs_shown(true);
+        assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top + WIDGETS_HEIGHT + TABS_HEIGHT);
+        assert_eq!(rows_under_tabs(8), 5);
+        assert_eq!(last(rows_under_tabs(8)), { set_widgets_shown(false); set_tabs_shown(false); let ends = last(8); set_widgets_shown(true); set_tabs_shown(true); ends });
+        set_tabs_shown(false);
+        set_widgets_shown(false);
         assert_eq!(row_layout(&rows, 0, 96, 8)[0].1, plain_top);
     }
 

@@ -171,6 +171,11 @@ pub struct LauncherSettings {
     /// What one click on a result does. Menus act on one click either way.
     #[serde(deserialize_with = "or_default")]
     pub click: ClickMode,
+    /// The cards under the search box on the home search, left to right. None until some are added.
+    #[serde(deserialize_with = "crate::widgets::read_row")]
+    pub widgets: Vec<crate::widgets::WidgetSlot>,
+    /// Whether those cards are shown. Turning this off keeps the row as it was arranged.
+    pub show_widgets: bool,
 }
 
 /// What one click on a result in the launcher does.
@@ -453,6 +458,8 @@ impl Default for LauncherSettings {
             screen: LauncherScreen::Active,
             scope_tabs: false,
             click: ClickMode::Select,
+            widgets: Vec::new(),
+            show_widgets: true,
         }
     }
 }

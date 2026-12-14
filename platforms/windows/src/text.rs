@@ -94,6 +94,11 @@ pub struct Face {
 }
 
 impl Face {
+    /// Which face this is: a number no other face has had, for keeping what was laid out in it.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     fn from_format(engine: &Engine, format: IDWriteTextFormat) -> Option<Face> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         unsafe {
@@ -458,6 +463,41 @@ pub fn draw_wrapped_scrolled(buffer: &Backbuffer, text: &str, face: &Face, ink: 
         let _ = block.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
     }
     render(engine, buffer, &block, ink, ink, rect.left as f32, (rect.top - scroll) as f32, rect);
+}
+
+/// Wrapped text laid out once, to be measured and then drawn anywhere and cut to any box: a
+/// thread scrolled under the search box draws only the part of each answer that's in sight.
+pub struct Block {
+    lines: IDWriteTextLayout,
+    /// How wide its widest line came out, and how tall it all is.
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Lays `text` out as `draw_wrapped` wraps it, `width` across.
+pub fn block(text: &str, face: &Face, width: i32) -> Option<Block> {
+    let engine = engine()?;
+    if text.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().map(|unit| if unit < 0x20 && !matches!(unit, 0x09 | 0x0A | 0x0D) { 0x20 } else { unit }).collect();
+    let lines = layout(engine, &units, face, width.max(1) as f32, 100_000.0)?;
+    unsafe {
+        if lines.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK).is_err() {
+            let _ = lines.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
+        let _ = lines.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        let _ = lines.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe { lines.GetMetrics(&mut metrics) }.ok()?;
+    Some(Block { lines, width: metrics.width.ceil() as i32, height: metrics.height.ceil() as i32 })
+}
+
+/// Draws a block with its top left corner at `x`, `y`, and nothing of it outside `clip`.
+pub fn draw_block(buffer: &Backbuffer, block: &Block, ink: Rgb, x: i32, y: i32, clip: RECT) {
+    let Some(engine) = engine() else { return };
+    render(engine, buffer, &block.lines, ink, ink, x as f32, y as f32, clip);
 }
 
 /// How tall `text` is when wrapped as `draw_wrapped` wraps it, `width` across.

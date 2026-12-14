@@ -1,6 +1,7 @@
 //! Plain HTTP requests with WinHTTP, for the extensions that ask a web service or an app on this PC
 //! (AI and Spotlight). Each request is one call that blocks until the whole answer is in, so it
-//! only runs off the UI thread.
+//! only runs off the UI thread. An answer that's written as it goes, as a model's is, can be
+//! taken piece by piece instead: see [`request_streamed`].
 
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::PCWSTR;
@@ -61,6 +62,17 @@ pub(crate) fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
 /// `limit` bytes back. `wait_ms` is how long to wait for the answer to start, which for a model
 /// thinking is long.
 pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize) -> Result<Answer, Failure> {
+    exchange(method, url, headers, body, wait_ms, limit, None)
+}
+
+/// As [`request`], but an answer with status 200 is handed to `each` a piece at a time, as it
+/// arrives, and isn't kept: its `body` comes back empty. `each` says whether to go on reading.
+/// Any other answer comes back whole, since it's the words for what went wrong.
+pub fn request_streamed(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, each: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer, Failure> {
+    exchange(method, url, headers, body, wait_ms, limit, Some(each))
+}
+
+fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, mut each: Option<&mut dyn FnMut(&[u8]) -> bool>) -> Result<Answer, Failure> {
     let (secure, host, port, path) = split_url(url).ok_or(Failure::BadAddress)?;
     unsafe {
         let agent = crate::util::wide(&format!("Orbit/{}", env!("CARGO_PKG_VERSION")));
@@ -105,15 +117,35 @@ pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>,
         .map_err(|_| Failure::Unreachable)?;
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
+        let mut taken = 0usize;
         loop {
             let mut read = 0u32;
-            WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut core::ffi::c_void, chunk.len() as u32, &mut read).map_err(|_| Failure::Unreachable)?;
+            // Read to fill the buffer, a stream would hold its first words back until there were
+            // 64 KB of them. Asked for only what has arrived, each piece comes as it's sent.
+            let mut want = chunk.len() as u32;
+            if each.is_some() && status == 200 {
+                let mut waiting = 0u32;
+                WinHttpQueryDataAvailable(request.0, &mut waiting).map_err(|_| Failure::Unreachable)?;
+                if waiting == 0 {
+                    break;
+                }
+                want = want.min(waiting);
+            }
+            WinHttpReadData(request.0, chunk.as_mut_ptr() as *mut core::ffi::c_void, want, &mut read).map_err(|_| Failure::Unreachable)?;
             if read == 0 {
                 break;
             }
-            body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() > limit {
+            taken += read as usize;
+            if taken > limit {
                 return Err(Failure::TooBig);
+            }
+            match &mut each {
+                Some(each) if status == 200 => {
+                    if !each(&chunk[..read as usize]) {
+                        break;
+                    }
+                }
+                _ => body.extend_from_slice(&chunk[..read as usize]),
             }
         }
         Ok(Answer { status, body })

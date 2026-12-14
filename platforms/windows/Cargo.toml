@@ -29,6 +29,8 @@ features = [
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
+    "Media_Control",
+    "Storage_Streams",
     "System",
     "UI_Composition",
     "UI_Composition_Desktop",

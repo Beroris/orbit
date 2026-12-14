@@ -5,8 +5,10 @@
 //! `WM_ACTIVATE`). Those nested messages are queued and handled when the outer handler returns,
 //! so a handler always has exclusive access to `App` and no aliasing or runtime panic is possible.
 
+mod ai_thread;
 mod ext;
 mod welcome;
+mod widget_row;
 
 use crate::catalog::{Catalog, Entry, app_key, glyph_for_builtin};
 use crate::clipboard::{self, Capture, CaptureLimits, InsertOutcome, InsertRequest};
@@ -129,6 +131,10 @@ const WM_ORBIT_LINK_ICONS: u32 = WM_APP + 34;
 const WM_ORBIT_RATES: u32 = WM_APP + 39;
 /// A weather lookup finished. Its answer is waiting in `weather.rs`.
 const WM_ORBIT_WEATHER: u32 = WM_APP + 41;
+/// What's playing was read, for its card under the search box. The answer is waiting in `media.rs`.
+const WM_ORBIT_MEDIA: u32 = WM_APP + 65;
+/// More of an AI answer has arrived, or it has ended.
+const WM_ORBIT_AI: u32 = WM_APP + 66;
 /// The speed test printed more, or ended.
 const WM_ORBIT_SPEEDTEST: u32 = WM_APP + 42;
 /// Speedtest CLI finished installing, or couldn't.
@@ -332,6 +338,15 @@ pub struct App {
     /// How far the selected item's detail is scrolled beside an extension's list, and which row
     /// that was for. Another row starts at the top.
     pub detail_scroll: (usize, i32),
+    /// The AI thread as it's showing.
+    pub ai: ai_thread::AiView,
+    /// How many times the launcher has opened. What a Spotlight control did is shown only in the
+    /// opening that asked for it.
+    opening: isize,
+    /// The newest request made of an extension before the launcher last opened, or went on to
+    /// show something else. An answer to one that old doesn't close the launcher or clear what
+    /// its footer says: that belongs to what's showing now.
+    ext_before_view: u64,
     clip_preview_wanted: Option<i64>,
     /// Links whose sites have been asked for an icon since Orbit started. `None` until the first time.
     link_icons_asked: Option<HashSet<String>>,
@@ -339,6 +354,8 @@ pub struct App {
     link_icons_at: Option<Instant>,
     exchange_rates: crate::rates::ExchangeRates,
     pub weather: crate::weather::Weather,
+    /// The cards under the search box. See `widgets.rs`.
+    pub widgets: crate::widgets::Widgets,
     pub speedtest: crate::speedtest::SpeedTest,
     /// The typing test on screen, or the last one.
     pub typing: orbit_core::typing::Test,
@@ -508,6 +525,11 @@ static RECORDING: AtomicBool = AtomicBool::new(false);
 static VIM_NORMAL: AtomicBool = AtomicBool::new(false);
 /// Alt plus a letter just did something, so its menu character and the Alt release are spent.
 static ALT_CHORD_CHAR: AtomicBool = AtomicBool::new(false);
+/// Space just did something to a card under the search box, so the space it would type is spent.
+static SPACE_TAKEN: AtomicBool = AtomicBool::new(false);
+/// The key being handled is one held down and repeating, not a press of its own. Play and pause,
+/// and skipping a song, are done once for each press.
+pub(crate) static KEY_HELD: AtomicBool = AtomicBool::new(false);
 static ALT_CHORD_RELEASE: AtomicBool = AtomicBool::new(false);
 
 fn is_deferrable(message: u32) -> bool {
@@ -828,16 +850,20 @@ unsafe extern "system" fn edit_wndproc(hwnd: HWND, message: u32, wparam: WPARAM,
         match message {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let t_key = qpc();
+                // Bit 30 says the key was already down: this is the keyboard repeating it.
+                KEY_HELD.store(lparam.0 & (1 << 30) != 0, Ordering::Relaxed);
                 let handled = APP.with(|cell| {
                     cell.try_borrow_mut().ok().and_then(|mut guard| {
                         guard.as_mut().map(|app| app.on_key(wparam.0 as u16, t_key))
                     })
                 });
+                KEY_HELD.store(false, Ordering::Relaxed);
                 drain_deferred();
                 if handled == Some(true) {
                     return LRESULT(0);
                 }
             }
+            WM_CHAR if wparam.0 == 0x20 && SPACE_TAKEN.swap(false, Ordering::Relaxed) => return LRESULT(0),
             WM_SYSCHAR if ALT_CHORD_CHAR.swap(false, Ordering::Relaxed) => return LRESULT(0),
             // Left to Windows, letting go of Alt after a chord would open the window's menu.
             WM_SYSKEYUP if wparam.0 == VK_MENU.0 as usize && ALT_CHORD_RELEASE.swap(false, Ordering::Relaxed) => return LRESULT(0),
@@ -1092,11 +1118,15 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             icons: IconCache::new(icon_capacity),
             clip_preview: None,
             detail_scroll: (0, 0),
+            ai: ai_thread::AiView::default(),
+            opening: 0,
+            ext_before_view: 0,
             clip_preview_wanted: None,
             link_icons_asked: None,
             link_icons_at: None,
             exchange_rates: Default::default(),
             weather: Default::default(),
+            widgets: Default::default(),
             speedtest: Default::default(),
             typing: orbit_core::typing::Test::new(orbit_core::typing::TypingSettings::default().options(), 0),
             typing_best: false,
@@ -1354,6 +1384,11 @@ impl App {
                 if self.pressed_button.is_some() {
                     self.hovered_button = self.pressed_button;
                     self.redraw();
+                } else if let Some(pointed @ (_, Some(_))) = self.widget_under(x, y) {
+                    // A card's button acts as it goes down, as a media key does, and its release
+                    // then does nothing.
+                    self.widgets.press_taken = true;
+                    self.on_widget_click(pointed, false);
                 } else {
                     let shift = unsafe { GetKeyState(0x10) } < 0;
                     self.press_text(x, y, message == WM_LBUTTONDBLCLK, shift);
@@ -1374,6 +1409,7 @@ impl App {
                         }
                         self.redraw();
                     }
+                    None if std::mem::take(&mut self.widgets.press_taken) => {}
                     None if self.footer_button_at(x, y).is_none() => self.on_click(x, y, false),
                     None => {}
                 }
@@ -1387,6 +1423,9 @@ impl App {
             }
             WM_MOUSEWHEEL => {
                 let delta = (wparam.0 >> 16) as i16 as i32;
+                if self.on_ai_wheel(delta) {
+                    return Some(LRESULT(0));
+                }
                 // Over an item's detail beside the list, the wheel scrolls the detail.
                 if matches!(self.view.scope, Scope::Extension { .. }) && ui::is_split(&self.view.scope, &self.view.rows) {
                     let mut point = POINT { x: (lparam.0 & 0xFFFF) as i16 as i32, y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32 };
@@ -1525,7 +1564,20 @@ impl App {
             }
             WM_ORBIT_REPORT => {
                 if let Some(message) = util::take_posted::<String>(wparam.0) {
-                    self.report(&message);
+                    if lparam.0 == 0 {
+                        self.report(&message);
+                    } else if self.visible && lparam.0 == self.opening {
+                        // Only worth saying in the launcher that asked, while it's still open.
+                        // With no words, what was being said there is done with.
+                        if message.is_empty() {
+                            if self.status.as_deref() == Some(crate::spotlight::TELLING) {
+                                self.status = None;
+                                self.redraw();
+                            }
+                        } else {
+                            self.report(&message);
+                        }
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -1739,9 +1791,17 @@ impl App {
                     self.settings.weather_place = Some(place);
                     self.save_settings();
                 }
-                if self.visible && self.view.scope == Scope::Weather {
+                if self.visible && (self.view.scope == Scope::Weather || self.widgets_shown()) {
                     self.redraw();
                 }
+                Some(LRESULT(0))
+            }
+            WM_ORBIT_MEDIA => {
+                self.on_media();
+                Some(LRESULT(0))
+            }
+            WM_ORBIT_AI => {
+                self.on_ai();
                 Some(LRESULT(0))
             }
             WM_ORBIT_RATES => {
@@ -1973,9 +2033,10 @@ impl App {
         self.settings.launcher.max_visible_rows.clamp(3, 12) as usize
     }
 
-    /// How many of those the list itself has: the tabs, when they're shown, take one row's room.
+    /// How many of those the list itself has: the tabs, when they're shown, take one row's room,
+    /// and the cards two.
     fn list_rows(&self) -> usize {
-        self.full_rows() - usize::from(self.tabs_shown())
+        self.full_rows() - usize::from(self.tabs_shown()) - if self.widgets_shown() { ui::WIDGETS_ROWS as usize } else { 0 }
     }
 
     /// Lines the blur up under the launcher and shapes it to match. Called whenever the launcher's
@@ -2114,6 +2175,8 @@ impl App {
             }
             // Placed as it would be without the tabs, so the top edge is in one place either way.
             ui::set_tabs_shown(false);
+            ui::set_widgets_shown(false);
+            self.widgets.focus = None;
             let (x, y) = self.position_window();
             self.status = None;
             self.view.stack.clear();
@@ -2157,7 +2220,14 @@ impl App {
                 SWP_SHOWWINDOW | SWP_NOREDRAW,
             );
             self.visible = true;
+            self.opening += 1;
+            self.ext_before_view = self.ext_requests;
             self.sync_plate();
+            // The cards ask for what they show now that the launcher is open, and not before.
+            self.sync_widgets();
+            // And a clock that's running counts: the list was made before the window was open,
+            // when nothing was there to count for.
+            self.tick_clock();
             times.t2 = qpc();
             if !SetForegroundWindow(self.main).as_bool() {
                 launch::force_foreground(self.main);
@@ -2223,6 +2293,7 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_CARET);
         }
+        self.widgets.put_away();
         self.motion.settle();
         crate::motion::stop();
         unsafe {
@@ -2637,6 +2708,8 @@ impl App {
                             self.preview_game(state);
                         }
                     }
+                    // The cards under the search box, showing made-up things. See `preview_widgets`.
+                    Some(cards) if cards == "widgets" || cards.starts_with("widgets:") || cards.starts_with("widgets?") => self.preview_widgets(cards),
                     // The tabs under the search box, with one of them in use, as "tab-apps".
                     Some(tab) if RootTab::from_button(tab).is_some() => {
                         self.settings.launcher.scope_tabs = true;
@@ -2645,7 +2718,8 @@ impl App {
                     }
                     // An extension's list, as "ext:github/issues". One that comes with Orbit reads
                     // saved answers from the data folder instead of asking online.
-                    // "?filter=review" after it chooses a filter first.
+                    // "?filter=review" after it chooses a filter first, and "?scroll=120" after
+                    // AI's scrolls its thread that many pixels down.
                     Some(list) if list.starts_with("ext:") => {
                         let (list, options) = list.split_once('?').unwrap_or((list, ""));
                         if let Some((ext, command)) = list["ext:".len()..].split_once('/') {
@@ -2654,6 +2728,9 @@ impl App {
                                 self.ext_filter.insert(format!("{ext}/{command}"), id.to_string());
                             }
                             self.open_extension_command(&ext, &command);
+                            if let Some(at) = options.split('&').find_map(|option| option.strip_prefix("scroll=")).and_then(|at| at.parse().ok()) {
+                                self.ai.scroll = Some(at);
+                            }
                         }
                     }
                     _ => {}
@@ -3094,7 +3171,13 @@ impl App {
         // Whatever a key changes is there at once: no glide, no fade, no rising menu.
         self.keyed |= !is_modifier(vk);
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-        self.on_key_as(vk, ctrl, t_key)
+        // Space on a card under the search box acts on the card, and types nothing.
+        let space_on_card = vk == 0x20 && !ctrl && self.widget_focus().is_some();
+        let handled = self.on_key_as(vk, ctrl, t_key);
+        if !is_modifier(vk) {
+            SPACE_TAKEN.store(space_on_card && handled, Ordering::Relaxed);
+        }
+        handled
     }
 
     /// A key pressed, with Ctrl held or not, or a button in the footer clicked, which does just
@@ -3157,8 +3240,13 @@ impl App {
                 _ => {}
             }
         }
-        // The keys an action menu shows next to its entries work without opening it.
-        if ctrl {
+        // The cards under the search box, while the keys are on them or on their way there.
+        if let Some(handled) = self.on_widget_key(vk, ctrl) {
+            return handled;
+        }
+        // The keys an action menu shows next to its entries work without opening it. Not for the
+        // list's chosen row while the keys are on a card, where that row isn't shown as chosen.
+        if ctrl && self.widget_focus().is_none() {
             let shift = unsafe { GetKeyState(0x10) } < 0;
             if let Some(label) = shortcut_label(vk, shift) {
                 if self.run_shortcut(&label) {
@@ -3166,6 +3254,17 @@ impl App {
                     return true;
                 }
             }
+        }
+        // Tab in the empty home search goes to AI, and in its thread the arrows move through it.
+        if vk == VK_TAB.0 && !ctrl && unsafe { GetKeyState(0x10) } >= 0 && self.tab_asks_ai() {
+            // Held down, Tab is still one Tab: it doesn't go in and come straight back out.
+            if !KEY_HELD.load(Ordering::Relaxed) {
+                self.tab_to_ai();
+            }
+            return true;
+        }
+        if let Some(handled) = self.on_ai_key(vk, ctrl) {
+            return handled;
         }
         // The rest of a name, offered faintly after what's typed, is taken with Tab or the right
         // arrow. With nothing offered, Tab opens the actions as it always has.
@@ -3796,6 +3895,10 @@ impl App {
     }
 
     fn run_vim_command(&mut self, command: VimCommand, t_key: i64) {
+        // Vim's keys are the list's, so they take the keys back from a card under the search box.
+        if self.menu.is_none() {
+            self.widgets.focus = None;
+        }
         let units: Vec<u16> = self.read_query().encode_utf16().collect();
         let caret = self.caret().min(units.len());
         let last = self.view.rows.len().saturating_sub(1);
@@ -4504,7 +4607,7 @@ impl App {
         self.pointer_at = at;
         // Pointing only lights a row. The selection stays where the keys put it until a click.
         self.start_pointing();
-        if self.row_under(x, y) != self.hovered_row {
+        if self.row_under(x, y) != self.hovered_row || self.widget_under(x, y) != self.widgets.pointed {
             self.redraw();
         }
     }
@@ -4577,6 +4680,8 @@ impl App {
             Some(grid) => ui::grid_row_at(grid, self.view.scroll, x, y, width, self.dpi),
             // The clipboard's preview is beside its list, not part of a row.
             None if ui::is_split(&self.view.scope, &self.view.rows) && x >= ui::split_x(self.dpi) => None,
+            // The AI thread is read, not chosen from.
+            None if ui::is_thread(&self.view.scope, &self.view.rows) => None,
             // As it's drawn, which for a moment after the wheel turns isn't yet where it's scrolled to.
             None => ui::row_drawn_at(y, self.dpi, &self.view.rows, self.view.scroll, self.view.visible_rows, self.motion.scroll.shift()),
         }
@@ -4621,8 +4726,16 @@ impl App {
                 return;
             }
         }
+        if let Some(pointed) = self.widget_under(x, y) {
+            self.on_widget_click(pointed, right);
+            return;
+        }
         if let Some(index) = self.row_under(x, y) {
             let scroll = self.view.scroll;
+            // A row of the list takes the keys back from a card.
+            if self.menu.is_none() {
+                self.widgets.focus = None;
+            }
             self.view.select(index);
             if self.view.grid.is_some() {
                 self.view.scroll = scroll;
@@ -4799,12 +4912,15 @@ impl App {
         let t4 = qpc();
         // The tabs are under the search box on the home search and nowhere else, and the list
         // there is a row shorter for them. Known before any row is chosen, so the choice is in sight.
+        let query = self.read_query();
+        self.view.last_query = Some(query.clone());
         ui::set_tabs_shown(self.tabs_shown());
+        // The cards are there too, while nothing is typed, and take two rows' room.
+        ui::set_widgets_shown(self.widgets_shown());
+        self.sync_widgets();
         if self.menu.is_none() {
             self.view.visible_rows = self.list_rows();
         }
-        let query = self.read_query();
-        self.view.last_query = Some(query.clone());
         let scope = self.view.scope.clone();
         if !matches!(scope, Scope::LinkArgs { .. } | Scope::Actions { .. }) {
             self.link_args = None;
@@ -5359,6 +5475,7 @@ impl App {
                 }
             }
             Resp::NoteRestored => self.report("Note restored"),
+            Resp::WidgetNotes(notes) => self.on_widget_notes(notes),
             Resp::Snippet { snippet, purpose } => self.on_snippet(snippet, purpose),
             Resp::SnippetSaved { id, conflict, editor } => {
                 if editor.0 == self.main.0 as isize {
@@ -5782,7 +5899,10 @@ impl App {
             height = height.max(ui::form_height(form, self.dpi));
         }
         let (shown, gaps) = ui::popover_fit(&rows, height, self.dpi, side);
+        // A menu covers the same view: an answer that arrives while it's open still belongs.
+        let before = self.ext_before_view;
         self.push_view();
+        self.ext_before_view = before;
         let behind = Behind {
             scope: self.view.scope.clone(),
             query: self.read_query(),
@@ -5808,7 +5928,6 @@ impl App {
     fn leave_menu(&mut self) {
         let Some(menu) = self.menu.take() else { return };
         self.view.stack.pop();
-        self.view.visible_rows = self.list_rows();
         let behind = menu.behind;
         self.view.scope = behind.scope;
         self.view.rows = behind.rows;
@@ -5817,6 +5936,8 @@ impl App {
         self.view.selected = behind.selected;
         self.view.grid = behind.grid;
         self.view.last_query = Some(behind.query.clone());
+        // Once it's known what's showing again, which decides how much of the height is the list's.
+        self.view.visible_rows = self.list_rows();
         self.set_query_text(&behind.query);
         self.sync_vim_to_scope();
         self.set_placeholder();
@@ -5845,6 +5966,7 @@ impl App {
 
     fn push_view(&mut self) {
         self.seq += 1; // results still on their way belong to the view being left
+        self.ext_before_view = self.ext_requests;
         self.web_row_waiting = None;
         let saved = SavedView {
             scope: self.view.scope.clone(),
@@ -5856,6 +5978,9 @@ impl App {
 
     /// Esc: anything typed goes first, and only then does it go back or close.
     fn escape(&mut self) {
+        if self.escape_ai() {
+            return;
+        }
         // Waiting for a password or code to arrive, Esc means stop that, whatever's typed.
         if self.waiting_value.is_none() && self.menu.is_some() && self.read_query().is_empty() {
             self.close_menu();
@@ -5883,6 +6008,7 @@ impl App {
         self.lost_focus_while_held = false;
         match self.view.stack.pop() {
             Some(saved) => {
+                self.ext_before_view = self.ext_requests;
                 // What a menu covered goes straight back, while anything newer is on its way.
                 let scroll = self.menu.take().map(|menu| {
                     self.view.visible_rows = self.list_rows();
@@ -6170,6 +6296,7 @@ impl App {
                 self.leave_menu();
                 self.run_builtin(command);
             }
+            Op::Widget(act) => self.widget_act(act),
             Op::EmojiPaste(at) => {
                 let Some(glyph) = self.emoji_table.get(at as usize).map(|entry| entry.glyph) else { return };
                 self.settings.emoji.note_used(glyph);
@@ -6831,6 +6958,8 @@ impl App {
             Scope::Stopwatch => self.stopwatch.running().then(|| 1000 - self.stopwatch.elapsed().subsec_millis()),
             // Each second, for the counter, the chart and the end of a timed test.
             Scope::TypingTest => self.typing.running().then(|| 1000 - ((self.typing.elapsed(typing_now()) * 1000.0) as u64 % 1000) as u32),
+            // The Timer card under the search box counts too.
+            Scope::Root => self.widget_clock_wait(),
             _ => None,
         };
         if let Some(wait) = wait {
@@ -6891,6 +7020,16 @@ impl App {
             Builtin::SearchQuicklinks => self.enter_scope(Scope::Links, t0),
             Builtin::SearchFiles => self.enter_scope(Scope::Files, t0),
             Builtin::ManageExtensions => self.execute_ext(Op::OpenExtensionsSettings),
+            Builtin::ManageWidgets => self.manage_widgets(t0),
+            Builtin::SpotlightPlayPause => self.spotlight_control(crate::spotlight::Control::PlayPause),
+            Builtin::SpotlightNext => self.spotlight_control(crate::spotlight::Control::Next),
+            Builtin::SpotlightPrevious => self.spotlight_control(crate::spotlight::Control::Previous),
+            Builtin::SpotlightLike => self.spotlight_control(crate::spotlight::Control::Like),
+            Builtin::SpotlightShuffle => self.spotlight_control(crate::spotlight::Control::Shuffle),
+            Builtin::SpotlightRepeat => self.spotlight_control(crate::spotlight::Control::Repeat),
+            Builtin::SpotlightVolumeUp => self.spotlight_control(crate::spotlight::Control::Volume(10)),
+            Builtin::SpotlightVolumeDown => self.spotlight_control(crate::spotlight::Control::Volume(-10)),
+            Builtin::ToggleWidgets => self.toggle_widgets(t0),
             Builtin::ImportData => self.open_import(),
             Builtin::EmojiPicker => self.enter_scope(Scope::Emoji, t0),
             Builtin::Weather => {
@@ -7517,6 +7656,24 @@ impl App {
     }
 
     /// Shows a message in the launcher footer, or as a notification when the launcher is closed.
+    /// One of Spotlight's controls, run from the search or a hotkey. The launcher stays as it is
+    /// and says what happened, as the other toggles do. From a hotkey, with the launcher away,
+    /// only what went wrong is said.
+    fn spotlight_control(&mut self, control: crate::spotlight::Control) {
+        // Enter held down on one of them is one press: it doesn't skip a song for as long as
+        // it's held. Volume is the one that's meant to go on, a step for each one Spotlight has
+        // done, not one for every repeat of the key.
+        if KEY_HELD.load(Ordering::Relaxed) && (!matches!(control, crate::spotlight::Control::Volume(_)) || crate::spotlight::in_flight()) {
+            return;
+        }
+        if self.visible && !KEY_HELD.load(Ordering::Relaxed) {
+            // Said at once, since Spotlight takes a moment, and replaced by what it did. Not for
+            // each step of a held Volume key, where it would flicker with the volume.
+            self.report(crate::spotlight::TELLING);
+        }
+        crate::spotlight::control(control, if self.visible { self.opening } else { 0 }, self.send, WM_ORBIT_REPORT);
+    }
+
     pub fn report(&mut self, message: &str) {
         if self.visible {
             self.status = Some(message.to_string());
