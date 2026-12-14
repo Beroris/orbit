@@ -72,6 +72,8 @@ pub enum Req {
     LoadUsage,
     RecordUsage(String),
     NoteOpen { id: i64 },
+    /// The latest notes, for the Notes card under the search box.
+    WidgetNotes { limit: usize },
     /// Autosave. `token` identifies the editor window, so its first save creates the note and
     /// later ones update it.
     NoteSave { token: u64, id: Option<i64>, body: String, editor: SendHwnd },
@@ -92,6 +94,8 @@ pub enum Req {
     ClipGet { id: i64, purpose: Purpose },
     ClipSetPinned { id: i64, pinned: bool },
     ClipDelete { id: i64 },
+    /// Forgets every copy of this text, such as an API key Orbit was handed.
+    ClipForgetText { text: String },
     ClipClear,
     SetClipPolicy(RetentionPolicy),
     SetClipPersist(bool),
@@ -120,6 +124,7 @@ pub enum Resp {
     NoteSaved { token: u64, id: i64, editor: SendHwnd },
     NoteText { text: String },
     NoteRestored,
+    WidgetNotes(Vec<NoteSummary>),
     Snippet { snippet: Snippet, purpose: Purpose },
     SnippetSaved { id: i64, conflict: Option<String>, editor: SendHwnd },
     Triggers(Vec<(String, i64)>),
@@ -272,6 +277,11 @@ fn run(
             Req::RecordUsage(key) => {
                 let _ = store.record_usage(&key);
             }
+            Req::WidgetNotes { limit } => {
+                if let Ok(notes) = store.recent_notes(limit) {
+                    reply(Resp::WidgetNotes(notes));
+                }
+            }
             Req::NoteOpen { id } => match store.note_body(id) {
                 Ok(Some(body)) => reply(Resp::NoteBody { id, body }),
                 Ok(None) => reply(Resp::Failed("That note no longer exists".into())),
@@ -398,6 +408,10 @@ fn run(
                 if let Ok(Some(path)) = store.delete_clip(id) {
                     remove_blobs(&dir, &[path]);
                 }
+                reply(Resp::Changed);
+            }
+            Req::ClipForgetText { text } => {
+                let _ = store.delete_clips_with_text(&text);
                 reply(Resp::Changed);
             }
             Req::ClipClear => {

@@ -111,8 +111,20 @@ pub const GLYPH_NEW_WINDOW: char = '\u{E78B}';
 pub const GLYPH_OPEN_WITH: char = '\u{E7AC}';
 pub const GLYPH_TEXT: char = '\u{E8D2}';
 pub const GLYPH_PAUSE: char = '\u{E769}';
+/// The cards under the search box, and what they and their menus show.
+pub const GLYPH_WIDGETS: char = '\u{F0E2}';
+pub const GLYPH_NEXT: char = '\u{E893}';
+pub const GLYPH_PREVIOUS: char = '\u{E892}';
+pub const GLYPH_FORWARD: char = '\u{E72A}';
+pub const GLYPH_LESS: char = '\u{E738}';
 pub const GLYPH_ARROW_UP: char = '\u{E74A}';
 pub const GLYPH_ARROW_DOWN: char = '\u{E74B}';
+/// Speech bubbles, for AI.
+pub const GLYPH_CHAT: char = '\u{E8F2}';
+/// A note of music, for Spotlight.
+pub const GLYPH_MUSIC: char = '\u{E8D6}';
+/// A heart, for liking a song.
+pub const GLYPH_HEART: char = '\u{EB51}';
 
 /// The symbol of an extension that comes with Orbit.
 pub fn extension_glyph(ext: orbit_core::builtin_ext::BuiltinExt) -> char {
@@ -125,6 +137,8 @@ pub fn extension_glyph(ext: orbit_core::builtin_ext::BuiltinExt) -> char {
         BuiltinExt::SpeedTest => GLYPH_SPEED,
         BuiltinExt::TypingTest => GLYPH_TYPING,
         BuiltinExt::GitHub => GLYPH_GITHUB,
+        BuiltinExt::Ai => GLYPH_CHAT,
+        BuiltinExt::Spotlight => GLYPH_MUSIC,
     }
 }
 
@@ -267,7 +281,7 @@ pub enum RowSource {
     File { path: String, is_folder: bool },
     /// An item in an extension's list, with everything it offers to do, and the meters, tags and
     /// number it shows.
-    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag>, number: String },
+    Extension { ext: String, command: String, item: String, actions: Vec<ItemAction>, meters: Vec<orbit_core::extension::Meter>, tags: Vec<orbit_core::extension::Tag>, number: String, detail: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,6 +408,8 @@ pub enum Op {
     ClipPin(i64, bool),
     ClipDelete(i64),
     EnableClipboard,
+    /// The answer to the offer to add Spotlight's commands: add them, or don't ask again.
+    SpotlightOffer(bool),
     SaveAlias { key: String },
     /// Fill in a quicklink's blanks, starting from what was typed after its alias.
     LinkArgs { id: String, values: Vec<String> },
@@ -420,6 +436,8 @@ pub enum Op {
     PasteSecret { tool: Tool, id: String, field: Field },
     /// A command from a menu, as if it had been searched for and run.
     RunBuiltin(Builtin),
+    /// Something a card under the search box does, or that's done to it.
+    Widget(crate::widgets::Act),
     EmojiPaste(u16),
     EmojiCopy(u16),
     EmojiPin(u16, bool),
@@ -552,13 +570,44 @@ pub fn primary_label(op: &Op) -> &'static str {
         Op::EverythingRetry => "Try again",
         Op::OpenExtensionsSettings => "Open Settings",
         Op::OpenFilterMenu => "Filter",
+        Op::SpotlightOffer(true) => "Add",
+        Op::SpotlightOffer(false) => "Dismiss",
         Op::ExtFilter(_) => "Show",
+        Op::Widget(act) => {
+            use crate::media::Command;
+            use crate::widgets::Act;
+            match act {
+                Act::Open(_) => "Open",
+                Act::Add(_) => "Add",
+                Act::Remove(_) => "Remove",
+                Act::Move(..) => "Move",
+                Act::Resize(..) => "Resize",
+                Act::Media(Command::Toggle) => "Play or pause",
+                Act::Media(Command::Next) => "Next",
+                Act::Media(Command::Previous) => "Previous",
+                Act::FindMusic => "Open",
+            }
+        }
         Op::ExtAction { action, .. } => match action.kind {
             ActionKind::Open(_) => "Open",
             ActionKind::Reveal(_) => "Show in folder",
             ActionKind::Copy(_) => "Copy",
             ActionKind::Paste(_) => "Paste",
-            ActionKind::Callback(_) => "Run",
+            // A few common words say what it does better than "Run".
+            ActionKind::Callback(_) => match action.title.as_str() {
+                "Play" => "Play",
+                "Pause" => "Pause",
+                "Ask" => "Ask",
+                "Ask Again" => "Ask again",
+                "Stop" => "Stop",
+                "Use This Model" => "Use",
+                "Use Copied Key" => "Use key",
+                "Use Ollama" => "Use",
+                "New Chat" => "Start",
+                "Forget Key" => "Forget",
+                "Change Model" => "Choose",
+                _ => "Run",
+            },
             ActionKind::SetQuery(_) => "Search",
         },
         _ => "Run",
@@ -642,6 +691,8 @@ fn named_glyph(name: &str) -> Option<char> {
         "clock" => GLYPH_CLOCK,
         "download" => GLYPH_UPDATE,
         "play" => GLYPH_PLAY,
+        // Not one an extension can name: Orbit's own, for stopping an answer.
+        "pause" => GLYPH_PAUSE,
         "add" => GLYPH_ADD,
         "eye-off" => GLYPH_HIDE,
         "settings" => GLYPH_SETTINGS,
@@ -1116,7 +1167,7 @@ mod tests {
         let item = orbit_core::github::items("pulls", json, 1_794_268_800).unwrap().remove(0);
         let first = item.actions[0].clone();
         let pull = Row {
-            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new(), number: String::new() },
+            source: RowSource::Extension { ext: "github".into(), command: "pulls".into(), item: item.id.clone(), actions: item.actions, meters: Vec::new(), tags: Vec::new(), number: String::new(), detail: String::new() },
             primary: Some(Op::ExtAction { ext: "github".into(), command: "pulls".into(), item: item.id, action: first }),
             ..Row::info("Change", "", GLYPH_GITHUB)
         };

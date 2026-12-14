@@ -1,6 +1,7 @@
 //! Orbit for Windows. One resident process, native Win32, no web runtime.
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod app;
 mod app_picker;
 mod catalog;
@@ -16,6 +17,7 @@ mod frost;
 mod forms;
 mod game;
 mod gfx;
+mod http;
 mod grid;
 mod hook;
 mod icons;
@@ -45,12 +47,15 @@ mod util;
 mod view;
 mod watch;
 mod speedtest;
+mod spotlight;
 mod clock;
 mod colour_pick;
 mod symbols;
 mod toggles;
 mod window_layout;
 mod weather;
+mod media;
+mod widgets;
 mod worker;
 
 use app::{Options, WM_ORBIT_TOGGLE};

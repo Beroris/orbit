@@ -293,6 +293,7 @@ struct Controls {
     mac_apps: HWND,
     favorites_only: HWND,
     scope_tabs: HWND,
+    show_widgets: HWND,
     glass: HWND,
     fit_results: HWND,
     animate: HWND,
@@ -358,6 +359,10 @@ struct ExtControls {
 
 /// GitHub's tool is being installed from Settings.
 const ID_GITHUB: i32 = 153;
+/// Forgets AI's key and provider.
+const ID_AI_FORGET: i32 = 154;
+/// Opens Spotlight, to turn on its Remote control.
+const ID_SPOTLIGHT_OPEN: i32 = 155;
 /// GitHub's tool was installed, or its sign-in window closed. A message to say may come with it.
 const WM_SETTINGS_GITHUB: u32 = WM_APP + 52;
 /// The page someone chose is laid out and can be drawn.
@@ -1020,6 +1025,10 @@ fn extension_rows(items: &[SearchItem], entries: &[ExtEntry], settings: &Setting
     let query = query.trim().to_lowercase();
     let mut rows = vec![SearchRow::Header(COLUMN_TITLES)];
     for (e, entry) in entries.iter().enumerate() {
+        // Spotlight's row is only for a PC that has Spotlight, or where it's already on.
+        if entry.builtin == Some(BuiltinExt::Spotlight) && !settings.extensions.spotlight && !crate::spotlight::installed() {
+            continue;
+        }
         let commands = ext_commands(items, e);
         let named = query.is_empty() || entry.name.to_lowercase().contains(&query) || entry.about.to_lowercase().contains(&query);
         let matching: Vec<usize> = commands.iter().copied().filter(|&at| named || command_matches(settings, &items[at], &query)).collect();
@@ -1287,14 +1296,16 @@ fn turn_on_for_command(s: &mut State, t: usize, at: usize) {
     say_table_note(s, t, &text, false);
 }
 
-/// The parts of a row that do something, left to right. A command under an extension has no
-/// switch, since the extension's own turns it on and off, and the extension's row opens and
-/// closes with its chevron, or a click anywhere along it.
+/// The parts of a row that do something, left to right. Under an extension with several commands,
+/// each has a switch of its own while the extension is on, so the ones nobody wants can be taken
+/// out of the search. A lone command has none, since the extension's own switch is that. The
+/// extension's row opens and closes with its chevron, or a click anywhere along it.
 fn row_cells(s: &State, t: usize, at: usize) -> &'static [SearchCell] {
     const ALL: &[SearchCell] = &[SearchCell::Alias, SearchCell::Hotkey, SearchCell::Switch];
     const EXTENSION: &[SearchCell] = &[SearchCell::Expand, SearchCell::Switch];
     match s.tables[t].rows.get(at) {
         Some(SearchRow::Item(_)) if t == TABLE_SEARCH => ALL,
+        Some(SearchRow::Item(_)) if row_extension(s, t, at).is_some_and(|e| s.ext_entries.get(e).is_some_and(|entry| ext_is_on(&s.base, entry)) && ext_commands(&s.search_items, e).len() > 1) => ALL,
         Some(SearchRow::Item(_)) if row_item(s, t, at).is_some() => &ALL[..2],
         Some(SearchRow::Extension(e)) if ext_commands(&s.search_items, *e).is_empty() => &EXTENSION[1..],
         Some(SearchRow::Extension(_)) => EXTENSION,
@@ -1494,6 +1505,10 @@ fn search_row_text(s: &State, t: usize, at: usize) -> String {
             let entry = &s.search_items[item];
             format!("{}, {}", entry.name, if s.base.hidden.contains(&entry.key) { "off" } else { "on" })
         }
+        SearchRow::Item(item) if row_cells(s, t, at).contains(&SearchCell::Switch) => {
+            let entry = &s.search_items[item];
+            format!("{}, {}", entry.name, if s.base.hidden.contains(&entry.key) { "off" } else { "on" })
+        }
         SearchRow::Item(item) => s.search_items[item].name.clone(),
         SearchRow::Extension(e) => {
             let entry = &s.ext_entries[e];
@@ -1570,9 +1585,10 @@ fn retext_table_row(s: &State, t: usize, at: usize) {
     redraw_table_row(s, t, at);
 }
 
-/// Turns a Search row's item on or off. The launcher keeps the list and says when it changes.
-fn toggle_search_row(s: &mut State, at: usize) {
-    let Some(SearchRow::Item(item)) = s.tables[TABLE_SEARCH].rows.get(at).copied() else { return };
+/// Turns a row's command on or off, on the Search page or under its extension. The launcher
+/// keeps the list and says when it changes.
+fn toggle_search_row(s: &mut State, t: usize, at: usize) {
+    let Some(item) = row_command(s, t, at) else { return };
     let key = s.search_items[item].key.clone();
     let hide = !s.base.hidden.contains(&key);
     if hide {
@@ -1586,7 +1602,9 @@ fn toggle_search_row(s: &mut State, at: usize) {
     unsafe {
         let _ = EnableWindow(s.controls.hidden_button, !s.base.hidden.is_empty());
     }
-    retext_table_row(s, TABLE_SEARCH, at);
+    retext_table_row(s, t, at);
+    // The other page lists it too.
+    redraw_tables(s);
 }
 
 /// The tool an extension can't be turned on without, while it isn't installed.
@@ -1633,7 +1651,7 @@ fn act_on_cell(s: &mut State, t: usize, at: usize, cell: SearchCell) {
         (SearchCell::Alias, _) => start_alias_edit(s, t, at),
         (SearchCell::Hotkey, _) => start_search_record(s, t, at),
         (SearchCell::Switch, SearchRow::Extension(e)) => switch_extension(s, e),
-        (SearchCell::Switch, _) => toggle_search_row(s, at),
+        (SearchCell::Switch, _) => toggle_search_row(s, t, at),
     }
     redraw_table_row(s, t, at);
 }
@@ -1850,7 +1868,8 @@ fn draw_table_item(s: &mut State, t: usize, item: &DRAWITEMSTRUCT) {
                 SearchRow::Item(index) if t == TABLE_SEARCH => !s.base.hidden.contains(&s.search_items[index].key),
                 SearchRow::Extension(e) => ext_is_on(&s.base, &s.ext_entries[e]),
                 // A command under an extension that's off is quieter, and can still be changed.
-                SearchRow::Item(_) => active,
+                // So is one that's been turned off itself.
+                SearchRow::Item(index) => active && !s.base.hidden.contains(&s.search_items[index].key),
                 _ => true,
             };
             let ink = if on { theme.text } else { theme.secondary };
@@ -5195,8 +5214,21 @@ fn save_and_close(s: &mut State, hwnd: HWND) {
     }
 }
 
-/// Orbit's answer after settings change: whether they reached the disk, if it was asked to save,
-/// and what's true now.
+/// The launcher changed the cards under its search box, or showed or hid them, so the switch
+/// here follows, and saving something else from here doesn't put the old row back.
+pub fn widgets_changed(row: &[orbit_core::widgets::WidgetSlot], shown: bool) {
+    let Some(hwnd) = CURRENT.with(|c| c.get()) else { return };
+    let Some(s) = state(hwnd) else { return };
+    for settings in [&mut s.base, &mut s.last_saved] {
+        settings.launcher.widgets = row.to_vec();
+        settings.launcher.show_widgets = shown;
+    }
+    forms::set_checked(s.controls.show_widgets, shown);
+    unsafe {
+        let _ = InvalidateRect(Some(s.controls.show_widgets), None, false);
+    }
+}
+
 /// The launcher showed or hid its tabs with Ctrl+T, so the switch here follows, and saving
 /// something else from here doesn't put them back.
 pub fn tabs_changed(on: bool) {
@@ -5778,6 +5810,7 @@ fn collect(state: &State) -> (Settings, Option<String>) {
     s.launcher.preserve_query = is_checked(c.preserve);
     s.launcher.favorites_only = is_checked(c.favorites_only);
     s.launcher.scope_tabs = is_checked(c.scope_tabs);
+    s.launcher.show_widgets = is_checked(c.show_widgets);
     s.mac_feel.enabled = is_checked(c.mac_on);
     s.mac_feel.text_keys = is_checked(c.mac_text);
     s.mac_feel.app_keys = is_checked(c.mac_apps);
@@ -5907,7 +5940,7 @@ const PAGE_WORDS: [&str; 10] = [
     "copy paste history",
     "text expansion",
     "quicklinks bookmarks websites programs",
-    "plugins integrations files everything 1password ente passwords two-factor 2fa otp weather forecast speed test typing test monkeytype wpm github pull requests issues",
+    "plugins integrations files everything 1password ente passwords two-factor 2fa otp weather forecast speed test typing test monkeytype wpm github pull requests issues ai claude chatgpt openai openrouter ollama api key spotlight music spotify",
     "backup export import folder reset",
 ];
 
@@ -5933,6 +5966,8 @@ const FIND_WORDS: &[(&str, &str)] = &[
     ("Speed Test", "internet bandwidth ookla"),
     ("Typing Test", "monkeytype wpm words per minute keyboard practice"),
     ("GitHub", "issues pull requests notifications stars gh"),
+    ("AI", "claude chatgpt openai openrouter ollama api key chat"),
+    ("Spotlight", "music spotify play pause skip remote control"),
     ("Everything", "files file search find voidtools"),
     ("Export", "backup"),
     ("Delete all data", "reset wipe erase"),
@@ -7259,6 +7294,18 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     ID_EVERYTHING => everything_pressed(s, hwnd),
                     ID_UPDATE => update_pressed(s),
                     ID_GITHUB => github_pressed(s, hwnd),
+                    ID_AI_FORGET => {
+                        if confirm_in_place(s, HWND(lparam.0 as *mut _), "Forget key") {
+                            crate::ai::forget();
+                            let _ = EnableWindow(HWND(lparam.0 as *mut _), false);
+                            show_status(s, "AI's key is gone from this PC.", MESSAGE_MS);
+                        }
+                    }
+                    ID_SPOTLIGHT_OPEN => {
+                        if let Some(exe) = std::env::var_os("LOCALAPPDATA").map(|local| std::path::PathBuf::from(local).join("Programs").join("Spotlight").join("Spotlight.exe")).filter(|exe| exe.is_file()) {
+                            crate::launch::spawn(crate::launch::LaunchRequest::open(&exe.to_string_lossy()), s.context.main, crate::app::WM_ORBIT_LAUNCH_FAILED);
+                        }
+                    }
                     x if (ID_EXT_REMOVE..ID_EXT_REMOVE + 200).contains(&x) => {
                         if confirm_in_place(s, HWND(lparam.0 as *mut _), LABEL_REMOVE) {
                             let folder = s.controls.ext.removes.iter().find(|(at, _)| *at == x).map(|(_, folder)| folder.clone());
@@ -7919,6 +7966,9 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         let scope_tabs = b.switch("Tabs under the search box", settings.launcher.scope_tabs, 0);
         b.note("All, Apps, Commands, Links and Notes, to search one kind of thing. Ctrl+T in the launcher shows and hides them, and Ctrl+Tab moves along them.");
         b.line();
+        let show_widgets = b.switch("Widgets under the search box", settings.launcher.show_widgets, 0);
+        b.note("Small cards for the weather, what\u{2019}s playing, the timer and your notes, on the home search while nothing is typed. \u{201C}Manage Widgets\u{201D} in the launcher chooses them.");
+        b.line();
         let copy_formatted = b.switch("Copy answers with formatting", settings.launcher.copy_formatted, 0);
         b.note("Enter copies \u{201C}\u{00A3}1,234.50\u{201D} or \u{201C}3.66 m\u{201D} instead of the bare number. Ctrl+Shift+Enter copies the other one.");
         b.line();
@@ -8203,6 +8253,29 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         let _ = EnableWindow(github_button, can_press);
         b.end_card();
 
+        b.begin_card();
+        card_title(&mut b, BuiltinExt::Ai);
+        b.note("Type ai and a space in the launcher, then a question. It goes from this PC straight to the provider you chose, with your own key, and is billed to your account there. Orbit keeps the key encrypted for your Windows account, never in settings.json, and keeps a chat only until it quits.");
+        b.line();
+        let (_, ai_button) = b.titled_action("Your key", &crate::ai::status(), "Forget key", ID_AI_FORGET, ButtonKind::Danger);
+        let _ = EnableWindow(ai_button, crate::ai::is_set_up());
+        b.end_card();
+
+        if crate::spotlight::installed() || settings.extensions.spotlight {
+        b.begin_card();
+        card_title(&mut b, BuiltinExt::Spotlight);
+        b.note("Type sp and a space to play something. Pause or Play, Next Song and the other controls are commands of their own in the search: turn off the ones you don't want below, or give one a hotkey. Orbit asks Spotlight on this PC, through the Remote control in Spotlight's Settings, and nothing leaves this PC.");
+        b.line();
+        let (spotlight_text, spotlight_on) = match (crate::spotlight::installed(), crate::spotlight::remote_state()) {
+            (false, _) => ("Spotlight isn't installed on this PC.", false),
+            (true, crate::spotlight::Remote::On(_)) => ("Remote control is on, so Orbit can reach it.", true),
+            (true, _) => ("Turn on Remote control in Spotlight's Settings so Orbit can reach it.", true),
+        };
+        let (_, spotlight_button) = b.titled_action("Spotlight", spotlight_text, "Open Spotlight", ID_SPOTLIGHT_OPEN, ButtonKind::Normal);
+        let _ = EnableWindow(spotlight_button, spotlight_on);
+        b.end_card();
+        }
+
         b.heading("From folders");
         b.begin_card();
         b.note("An extension is a folder with an orbit-extension.json and a program Orbit talks to. It runs with your permissions, like any program you start, so add only ones you trust. Each one stays off until you turn it on.");
@@ -8292,6 +8365,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             mac_apps,
             favorites_only,
             scope_tabs,
+            show_widgets,
             glass,
             fit_results,
             animate,
@@ -8608,6 +8682,13 @@ pub fn preview_state(what: &str) {
             unsafe {
                 let _ = InvalidateRect(Some(s.tables[TABLE_EXTENSIONS].list), None, false);
             }
+        }
+        // Spotlight on and open, to see its commands, each with a switch of its own.
+        "extensions-spotlight" => {
+            s.base.extensions.spotlight = true;
+            s.ext_open.insert(BuiltinExt::Spotlight.id().to_string());
+            show_page(s, PAGE_EXTENSIONS);
+            refresh_table(s, TABLE_EXTENSIONS);
         }
         // Accordions: GitHub on and open, Weather off but open to see what it has, and the pointer
         // on the closed Speed Test's row. `-sliding` stops GitHub part way out.
@@ -9011,7 +9092,14 @@ pub fn preview_selfcheck() -> Vec<String> {
             let in_search = row_named(s, TABLE_SEARCH, "My Issues").is_some();
             check("and the Search page lists them too", in_search, String::new());
             let issues = row_named(s, TABLE_EXTENSIONS, "My Issues");
-            check("a command under it has an alias and a hotkey, but no switch", issues.is_some_and(|at| row_cells(s, TABLE_EXTENSIONS, at) == [SearchCell::Alias, SearchCell::Hotkey]), String::new());
+            check("a command under it has an alias, a hotkey and a switch of its own", issues.is_some_and(|at| row_cells(s, TABLE_EXTENSIONS, at) == [SearchCell::Alias, SearchCell::Hotkey, SearchCell::Switch]), String::new());
+            if let Some(at) = issues {
+                let key = row_item(s, TABLE_EXTENSIONS, at).map(|item| s.search_items[item].key.clone()).unwrap_or_default();
+                act_on_cell(s, TABLE_EXTENSIONS, at, SearchCell::Switch);
+                check("its switch takes it out of the search, and leaves the extension on", s.base.hidden.contains(&key) && s.base.extensions.github && search_row_text(s, TABLE_EXTENSIONS, at).contains(", off"), search_row_text(s, TABLE_EXTENSIONS, at));
+                act_on_cell(s, TABLE_EXTENSIONS, at, SearchCell::Switch);
+                check("and again puts it back", !s.base.hidden.contains(&key), String::new());
+            }
             if let Some(at) = issues {
                 let edit = s.tables[TABLE_EXTENSIONS].alias_edit;
                 start_alias_edit(s, TABLE_EXTENSIONS, at);

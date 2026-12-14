@@ -79,6 +79,16 @@ pub enum Builtin {
     Snake,
     OrbitRun,
     StarDrift,
+    ManageWidgets,
+    ToggleWidgets,
+    SpotlightPlayPause,
+    SpotlightNext,
+    SpotlightPrevious,
+    SpotlightLike,
+    SpotlightShuffle,
+    SpotlightRepeat,
+    SpotlightVolumeUp,
+    SpotlightVolumeDown,
 }
 
 impl Builtin {
@@ -110,6 +120,16 @@ impl Builtin {
                 | Builtin::Snake
                 | Builtin::OrbitRun
                 | Builtin::StarDrift
+                | Builtin::ManageWidgets
+                | Builtin::ToggleWidgets
+                | Builtin::SpotlightPlayPause
+                | Builtin::SpotlightNext
+                | Builtin::SpotlightPrevious
+                | Builtin::SpotlightLike
+                | Builtin::SpotlightShuffle
+                | Builtin::SpotlightRepeat
+                | Builtin::SpotlightVolumeUp
+                | Builtin::SpotlightVolumeDown
         )
     }
 
@@ -185,6 +205,16 @@ impl Builtin {
         (Builtin::Snake, "cmd:snake", "Snake", "A small game for a break", "game games play fun break arcade"),
         (Builtin::OrbitRun, "cmd:orbit-run", "Orbit Run", "A maze chase for a break", "game games play fun break arcade maze dots chase"),
         (Builtin::StarDrift, "cmd:star-drift", "Star Drift", "A space shooter for a break", "game games play fun break arcade space shooter shoot ships"),
+        (Builtin::ManageWidgets, "cmd:widgets", "Manage Widgets", "Choose the cards under the search box", "widgets cards add remove weather now playing music timer notes glance"),
+        (Builtin::ToggleWidgets, "cmd:widgets-toggle", "Show or Hide Widgets", "The cards under the search box", "widgets cards hide show glance"),
+        (Builtin::SpotlightPlayPause, "cmd:spotlight-play-pause", "Pause or Play", "Spotlight", "spotlight music spotify song resume stop toggle"),
+        (Builtin::SpotlightNext, "cmd:spotlight-next", "Next Song", "Spotlight", "spotlight music spotify skip forward track"),
+        (Builtin::SpotlightPrevious, "cmd:spotlight-previous", "Previous Song", "Spotlight", "spotlight music spotify back last track rewind"),
+        (Builtin::SpotlightLike, "cmd:spotlight-like", "Like This Song", "Spotlight, or takes the like away", "spotlight music spotify heart favourite save liked songs unlike"),
+        (Builtin::SpotlightShuffle, "cmd:spotlight-shuffle", "Toggle Shuffle", "Spotlight", "spotlight music spotify random mix order"),
+        (Builtin::SpotlightRepeat, "cmd:spotlight-repeat", "Change Repeat", "Spotlight: off, the list, then the song", "spotlight music spotify loop again"),
+        (Builtin::SpotlightVolumeUp, "cmd:spotlight-volume-up", "Volume Up", "Spotlight", "spotlight music spotify louder sound"),
+        (Builtin::SpotlightVolumeDown, "cmd:spotlight-volume-down", "Volume Down", "Spotlight", "spotlight music spotify quieter softer sound"),
     ];
 
     pub fn from_key(key: &str) -> Option<Builtin> {

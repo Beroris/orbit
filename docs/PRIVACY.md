@@ -22,9 +22,12 @@ Related: [SHORTCUT_SEMANTICS.md](SHORTCUT_SEMANTICS.md), [DATA_PORTABILITY.md](D
 | Quicklink website icons | On | No | Each quicklink's website, on the internet or your own network, asked for its icon (see below) | The icons, in `link-icons\` |
 | Currency conversion | On | No | The European Central Bank's public file of daily rates, when you convert (see below) | The bank's file, in `exchange-rates.xml` |
 | Weather | On | No | The place you look up, sent to Open-Meteo, and that place's forecast (see below) | The last place found, in `settings.json`. The forecast in memory for 15 minutes |
+| Widgets under the search box | None until you add one | No | Weather: the same as above, when the launcher opens. Now Playing: the title, artist, app and cover Windows reports for the media that's playing, read on this PC and sent nowhere (see below). Timer and Notes: Orbit's own | Which cards and how wide, in `settings.json`. What's playing and its cover in memory only |
 | Speed test | Runs only when opened, after Ookla's terms are accepted | No | What Ookla's Speedtest CLI prints about the test (see below) | That the terms were accepted, in `settings.json`. The last result in memory only |
 | Typing test | Runs only when opened | No | What you type while it's open, which goes to the test and nowhere else | Your best wpm for each kind of test, and how the test is set up, in `settings.json`. The test itself in memory only |
 | GitHub | Off | No | Your open issues and pull requests and those closed in the last two weeks, notifications and starred repositories, through GitHub's `gh` tool (see below) | Nothing written. Each list in memory for a minute, and the filter chosen for it until Orbit quits |
+| AI | Off | No | Your question and the earlier turns of the chat, to the provider you chose (Anthropic, OpenAI or OpenRouter, or Ollama on this PC), with your own key (see below) | The key, encrypted for your Windows account, in `ai-key.bin`, and the provider and model in `ai.json`. The chat only in memory, until Orbit quits |
+| Spotlight | Off | No | Nothing leaves this PC: requests go to Spotlight's Remote control on `127.0.0.1` (see below) | Nothing |
 | Pick Colour | Runs only when chosen | No | One still picture of every display, while you pick (see below) | Nothing written. The picked colour in memory while it's shown |
 | Toggles, window layouts, End task | Run only when chosen | No | The window in front (layouts), the app you chose (End task) | Nothing. They change the Windows setting, window or app you chose |
 | File search | On, if Everything is installed and running | No | What you type in Everything's search, and in the launcher from three characters on, sent to Everything on this PC (see below) | Nothing written. Opening a file adds one to Everything's own count for it |
@@ -35,7 +38,7 @@ The defaults are checked by the test `defaults_are_conservative` in `crates/orbi
 
 ## Network and telemetry
 
-Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below. Weather, Speed Test and GitHub are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
+Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below, as are AI, which asks the provider you choose with your own key, and Spotlight, which only talks to Spotlight on this PC. Weather, Speed Test, GitHub, AI and Spotlight are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
 
 ### Updates
 
@@ -75,9 +78,13 @@ Other programs Orbit starts do use the network, and only because of something yo
 
 Weather is on by default. Turning it off on the Extensions page takes it out of the launcher, stops all of the below and forgets the kept place. The code is `platforms/windows/src/weather.rs`, with the same WinHTTP code as the icons; reading the answers is in `crates/orbit-core/src/weather.rs`. Forecasts are by [Open-Meteo.com](https://open-meteo.com/), under CC BY 4.0, as the weather view's footer says.
 
-- **When.** Only when you open the weather from the launcher or look up a place in it, on a thread of its own. A forecast for the same place from the last 15 minutes is shown without asking again. Nothing is fetched at start or on a timer.
+- **When.** Only when you open the weather from the launcher or look up a place in it, on a thread of its own. If you put the Weather card under the search box, also when the launcher opens with nothing typed, for the kept place. A forecast for the same place from the last 15 minutes is shown without asking again. Nothing is fetched at start or on a timer.
 - **Who and what it sends.** A new place's name, as you typed it, goes to `geocoding-api.open-meteo.com` to find where it is. Then its latitude and longitude, rounded to two decimal places (about a kilometre), go to `api.open-meteo.com` for the forecast. Nothing else you type goes anywhere, and Orbit never asks Windows where you are. The requests are plain `GET`s with the user agent `Orbit`, no cookies, no Windows sign-in, Windows' proxy settings, a 5-second timeout, and redirects only within the same site. Open-Meteo sees your IP address and the place.
 - **What it keeps.** The last place found (its name, region, latitude and longitude) in `settings.json`, so that "weather" alone shows it next time. The forecast is kept in memory only, for 15 minutes, and its pictures are let go of when the launcher hides.
+
+### Now Playing card
+
+The row of cards under the search box is empty until you add one with "Manage Widgets". With the Now Playing card on it, Orbit asks Windows what's playing (`GlobalSystemMediaTransportControlsSessionManager`, in `platforms/windows/src/media.rs`): the title, artist, the app's id and the cover picture, the same that Windows shows in its own volume and media pop-up. A thread of its own listens for Windows saying it changed, and asks every two seconds in case, only while the launcher is open with the card on it; it stops when the launcher hides. Nothing is written or sent anywhere: the last answer and a small copy of the cover stay in memory so the card isn't blank when the launcher next opens, and are let go of when the card is taken off. Play, pause, next and previous are passed to Windows, which passes them to the app.
 
 ### Speed test
 
@@ -100,6 +107,22 @@ It runs GitHub's own command-line tool, `gh`, with no window, so it's `gh` that 
 - **An old token in the environment.** `gh` prefers a `GITHUB_TOKEN` or `GH_TOKEN` environment variable to its own sign-in, and an old one makes every request fail. When `gh` has a sign-in of its own, Orbit runs it with those two variables removed. Your environment isn't changed.
 - **Installing and signing in.** GitHub's card in Settings can install `gh` with Windows Package Manager (`winget install --id GitHub.cli`), and opens `gh auth login --web` in a console window of its own, asking for the `notifications` scope. You sign in in your browser, on GitHub.
 
+
+### AI
+
+It's off until you turn it on in Settings → Extensions, and asks nothing until you press Enter on a question: opening the chat with Tab or `ai`, and typing in it, send nothing. The code is `platforms/windows/src/ai.rs`, using WinHTTP (`platforms/windows/src/http.rs`).
+
+- **Who.** Only the provider you chose: `api.anthropic.com`, `api.openai.com`, `openrouter.ai`, or Ollama at `127.0.0.1:11434` on this PC. Orbit has no server of its own in between, and the provider bills your account.
+- **What it sends.** Your question, up to the last 12 questions and answers of this chat so a follow-up makes sense, a short instruction to answer briefly as plain text, the model's name and your key. A question that failed or that you stopped isn't sent again as part of a later one. The answer comes back in pieces over the same connection, and **Stop** closes it. **Change Model** asks the provider for its list of models. No cookies, no Windows sign-in, and the user agent `Orbit/<version>`.
+- **The key.** Orbit reads it from the clipboard only when you choose **Use the API key you copied**, then empties the clipboard and deletes any copy of it from clipboard history. It's kept in `ai-key.bin` in the data folder, encrypted with Windows' DPAPI (`CryptProtectData`), so another Windows account or another PC can't read it. It's never shown, logged or written to `settings.json`. **Forget Key** deletes it and `ai.json`.
+- **The chat.** Questions and answers are kept in memory only, and go when Orbit quits or you choose **New Chat**.
+
+### Spotlight
+
+It's off until you turn it on, or say yes when Orbit offers it after finding Spotlight on this PC. To find it, Orbit looks for `%LOCALAPPDATA%\Programs\Spotlight\Spotlight.exe` and Spotlight's settings file. The code is `platforms/windows/src/spotlight.rs`.
+
+- **Who.** Only Spotlight's own Remote control, at `http://127.0.0.1:4128`, on this PC. Spotlight then talks to Spotify as it always does.
+- **What it sends.** What you search for, what to play or queue, and the controls you choose, with the Remote control key, which Orbit reads from Spotlight's settings file each time and never keeps or shows.
 
 ## Keyboard hook: HyperKey and snippet expansion
 

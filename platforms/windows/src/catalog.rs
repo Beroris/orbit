@@ -326,6 +326,14 @@ pub fn glyph_for_builtin(command: Builtin) -> char {
         Builtin::SearchFiles => crate::rows::GLYPH_FILE,
         Builtin::ImportData => crate::rows::GLYPH_IMPORT,
         Builtin::ManageExtensions => crate::rows::GLYPH_EXTENSION,
+        Builtin::ManageWidgets | Builtin::ToggleWidgets => crate::rows::GLYPH_WIDGETS,
+        Builtin::SpotlightPlayPause => crate::rows::GLYPH_PLAY,
+        Builtin::SpotlightNext => crate::rows::GLYPH_NEXT,
+        Builtin::SpotlightPrevious => crate::rows::GLYPH_PREVIOUS,
+        Builtin::SpotlightLike => crate::rows::GLYPH_HEART,
+        Builtin::SpotlightShuffle => crate::rows::GLYPH_SWAP,
+        Builtin::SpotlightRepeat => crate::rows::GLYPH_REFRESH,
+        Builtin::SpotlightVolumeUp | Builtin::SpotlightVolumeDown => crate::rows::GLYPH_SOUND,
         Builtin::CheckForUpdates => crate::rows::GLYPH_UPDATE,
     }
 }

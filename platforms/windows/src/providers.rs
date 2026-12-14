@@ -82,6 +82,13 @@ impl Providers {
     /// again even if an answer from the last minute is kept.
     #[allow(clippy::too_many_arguments)]
     pub fn search(&self, ext: BuiltinExt, command: &str, id: u64, query: &str, filter: &str, fresh: bool, main: SendHwnd, message: u32) {
+        // These ask with what's typed, rather than fetching a whole list to narrow.
+        match ext {
+            // AI's rows are asked for by the launcher itself, at once. This is for anything else that asks.
+            BuiltinExt::Ai => return post(main, message, ext, crate::ai::search(id, query)),
+            BuiltinExt::Spotlight => return crate::spotlight::search(command, id, query, move |said| post(main, message, ext, said)),
+            _ => {}
+        }
         let key: Key = (ext, command.to_string());
         let question = Question { id, query: query.to_string(), filter: filter.to_string() };
         if !fresh {
@@ -124,6 +131,11 @@ impl Providers {
     /// An item's `callback` action: refresh, or mark a GitHub notification read.
     #[allow(clippy::too_many_arguments)]
     pub fn action(&self, ext: BuiltinExt, command: &str, item: &str, action: &str, id: u64, query: &str, filter: &str, main: SendHwnd, message: u32) {
+        match ext {
+            BuiltinExt::Ai => return crate::ai::action(action, id, move |said| post(main, message, ext, said)),
+            BuiltinExt::Spotlight => return crate::spotlight::action(command, action, id, query, move |said| post(main, message, ext, said)),
+            _ => {}
+        }
         if (ext, action) != (BuiltinExt::GitHub, "read") {
             self.search(ext, command, id, query, filter, true, main, message);
             return;
@@ -162,6 +174,10 @@ pub fn preview(ext: BuiltinExt, command: &str, id: u64, query: &str, filter: &st
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
     let items = match ext {
         BuiltinExt::GitHub => github::items(command, &read(&format!("github-preview-{command}.json")), now()),
+        // A made-up chat from ai-preview.json, and the setup rows without one.
+        BuiltinExt::Ai => return crate::ai::preview(id, query, &read("ai-preview.json")),
+        // Spotlight's saved answers, for a search or for what's playing.
+        BuiltinExt::Spotlight => return crate::spotlight::preview(command, id, query, &read(&format!("spotlight-preview-{command}.json"))),
         _ => Ok(Vec::new()),
     };
     let question = Question { id, query: query.to_string(), filter: filter.to_string() };
