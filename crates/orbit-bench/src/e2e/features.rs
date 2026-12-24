@@ -3098,6 +3098,22 @@ fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink:
     let start_kb = settled(&session);
     report.add("copied pictures: private before any", start_kb, "KB", false);
 
+    // Opened from the search and left with Esc, so the list being closed is another one. A second time,
+    // since the first opening of anything loads what Windows needs for it.
+    let mut emoji_kb = [0.0; 2];
+    for after in &mut emoji_kb {
+        sink.focus();
+        if run_query(&session, chord, "search emoji") {
+            press(VK_RETURN.0);
+            sleep(500);
+            press(VK_ESCAPE.0);
+            sleep(150);
+        }
+        session.hide();
+        *after = settled(&session);
+    }
+    report.add("private after the emoji list, twice", emoji_kb[1], "KB", false);
+
     copy_as(owner, CF_DIB, &picture(LARGE));
     let kept = poll(Duration::from_secs(4), || top(&dir) == Some(LARGE));
     report.check("a large copied picture is recorded", kept as u32, 1);
