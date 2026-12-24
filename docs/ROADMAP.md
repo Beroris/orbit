@@ -82,7 +82,7 @@ What's built, and what's next by impact. "Tested" below means the automated suit
 
 ### Filling gaps
 
-12. Direct shortcuts ignore per-app exclusions. Make them respect those, or say so at the point of adding one.
+12. Direct shortcuts still work in excluded apps, and Settings says so where apps are excluded. Making them respect exclusions is still open.
 13. More game signals: sibling files or loaded modules, if the current ones prove short.
 14. `{selection}`, plain-text snippet import and export, rich-text clipboard capture, bulk delete.
 15. Encryption at rest, and clipboard export as an opt-in.

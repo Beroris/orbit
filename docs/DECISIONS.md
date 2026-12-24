@@ -687,3 +687,11 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner didn't like chats listed on the left with answers on the right, where a second question was added to the first in the search box, and asked for Tab on the empty search to go to an AI mode that is a single thread. Streaming is there because a blank window for the length of an answer reads as stuck.
 
 **Cost.** Older answers can only be copied with Copy Whole Chat. One chat at a time, kept in memory only. The window is always its full height in the chat. Windows only.
+
+## What's kept for drawing stays through the idle trim
+
+**Decision.** Fifteen seconds after the launcher hides, Orbit still gives its working set back, but keeps the text, symbols and shadow it has already drawn. They leave physical memory with everything else and come back when the launcher opens. They're let go for good when memory is short, or at every trim in low resource mode.
+
+**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping it halves that frame, with figures in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
+
+**Cost.** Up to 3 MB more private memory while idle. The working set after the trim is the same.
