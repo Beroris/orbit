@@ -664,6 +664,14 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 
 **Why.** Closing the window and opening a new one made it flash about three times.
 
+## What's kept for drawing stays through the idle trim
+
+**Decision.** Fifteen seconds after the launcher hides, Orbit still gives its working set back, but keeps the text, symbols and shadow it has already drawn. They leave physical memory with everything else and come back when the launcher opens. They're let go for good when memory is short, or at every trim in low resource mode.
+
+**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping it halves that frame, with figures in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
+
+**Cost.** Up to 3 MB more private memory while idle. The working set after the trim is the same.
+
 ## Cards under the search box
 
 **Decision.** While nothing is typed on the home search, a row of up to four cards can sit between the search box and the list: Weather, Now Playing, Timer and Notes. The row is 12 units wide and always full: a card is 3, 4, 6, 8, 9 or all 12 units, adding or removing one shares the row evenly, and making one wider takes the room from its nearest neighbours. A card shows more as it grows: Weather adds the day's high and low and then the coming hours, Now Playing adds its buttons, Notes adds a second and third note. The row is empty until "Manage Widgets" adds a card, and "Show or Hide Widgets" or Settings → General puts it away without forgetting it. The cards take the room of two results, so the launcher is no taller, and a launcher set too short to leave three results shows none. Up from the first result moves onto the cards, Left and Right between them, Down back; Enter opens the card's own view, Space plays, pauses or starts, and Ctrl+K or a right click lists everything else, including moving, resizing and removing. Typing anything puts them away. The card with the keys takes the same fill a selected result has. With the Spotlight extension on, Enter on the Now Playing card opens Play on Spotlight when nothing is playing, and the card's menu has it always, with Like This Song and Toggle Shuffle when the music is Spotlight's. With music playing, Enter and Space play and pause. The card's buttons act when the mouse button goes down, and play or pause changes its symbol at once, before the app has answered. A key held down on a card is one press: Windows says which key-downs are repeats, and those are left alone.
@@ -687,11 +695,3 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner didn't like chats listed on the left with answers on the right, where a second question was added to the first in the search box, and asked for Tab on the empty search to go to an AI mode that is a single thread. Streaming is there because a blank window for the length of an answer reads as stuck.
 
 **Cost.** Older answers can only be copied with Copy Whole Chat. One chat at a time, kept in memory only. The window is always its full height in the chat. Windows only.
-
-## What's kept for drawing stays through the idle trim
-
-**Decision.** Fifteen seconds after the launcher hides, Orbit still gives its working set back, but keeps the text, symbols and shadow it has already drawn. They leave physical memory with everything else and come back when the launcher opens. They're let go for good when memory is short, or at every trim in low resource mode.
-
-**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping it halves that frame, with figures in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
-
-**Cost.** Up to 3 MB more private memory while idle. The working set after the trim is the same.
