@@ -3056,9 +3056,10 @@ fn paste_over(session: &Session, chord: &[INPUT], down: usize, size: (u32, u32))
     let before = SINK_PASTES.load(Ordering::Relaxed);
     let start = qpc();
     press(VK_RETURN.0);
-    let came = wait_until(Duration::from_secs(4), || SINK_PASTES.load(Ordering::Relaxed) > before);
+    let came = wait_until(Duration::from_secs(4), || SINK_PASTES.load(Ordering::Acquire) > before);
     let end = qpc();
-    let whole = picture_on_clipboard() == Some(size);
+    // The picture that's there now is the one that was there when Ctrl+V arrived.
+    let whole = picture_on_clipboard() == Some(size) && unsafe { GetClipboardSequenceNumber() } == SINK_PASTE_SEQ.load(Ordering::Relaxed);
     sleep(120);
     (came && whole && SINK_PASTES.load(Ordering::Relaxed) == before + 1).then(|| session.ms(start, end))
 }

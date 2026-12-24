@@ -7570,6 +7570,8 @@ impl App {
             if let Some(Capture { clip, image }) = clipboard::capture(&limits) {
                 let _ = tx.send(Req::ClipAdd { clip, image });
             }
+            drop(tx);
+            clipboard::keep_letting_go();
         });
     }
 

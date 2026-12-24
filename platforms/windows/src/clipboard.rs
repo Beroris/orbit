@@ -223,13 +223,24 @@ unsafe fn read_size(global: HGLOBAL) -> usize {
 
 /// Windows' own copy of what's read stays in this process after the clipboard is closed: a
 /// screenshot left 13 MB behind until something else was copied. Opening the clipboard again lets it
-/// go. If another program has it all that time, the next read will. The note is cleared while the
+/// go. If another program has it all that time, `keep_letting_go` or the next read will. The note is cleared while the
 /// clipboard is open, so it can't be one another thread's read has just made.
 fn let_go_of_copy(reopen: fn() -> Option<ClipboardGuard>) {
     if READ_BIG.load(Ordering::Relaxed)
         && let Some(_open) = reopen()
     {
         READ_BIG.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Tries for a while longer, on the thread a capture had to itself, once what it read is on its way.
+pub fn keep_letting_go() {
+    for seconds in [1, 5, 20] {
+        if !READ_BIG.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let_go_of_copy(ClipboardGuard::open);
     }
 }
 
@@ -479,9 +490,12 @@ fn write_picture_elsewhere(file: &Path) -> bool {
     let Ok(mut child) = std::process::Command::new(exe).arg("--put-picture").arg(file).creation_flags(CREATE_NO_WINDOW.0).spawn() else {
         return false;
     };
-    if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ELSEWHERE_MS) } != WAIT_OBJECT_0 {
+    let ended = |child: &std::process::Child, ms| unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ms) } == WAIT_OBJECT_0;
+    if !ended(&child, ELSEWHERE_MS) {
+        // Being stopped can take a moment too. It does nothing more either way, but may still have
+        // the clipboard, which this process's own try then waits for.
         let _ = child.kill();
-        let _ = child.wait();
+        ended(&child, 250);
         return false;
     }
     let Some(sequence) = child.wait().ok().and_then(|status| status.code()) else { return false };

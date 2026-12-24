@@ -11,7 +11,7 @@ use std::os::windows::io::AsRawHandle;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -243,6 +243,8 @@ unsafe extern "system" fn sink_proc(hwnd: HWND, message: u32, wparam: WPARAM, lp
 
 /// How many times Ctrl+V has reached the sink.
 static SINK_PASTES: AtomicUsize = AtomicUsize::new(0);
+/// Which change to the clipboard was the latest when the last of them did.
+static SINK_PASTE_SEQ: AtomicU32 = AtomicU32::new(0);
 
 struct Sink {
     hwnd: isize,
@@ -297,7 +299,8 @@ impl Sink {
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
                 // What Ctrl+V types.
                 if message.message == WM_CHAR && message.wParam.0 == 0x16 {
-                    SINK_PASTES.fetch_add(1, Ordering::Relaxed);
+                    SINK_PASTE_SEQ.store(windows::Win32::System::DataExchange::GetClipboardSequenceNumber(), Ordering::Relaxed);
+                    SINK_PASTES.fetch_add(1, Ordering::Release);
                 }
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
