@@ -478,7 +478,7 @@ GitHub goes through GitHub's own `gh`, never a token of Orbit's, and when `gh` h
 
 ## Things left out on purpose
 
-No AI, cloud sync, embedded web server, driver or privileged daemon, as the brief requires. There was no plugin framework in the first version either; 1.1 added extensions as separate programs (above), with no scripting runtime inside Orbit. No periodic rescans: the app index is refreshed when asked or at start if stale.
+No embedded web server, driver or privileged daemon, as the brief requires. It also ruled out AI and cloud sync; the owner later asked for both, and each is off until it's set up, with a key or a server of the user's own (below). There was no plugin framework in the first version either; 1.1 added extensions as separate programs (above), with no scripting runtime inside Orbit. No periodic rescans: the app index is refreshed when asked or at start if stale.
 
 ## Orbit updates itself from its GitHub releases
 
@@ -687,3 +687,15 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner didn't like chats listed on the left with answers on the right, where a second question was added to the first in the search box, and asked for Tab on the empty search to go to an AI mode that is a single thread. Streaming is there because a blank window for the length of an answer reads as stuck.
 
 **Cost.** Older answers can only be copied with Copy Whole Chat. One chat at a time, kept in memory only. The window is always its full height in the chat. Windows only.
+
+## Settings sync through a server of your own
+
+**Decision.** Settings → Data → Sync connects this PC to a sync server with its address and a token for this device. One document, `settings`, is shared: favourites, aliases, hidden items, quicklinks, and how Orbit looks and behaves. Every sync gets the document, puts this device's changes in, takes in the rest, and writes it back only on condition that nobody else has written since. When somebody has, the server answers 412 and Orbit starts again from the newest document, up to five times in a row. Settings changed on different devices all survive, and quicklinks, aliases and hidden items are told apart one by one. When two devices changed the same thing, the later change wins on every device. A change is noted on disk before anything is sent, so one made with no connection waits, also through a restart. On first connecting, what the server has wins and this PC only fills in what it lacks. A document written by a newer Orbit is left alone. Settings that arrive wait until the launcher is closed, so results don't move under the user.
+
+What belongs to one device stays there: shortcuts and HyperKey, the screen, clipboard history's settings (a shorter limit deletes things), custom commands and extensions (they run programs), and the terms that were accepted.
+
+`settings.json` is written before `sync.json` says a change was taken in. The other way round, a write that failed left an old value that read as a new change after a restart, and undid the other device's.
+
+**Why.** The owner asked for settings to follow them between PCs through their own server, starting with one document. Merging setting by setting means the server only has to keep a document and a revision number, and nobody is asked to choose between two versions of a file.
+
+**Cost.** "Later" goes by each PC's clock, so a clock that's wrong can win when both changed the same setting. The document isn't encrypted for the server, which can read it. The server keeps its copy after Orbit's data is deleted here. Windows only.

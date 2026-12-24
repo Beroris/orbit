@@ -48,6 +48,7 @@ mod view;
 mod watch;
 mod speedtest;
 mod spotlight;
+mod sync;
 mod clock;
 mod colour_pick;
 mod symbols;

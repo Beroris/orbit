@@ -7,6 +7,7 @@
 
 mod ai_thread;
 mod ext;
+mod sync;
 mod welcome;
 mod widget_row;
 
@@ -135,6 +136,8 @@ const WM_ORBIT_WEATHER: u32 = WM_APP + 41;
 const WM_ORBIT_MEDIA: u32 = WM_APP + 65;
 /// More of an AI answer has arrived, or it has ended.
 const WM_ORBIT_AI: u32 = WM_APP + 66;
+/// Something for sync to do, from Settings or the network: a boxed `crate::sync::Message`.
+pub const WM_ORBIT_SYNC: u32 = WM_APP + 67;
 /// The speed test printed more, or ended.
 const WM_ORBIT_SPEEDTEST: u32 = WM_APP + 42;
 /// Speedtest CLI finished installing, or couldn't.
@@ -184,6 +187,8 @@ pub const TIMER_UPDATE_CHECK: usize = 12;
 pub const TIMER_UPDATE_SETUP: usize = 13;
 /// The Start menu changed but the app list didn't, so it looks once more. See `on_index_done`.
 const TIMER_INDEX_RECHECK: usize = 14;
+/// The next sync with the user's other devices. See `crate::sync`.
+pub const TIMER_SYNC: usize = 16;
 const INDEX_RECHECK_MS: u32 = 15_000;
 /// Orbit can run for days, and an app can update without touching the Start menu, so the list
 /// and its icons are looked at again every few hours. The indexer decides when to re-read every icon.
@@ -1252,6 +1257,10 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         app.apply_clipboard_listener();
         if app.preview.is_none() {
             app.sync_link_icons();
+            // Settings Orbit couldn't read, or can't save, aren't for sharing.
+            if !app.settings_read_only {
+                crate::sync::start(send, &app.dir, &app.settings, false);
+            }
         }
         let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
         crate::watch::start(send, WM_ORBIT_INDEX_DIRTY);
@@ -1517,6 +1526,12 @@ impl App {
             WM_ORBIT_UPDATE => {
                 if let Some(line) = crate::update::on_message(wparam.0) {
                     self.report(&line);
+                }
+                Some(LRESULT(0))
+            }
+            WM_ORBIT_SYNC => {
+                if let Some(message) = util::take_posted::<crate::sync::Message>(wparam.0) {
+                    self.on_sync(*message);
                 }
                 Some(LRESULT(0))
             }
@@ -2480,6 +2495,7 @@ impl App {
             TIMER_FILES_RETRY => self.on_files_retry(),
             TIMER_UPDATE_CHECK => crate::update::on_check_timer(self.settings.check_updates),
             TIMER_UPDATE_SETUP => crate::update::on_setup_timer(),
+            TIMER_SYNC => crate::sync::on_timer(),
             TIMER_INDEX_RECHECK | TIMER_INDEX_PERIODIC => {
                 if id == TIMER_INDEX_PERIODIC {
                     unsafe {
@@ -3161,6 +3177,7 @@ impl App {
                     hook.reinstall();
                 }
                 self.register_hotkeys();
+                crate::sync::woke();
             }
             _ => {}
         }
@@ -7476,11 +7493,18 @@ impl App {
         if self.settings_read_only {
             return;
         }
-        let json = self.settings.to_json();
-        if util::write_atomic(&self.dir.join("settings.json"), json.as_bytes()).is_err() {
+        if !self.write_settings(&self.settings) {
             self.save_failed = true;
             self.report("Couldn't save your settings.");
+            return;
         }
+        // Only what's in the file: sync's own notes must never be ahead of it, or an old value
+        // read back after a restart would pass for a new change and be sent to other devices.
+        crate::sync::settings_saved(&self.settings);
+    }
+
+    fn write_settings(&self, settings: &Settings) -> bool {
+        !self.settings_read_only && util::write_atomic(&self.dir.join("settings.json"), settings.to_json().as_bytes()).is_ok()
     }
 
     fn save_and_rebuild_catalog(&mut self) {

@@ -185,6 +185,8 @@ Default data directory: `%LOCALAPPDATA%\Orbit` (falls back to `%USERPROFILE%\App
 | `clipboard-images/<hash>.dib` | data thread | Raw bitmap data for image clips. |
 | `link-icons/<hash>-full.bgra` | icon thread, data thread | Quicklink website icons, 64 by 64. See PRIVACY.md. |
 | `exchange-rates.xml` | exchange-rate thread, UI thread | The European Central Bank's daily reference rates, for currency conversion. Fetched when a conversion is typed and the copy is over 12 hours old. See PRIVACY.md. |
+| `ai.json`, `ai-key.bin` | UI thread | AI's provider and model, and its key, encrypted with DPAPI. |
+| `sync.json`, `sync-token.bin` | UI thread | What sync last saw and what's waiting to be sent, and this device's token, encrypted with DPAPI. Absent unless sync is connected. See [DATA_PORTABILITY.md](DATA_PORTABILITY.md#sync). |
 | `apps.json` | indexer child | Installed-app list. A cache; rebuilt if missing. |
 | `icons/<hash>.bgra` | indexer child | App icons. A cache. |
 | `icons/icon-stamps.json`, `icons/icons-read` | indexer child | What each app icon was read from (a packaged app's folder, or the program's time and size), and when every icon was last read. An icon is read again when its stamp changes, and all of them once a day. |

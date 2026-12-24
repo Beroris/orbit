@@ -29,6 +29,7 @@ What's built, and what's next by impact. "Tested" below means the automated suit
 | Opening the launcher on the main screen, or on a specific one picked from a picture of the screens | unit tested, read this PC's one real screen, checked by driving the hidden window with messages over three stand-in screens, and seen in off-screen frames. **Not tried with a real second monitor, a real click or plugging one in** | not built |
 | HyperKey | tested with injected keys, used by the owner with a physical key | tested with injected F-keys only; real Caps Lock remap not tested |
 | Game detection | tested with a test window in a game folder; no real game tried | not built: still the older fullscreen rule |
+| Settings sync through your own server | the merging unit tested; two installs driven through the real Settings window against a stand-in server, with one offline, killed, overtaken (412), its token revoked and its settings file held open. **Not yet run against a real server** | not built |
 | Clipboard history | tested | tested |
 | Snippets and expansion | tested | tested, with one unexplained flake in typed insertion |
 | Notes | tested | tested |

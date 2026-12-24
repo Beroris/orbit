@@ -204,39 +204,19 @@ fn write_setup(setup: &Setup) -> Result<(), String> {
 
 // --- The key, kept with DPAPI ------------------------------------------------------------------
 
-fn protect(data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    unsafe {
-        let done = if encrypt {
-            CryptProtectData(&input, windows::core::w!("Orbit AI key"), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        } else {
-            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-        };
-        if done.is_err() || output.pbData.is_null() {
-            return None;
-        }
-        let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData as *mut core::ffi::c_void)));
-        Some(bytes)
-    }
-}
-
 fn key_path() -> Option<PathBuf> {
     dir().map(|dir| dir.join("ai-key.bin"))
 }
 
 fn read_key() -> Option<String> {
     let sealed = std::fs::read(key_path()?).ok()?;
-    String::from_utf8(protect(&sealed, false)?).ok().filter(|key| !key.is_empty())
+    String::from_utf8(crate::util::protect(&sealed, false)?).ok().filter(|key| !key.is_empty())
 }
 
 fn write_key(key: &str) -> Result<(), String> {
     forget_ready();
     let path = key_path().ok_or("Orbit has no data folder.")?;
-    let sealed = protect(key.as_bytes(), true).ok_or("Windows couldn't encrypt the key.")?;
+    let sealed = crate::util::protect(key.as_bytes(), true).ok_or("Windows couldn't encrypt the key.")?;
     crate::util::write_atomic(&path, &sealed).map_err(|_| "Couldn't save the key.".to_string())
 }
 
@@ -955,10 +935,10 @@ mod tests {
 
     #[test]
     fn the_key_is_sealed_for_this_account_and_opened_again() {
-        let sealed = protect(b"sk-ant-secret", true).expect("sealed");
+        let sealed = crate::util::protect(b"sk-ant-secret", true).expect("sealed");
         assert!(!sealed.windows(6).any(|part| part == b"secret"), "not readable on disk");
-        assert_eq!(protect(&sealed, false).as_deref(), Some(&b"sk-ant-secret"[..]));
-        assert_eq!(protect(b"garbage", false), None);
+        assert_eq!(crate::util::protect(&sealed, false).as_deref(), Some(&b"sk-ant-secret"[..]));
+        assert_eq!(crate::util::protect(b"garbage", false), None);
     }
 
     #[test]
