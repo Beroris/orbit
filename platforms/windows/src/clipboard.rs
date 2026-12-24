@@ -433,12 +433,15 @@ pub fn clear_if_unchanged(sequence: u32) -> bool {
 }
 
 /// Puts a picture from history on the clipboard. Whichever process does that is left holding a copy
-/// of it until something else is copied, and nothing lets go of it sooner, so for all but a small
-/// one it's a copy of Orbit that does this and then ends. If that doesn't work, Orbit does it.
+/// of it until something else is copied, and nothing lets go of it sooner, so for one as big as a
+/// screenshot it's a copy of Orbit that does this and then ends. If that doesn't work, Orbit does it.
 pub fn write_picture(file: &Path) -> bool {
-    let big = std::fs::metadata(file).is_ok_and(|about| about.len() >= BIG_READ as u64);
+    let big = std::fs::metadata(file).is_ok_and(|about| about.len() >= BIG_PICTURE);
     (big && write_picture_elsewhere(file)) || write_picture_here(file)
 }
+
+/// Starting another process takes about 25 ms, which smaller pictures than this aren't worth.
+const BIG_PICTURE: u64 = 2 * 1024 * 1024;
 
 /// How long the other process may take.
 const ELSEWHERE_MS: u32 = 1000;
