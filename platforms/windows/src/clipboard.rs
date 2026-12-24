@@ -440,13 +440,33 @@ pub fn write_picture(file: &Path) -> bool {
     (big && write_picture_elsewhere(file)) || write_picture_here(file)
 }
 
-/// How long the other process may take. It needs a few hundredths of a second.
+/// How long the other process may take.
 const ELSEWHERE_MS: u32 = 1000;
 
 fn write_picture_elsewhere(file: &Path) -> bool {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     // Orbit's own reads wait until it's known which change to the clipboard was this one.
-    let Some(_open) = hold() else { return false };
+    let held = (0..5).find_map(|attempt| {
+        hold().or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+            None
+        })
+    });
+    let Some(_open) = held else { return false };
+    // Emptying the clipboard sends a message to the window whose copy is on it, and waits for the
+    // answer. One of Orbit's own can't answer while this thread waits for the other process.
+    if owned_here() {
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return false;
+            }
+            let emptied = EmptyClipboard();
+            let _ = CloseClipboard();
+            if emptied.is_err() {
+                return false;
+            }
+        }
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let before = unsafe { GetClipboardSequenceNumber() };
     let Ok(mut child) = std::process::Command::new(exe).arg("--put-picture").arg(file).creation_flags(CREATE_NO_WINDOW.0).spawn() else {
@@ -458,13 +478,31 @@ fn write_picture_elsewhere(file: &Path) -> bool {
         return false;
     }
     let Some(sequence) = child.wait().ok().and_then(|status| status.code()) else { return false };
-    // One that crashed ends with a number too, so it's only believed if it's true.
+    // One that crashed ends with a number too, so it has to be one the clipboard has had since. It
+    // needn't be the latest: something copied just after stays, and goes into history as usual.
     let sequence = sequence as u32;
-    let there = sequence != 0 && sequence != before && sequence == unsafe { GetClipboardSequenceNumber() } && has_format(CF_DIB.0 as u32);
+    let there = sequence != 0 && came_between(before, sequence, unsafe { GetClipboardSequenceNumber() });
     if there {
         OWN_WRITE_SEQ.store(sequence, Ordering::Relaxed);
     }
     there
+}
+
+/// Whether the clipboard got to `sequence` after `before`, and by `now`. The numbers only go up,
+/// and start again from 0 after the last.
+fn came_between(before: u32, sequence: u32, now: u32) -> bool {
+    sequence != before && sequence.wrapping_sub(before) <= now.wrapping_sub(before)
+}
+
+/// Whether a window of Orbit's owns what's on the clipboard, as after Ctrl+C in the search box.
+fn owned_here() -> bool {
+    let mut pid = 0;
+    unsafe {
+        if let Ok(owner) = GetClipboardOwner() {
+            GetWindowThreadProcessId(owner, Some(&mut pid));
+        }
+    }
+    pid == std::process::id()
 }
 
 /// `--put-picture`, in the other process. Its exit code is the clipboard's sequence number once the
@@ -911,6 +949,17 @@ mod tests {
     use windows::Win32::System::StationsAndDesktops::{
         CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, HDESK, SetProcessWindowStation, SetThreadDesktop,
     };
+
+    #[test]
+    fn only_a_number_the_clipboard_has_had_since_is_believed() {
+        assert!(came_between(50, 54, 54));
+        assert!(came_between(50, 54, 60), "something else was copied just after");
+        assert!(!came_between(50, 50, 50), "nothing changed");
+        assert!(!came_between(50, 101, 53), "a panic");
+        assert!(!came_between(50, 0xC000_0409, 53), "a crash");
+        assert!(!came_between(50, 0, 53));
+        assert!(came_between(u32::MAX - 1, 3, 3), "the numbers started again");
+    }
 
     /// Windows lets a thread open the clipboard while another thread of the same process still has it
     /// open, and two threads reading its text at once corrupt the heap. Orbit crashed that way

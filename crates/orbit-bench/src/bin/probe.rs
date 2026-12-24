@@ -18,7 +18,11 @@ fn main() {
     if path == "--put-picture" {
         use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
         let Some(picture) = std::env::args_os().nth(2) else { return };
-        let how = std::fs::read_to_string(std::path::Path::new(&picture).with_file_name("probe.txt")).unwrap_or_default();
+        let beside = |name: &str| std::path::Path::new(&picture).with_file_name(name);
+        let how = std::fs::read_to_string(beside("probe.txt")).unwrap_or_default();
+        if let Ok(mut ran) = std::fs::OpenOptions::new().create(true).append(true).open(beside("probe-ran.txt")) {
+            let _ = std::io::Write::write_all(&mut ran, format!("{how}\n").as_bytes());
+        }
         unsafe {
             let _ = OpenClipboard(None);
             let _ = EmptyClipboard();

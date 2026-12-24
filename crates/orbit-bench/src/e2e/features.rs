@@ -3029,12 +3029,18 @@ fn picture_on_clipboard() -> Option<(u32, u32)> {
 }
 
 /// Opens clipboard history and pastes the item `down` places from the top. How long it took from
-/// Enter to the picture being on the clipboard, in ms, if it got there. A text no history keeps goes
-/// on the clipboard first, so an old picture can't pass for the new one.
-fn paste_picture(session: &Session, sink: &Sink, chord: &[INPUT], down: usize) -> Option<f64> {
+/// Enter to Ctrl+V reaching the window it's pasted into, in ms, if that happened once and with a
+/// whole picture of this size on the clipboard. A text no history keeps goes on the clipboard first,
+/// so an old picture can't pass for the new one.
+fn paste_picture(session: &Session, sink: &Sink, chord: &[INPUT], down: usize, size: (u32, u32)) -> Option<f64> {
     sink.focus();
     set_clipboard(Some("orbitbetweentest"), true);
     sleep(250);
+    paste_over(session, chord, down, size)
+}
+
+/// The same, over whatever is on the clipboard.
+fn paste_over(session: &Session, chord: &[INPUT], down: usize, size: (u32, u32)) -> Option<f64> {
     if !run_query(session, chord, "clipboard history") {
         return None;
     }
@@ -3047,11 +3053,14 @@ fn paste_picture(session: &Session, sink: &Sink, chord: &[INPUT], down: usize) -
     if !session.focused() {
         return None;
     }
+    let before = SINK_PASTES.load(Ordering::Relaxed);
     let start = qpc();
     press(VK_RETURN.0);
-    let there = wait_until(Duration::from_secs(4), || clipboard_has_format(w!("PNG")));
+    let came = wait_until(Duration::from_secs(4), || SINK_PASTES.load(Ordering::Relaxed) > before);
     let end = qpc();
-    there.then(|| session.ms(start, end))
+    let whole = picture_on_clipboard() == Some(size);
+    sleep(120);
+    (came && whole && SINK_PASTES.load(Ordering::Relaxed) == before + 1).then(|| session.ms(start, end))
 }
 
 fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink: &Sink, chord: &[INPUT]) {
@@ -3118,32 +3127,60 @@ fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink:
 
     // Each is copied, so it's at the top, then pasted. The first paste of a picture also makes its
     // PNG. The ones after it are what pasting itself takes.
+    let mut after_kb = Vec::new();
     for (name, size) in [("small", SMALL), ("middling", MIDDLE), ("large", LARGE)] {
         copy_as(owner, CF_DIB, &picture(size));
         poll(Duration::from_secs(4), || top(&dir) == Some(size));
-        let count = clips_in(&dir).map(|clips| clips.len());
-        let first = paste_picture(&session, sink, chord, 0);
-        let mut times: Vec<f64> = (0..8).filter_map(|_| paste_picture(&session, sink, chord, 0)).collect();
+        let top_id = || clips_in(&dir).and_then(|clips| clips.first().map(|clip| clip.id));
+        let id = top_id();
+        let first = paste_picture(&session, sink, chord, 0, size);
+        let mut times: Vec<f64> = (0..8).filter_map(|_| paste_picture(&session, sink, chord, 0, size)).collect();
         times.sort_by(f64::total_cmp);
         sleep(600);
         report.check(format!("a {name} picture pastes from history every time"), (first.is_some() as usize + times.len()) as u32, 9);
         report.check(format!("a pasted {name} picture stays on the clipboard, whole"), (picture_on_clipboard() == Some(size)) as u32, 1);
-        let same = clips_in(&dir).map(|clips| clips.len()) == count && top(&dir) == Some(size);
-        report.check(format!("pasting a {name} picture isn't recorded as a new copy"), same as u32, 1);
+        // Pasting moves an item to the top once, under the next id. Recording it as a copy too would
+        // move it again, and leave everything else looking the same.
+        let moved = id.zip(top_id()).map(|(before, after)| after - before);
+        report.check(format!("pasting a {name} picture isn't recorded as a new copy"), (moved == Some(9)) as u32, 1);
         if let (Some(first), Some(&fastest), Some(&slowest)) = (first, times.first(), times.last()) {
             report.add(format!("pasting a {name} picture: the first time, making its PNG"), first, "ms", false);
             report.add(format!("pasting a {name} picture: middle of 8"), times[times.len() / 2], "ms", false);
             report.add(format!("pasting a {name} picture: fastest"), fastest, "ms", false);
             report.add(format!("pasting a {name} picture: slowest"), slowest, "ms", false);
         }
-        report.add(format!("copied pictures: private after pasting a {name} one"), settled(&session), "KB", false);
+        after_kb.push(settled(&session));
+        report.add(format!("copied pictures: private after pasting a {name} one"), after_kb[after_kb.len() - 1], "KB", false);
+    }
+    report.check("a large pasted picture isn't kept in memory", (after_kb[2] - after_kb[0] < MOST_KB) as u32, 1);
+
+    // What's on the clipboard then belongs to Orbit's own window, which the process putting the
+    // picture there has to have an answer from.
+    let mut own_copy = None;
+    if run_query(&session, chord, "orbitownwindow") {
+        send(&chord_inputs(&[VK_CONTROL.0, VK_A.0]));
+        send(&chord_inputs(&[VK_CONTROL.0, VK_C.0]));
+        sleep(400);
+        if clipboard_text().is_some_and(|text| text == "orbitownwindow") {
+            session.hide();
+            sink.focus();
+            // The text copied is in history now, above the picture.
+            let down = (top(&dir) != Some(LARGE)) as usize;
+            own_copy = paste_over(&session, chord, down, LARGE);
+        }
+    }
+    report.check("a picture pastes promptly after copying from Orbit's search box", own_copy.is_some_and(|ms| ms < 800.0) as u32, 1);
+    if let Some(ms) = own_copy {
+        report.add("pasting a large picture: after copying from Orbit's search box", ms, "ms", false);
     }
 
     // Two different ones, the second as soon as the first is there.
-    let quick = paste_picture(&session, sink, chord, 1).is_some();
-    let first_was = picture_on_clipboard();
-    let again = paste_picture(&session, sink, chord, 1).is_some();
-    let order = quick && again && first_was == Some(MIDDLE) && picture_on_clipboard() == Some(LARGE);
+    copy_as(owner, CF_DIB, &picture(MIDDLE));
+    poll(Duration::from_secs(4), || top(&dir) == Some(MIDDLE));
+    let quick = paste_over(&session, chord, 1, LARGE).is_some();
+    let again = paste_over(&session, chord, 1, MIDDLE).is_some();
+    let last = paste_over(&session, chord, 1, LARGE).is_some();
+    let order = quick && again && last;
     report.check("two pictures pasted one after the other come out in order", order as u32, 1);
 
     // The first after starting.
@@ -3153,7 +3190,7 @@ fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink:
         return;
     };
     sleep(1500);
-    if let Some(ms) = paste_picture(&session, sink, chord, 0) {
+    if let Some(ms) = paste_picture(&session, sink, chord, 0, LARGE) {
         report.add("pasting a large picture: the first after starting", ms, "ms", false);
     }
 
@@ -3162,18 +3199,22 @@ fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink:
     let aside = dir.join("orbit-aside.exe");
     let probe = probe_path(options);
     if std::fs::rename(&exe, &aside).is_ok() && std::fs::copy(&probe, &exe).is_ok() {
+        let top_id = || clips_in(&dir).and_then(|clips| clips.first().map(|clip| clip.id));
+        let id = top_id();
         for how in ["hang", "crash"] {
             let _ = std::fs::write(dir.join("clipboard-images").join("probe.txt"), how);
-            let took = paste_picture(&session, sink, chord, 0);
-            sleep(300);
-            let whole = took.is_some() && picture_on_clipboard() == Some(LARGE);
+            let took = paste_picture(&session, sink, chord, 0, LARGE);
+            let whole = took.is_some();
             report.check(format!("a picture still pastes when the process putting it there should {how}"), whole as u32, 1);
             if let Some(ms) = took {
                 report.add(format!("pasting a large picture: after a {how}"), ms, "ms", false);
             }
         }
-        let count = clips_in(&dir).map(|clips| clips.iter().filter(|clip| (clip.width, clip.height) == LARGE).count());
-        report.check("a picture pasted after a hang or crash isn't recorded twice", (count == Some(1)) as u32, 1);
+        sleep(600);
+        let ran = std::fs::read_to_string(dir.join("clipboard-images").join("probe-ran.txt")).unwrap_or_default();
+        report.check("the process that hangs and the one that crashes both ran", (ran == "hang\ncrash\n") as u32, 1);
+        let moved = id.zip(top_id()).map(|(before, after)| after - before);
+        report.check("a picture pasted after a hang or crash isn't recorded as a new copy", (moved == Some(2)) as u32, 1);
     } else {
         report.not_tested.push("pictures: couldn't swap Orbit's file, so a helper that hangs or crashes wasn't tried".to_string());
     }
