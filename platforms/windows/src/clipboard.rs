@@ -234,14 +234,20 @@ fn let_go_of_copy(reopen: fn() -> Option<ClipboardGuard>) {
 }
 
 /// Tries for a while longer, on the thread a capture had to itself, once what it read is on its way.
+/// One thread at a time does, for whatever any of them has left.
 pub fn keep_letting_go() {
+    static TRYING: AtomicBool = AtomicBool::new(false);
+    if !READ_BIG.load(Ordering::Relaxed) || TRYING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     for seconds in [1, 5, 20] {
-        if !READ_BIG.load(Ordering::Relaxed) {
-            return;
-        }
         std::thread::sleep(std::time::Duration::from_secs(seconds));
         let_go_of_copy(ClipboardGuard::open);
+        if !READ_BIG.load(Ordering::Relaxed) {
+            break;
+        }
     }
+    TRYING.store(false, Ordering::Relaxed);
 }
 
 fn read_capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
@@ -451,7 +457,12 @@ pub fn clear_if_unchanged(sequence: u32) -> bool {
 /// of it until something else is copied, and nothing lets go of it sooner, so for one as big as a
 /// screenshot it's a copy of Orbit that does this and then ends. If that doesn't work, Orbit does it.
 pub fn write_picture(file: &Path) -> bool {
-    let big = std::fs::metadata(file).is_ok_and(|about| about.len() >= BIG_PICTURE);
+    use std::os::windows::fs::OpenOptionsExt;
+    // Held so that nobody can delete it on the way. A picture that's gone has to leave what's on the
+    // clipboard alone, and the other process may need that cleared before it starts.
+    const ONLY_READING: u32 = 1; // FILE_SHARE_READ
+    let held = std::fs::OpenOptions::new().read(true).share_mode(ONLY_READING).open(file);
+    let big = held.as_ref().is_ok_and(|held| held.metadata().is_ok_and(|about| about.len() >= BIG_PICTURE));
     (big && write_picture_elsewhere(file)) || write_picture_here(file)
 }
 
