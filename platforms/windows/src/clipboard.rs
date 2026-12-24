@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, WAIT_OBJECT_0};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -234,20 +235,25 @@ fn let_go_of_copy(reopen: fn() -> Option<ClipboardGuard>) {
 }
 
 /// Tries for a while longer, on the thread a capture had to itself, once what it read is on its way.
-/// One thread at a time does, for whatever any of them has left.
+/// One thread at a time does, and starts over if another capture has asked since.
 pub fn keep_letting_go() {
-    static TRYING: AtomicBool = AtomicBool::new(false);
-    if !READ_BIG.load(Ordering::Relaxed) || TRYING.swap(true, Ordering::Relaxed) {
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if !READ_BIG.load(Ordering::Relaxed) || ASKED.fetch_add(1, Ordering::AcqRel) != 0 {
         return;
     }
-    for seconds in [1, 5, 20] {
-        std::thread::sleep(std::time::Duration::from_secs(seconds));
-        let_go_of_copy(ClipboardGuard::open);
-        if !READ_BIG.load(Ordering::Relaxed) {
-            break;
+    loop {
+        let asked = ASKED.load(Ordering::Acquire);
+        for seconds in [1, 5, 20] {
+            if !READ_BIG.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            let_go_of_copy(ClipboardGuard::open);
+        }
+        if ASKED.compare_exchange(asked, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return;
         }
     }
-    TRYING.store(false, Ordering::Relaxed);
 }
 
 fn read_capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
@@ -457,13 +463,17 @@ pub fn clear_if_unchanged(sequence: u32) -> bool {
 /// of it until something else is copied, and nothing lets go of it sooner, so for one as big as a
 /// screenshot it's a copy of Orbit that does this and then ends. If that doesn't work, Orbit does it.
 pub fn write_picture(file: &Path) -> bool {
+    // Opened before anything is cleared, so a picture that's gone leaves what's on the clipboard alone.
+    let Ok(held) = open_picture(file) else { return false };
+    let big = held.metadata().is_ok_and(|about| about.len() >= BIG_PICTURE);
+    (big && write_picture_elsewhere(file)) || write_picture_here(held, file)
+}
+
+/// It can still be deleted from history meanwhile: this process goes on reading it, should the other
+/// one find it gone. It can't be written to.
+fn open_picture(file: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    // Held so that nobody can delete it on the way. A picture that's gone has to leave what's on the
-    // clipboard alone, and the other process may need that cleared before it starts.
-    const ONLY_READING: u32 = 1; // FILE_SHARE_READ
-    let held = std::fs::OpenOptions::new().read(true).share_mode(ONLY_READING).open(file);
-    let big = held.as_ref().is_ok_and(|held| held.metadata().is_ok_and(|about| about.len() >= BIG_PICTURE));
-    (big && write_picture_elsewhere(file)) || write_picture_here(file)
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).open(file)
 }
 
 /// Starting another process takes about 25 ms, which smaller pictures than this aren't worth.
@@ -540,13 +550,15 @@ fn owned_here() -> bool {
 /// `--put-picture`, in the other process. Its exit code is the clipboard's sequence number once the
 /// picture is there, or 0 if it couldn't be put there.
 pub fn run_put_picture(file: &Path) -> i32 {
-    if write_picture_here(file) { OWN_WRITE_SEQ.load(Ordering::Relaxed) as i32 } else { 0 }
+    if open_picture(file).is_ok_and(|held| write_picture_here(held, file)) { OWN_WRITE_SEQ.load(Ordering::Relaxed) as i32 } else { 0 }
 }
 
-fn write_picture_here(file: &Path) -> bool {
+fn write_picture_here(mut held: std::fs::File, file: &Path) -> bool {
+    use std::io::Read;
     // The data thread made a PNG beside it for pasting. A bitmap alone still pastes.
     let png = std::fs::read(file.with_extension("png")).ok();
-    std::fs::read(file).is_ok_and(|bytes| write_dib(&bytes, png.as_deref()))
+    let mut bytes = Vec::with_capacity(held.metadata().map_or(0, |about| about.len() as usize));
+    held.read_to_end(&mut bytes).is_ok() && write_dib(&bytes, png.as_deref())
 }
 
 /// Puts a picture on the clipboard as a bitmap, and as a PNG too when there is one. Browsers and
@@ -981,6 +993,22 @@ mod tests {
     use windows::Win32::System::StationsAndDesktops::{
         CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, HDESK, SetProcessWindowStation, SetThreadDesktop,
     };
+
+    #[test]
+    fn a_picture_being_pasted_can_be_deleted_and_is_still_read() {
+        use std::io::Read;
+        let file = std::env::temp_dir().join(format!("orbit-held-picture-{}.dib", std::process::id()));
+        std::fs::write(&file, b"picture").unwrap();
+        let mut held = open_picture(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"picture"); // as the other process does
+        assert!(std::fs::write(&file, b"changed").is_err());
+        std::fs::remove_file(&file).unwrap();
+        let mut bytes = Vec::new();
+        held.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"picture");
+        drop(held);
+        assert!(!file.exists());
+    }
 
     #[test]
     fn only_a_number_the_clipboard_has_had_since_is_believed() {
