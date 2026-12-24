@@ -2,7 +2,7 @@
 
 # Orbit
 
-A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, press Enter. It finds apps, commands, notes, snippets and clipboard history, and it's built to stay out of the way: one native process, no web runtime, no cloud.
+A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, press Enter. It finds apps, commands, notes, snippets and clipboard history, and it's built to stay out of the way: one native process, no web runtime, no account.
 
 ## What it does
 
@@ -30,6 +30,7 @@ A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, 
 - **HyperKey (opt-in).** Turn Caps Lock or another key into a modifier, so Hyper+C can open your editor. On Windows it steps aside in fullscreen games.
 - **Launcher shortcut in games (Windows).** The launcher's shortcut goes to a fullscreen game instead of opening Orbit, and you can list other apps that should keep it. Change both on the General page of Settings.
 - **macOS feel (opt-in, Windows).** Alt does what Cmd does on a Mac: Alt+Left and Alt+Right for the ends of the line, Alt+Backspace to delete to the start, Alt+Q to close an app and Alt+H to hide it.
+- **Sync (opt-in, Windows).** Favourites, aliases, quicklinks and how Orbit looks, the same on every PC, through a small server of your own. Change something with no connection and it's sent when you're back. Shortcuts, notes, snippets and clipboard history stay where they are.
 - **1Password and Ente Auth (opt-in, Windows).** Search them from the launcher to copy a password, or to paste an Ente code straight into the box you were typing in (Ctrl+Enter copies it instead). Orbit asks each app's own command-line tool, and can install that tool for you. It keeps no secrets itself.
 - **Clipboard history (opt-in).** Text, files and images. Stays on your computer and skips password managers and apps you list.
 - **Snippets.** Search and insert them, and on Windows make one from the launcher with Create Snippet. Expanding a keyword as you type is opt-in.

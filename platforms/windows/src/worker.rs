@@ -606,7 +606,7 @@ fn sanitize_file_name(title: &str) -> String {
 /// Everything Orbit creates in its data folder, and nothing else that might be there.
 fn delete_local_files(dir: &Path) {
     orbit_data::remove_database_files(dir);
-    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log"] {
+    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log", "ai.json", "ai-key.bin", crate::sync::STATE_FILE, crate::sync::TOKEN_FILE] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     for folder in ["icons", "clipboard-images", crate::favicon::FOLDER] {

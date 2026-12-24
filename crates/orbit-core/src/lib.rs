@@ -18,6 +18,7 @@ pub mod snippet;
 pub mod text;
 pub mod vim;
 pub mod speedtest;
+pub mod sync;
 pub mod typing;
 pub mod weather;
 pub mod timer;

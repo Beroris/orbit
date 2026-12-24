@@ -74,7 +74,30 @@ Example (shape taken from the serde attributes in `action.rs` and `settings.rs`)
 
 Things that do not travel well between machines: `focus_or_launch_app` ids come from the local app index; `open_path` and `custom_commands` hold local paths; `open_note` and `insert_snippet` hold database ids, which are not preserved by export and import; exclusion lists hold Windows executable names.
 
-Moving settings to another Windows PC: copy the exported `settings.json`, then use Settings → Data → Import → "Choose file…" on the other PC, or copy the file into its data folder while Orbit is quit.
+Moving settings to another Windows PC: copy the exported `settings.json`, then use Settings → Data → Import → "Choose file…" on the other PC, or copy the file into its data folder while Orbit is quit. To keep part of them the same on several PCs, use sync.
+
+## Sync
+
+Settings → Data → Sync shares one JSON document through a server of your own. What's in it and what stays on each PC is in [PRIVACY.md](PRIVACY.md#sync), and how changes are put together in [DECISIONS.md](DECISIONS.md#settings-sync-through-a-server-of-your-own).
+
+```json
+{
+  "schema": 1,
+  "entries": { "appearance": "dark", "launcher.glass": false, "links/github": { "id": "github", "name": "GitHub", "url": "https://github.com", "alias": "gh" } },
+  "changed": { "appearance": 1, "launcher.glass": 1797891334516, "links/github": 1797891336796 }
+}
+```
+
+`entries` has the shared settings that aren't at their defaults, by their place in `settings.json`; quicklinks, hidden items and aliases have an entry each. `changed` has when each was last changed, in milliseconds since 1970, also for one that's gone back to its default or been deleted. 1 means it was set before that device was connected. Entries and fields this version doesn't know are kept as they are.
+
+The server has to answer two requests at `/v1/orbit/documents/settings`, both with `Authorization: Bearer <token>`:
+
+| Request | Answer |
+|---|---|
+| `GET` | 200 with the document and its revision, a whole number, in a `Sync-Revision` header. 404 with `{"error":"document_not_found"}` when there's none yet. |
+| `PUT` with the revision it was made from in `If-Sync-Revision`, or 0 for the first | 201 or 204 with the new `Sync-Revision`. 412 if the revision has moved on, with nothing written. |
+
+401 or 403 means the token isn't accepted. A token is 43 letters, digits, `-` or `_`, and each device should have its own.
 
 ## Export
 
