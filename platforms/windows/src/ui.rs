@@ -38,8 +38,8 @@ pub const HEADER_HEIGHT: i32 = 30;
 /// first row starts about where it does once something's typed.
 pub const FIRST_HEADER_HEIGHT: i32 = 8;
 /// How far the first title's words reach up past the top of the list.
-const FIRST_HEADER_LIFT: i32 = SECTION_TITLE - FIRST_HEADER_HEIGHT;
-/// The line a section title's words are on, at the bottom of its room: close over the rows it
+const FIRST_HEADER_LIFT: i32 = 14;
+/// The line a later title's words are on, at the bottom of its room: close over the rows it
 /// names, and well clear of the section before.
 const SECTION_TITLE: i32 = 18;
 pub const FOOTER_HEIGHT: i32 = 48;
@@ -2347,7 +2347,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
     for (index, y, row_h) in rows_in_motion(list.rows, list.scroll, dpi, reach, list.shift) {
         let row = &list.rows[index];
         if row.is_header() {
-            let top = y + row_h - scale(SECTION_TITLE, dpi);
+            let top = if index == 0 { y - scale(first_header_lift(), dpi) } else { y + row_h - scale(SECTION_TITLE, dpi) };
             let rect = RECT { left: icon_x + scale(2, dpi), top, right: right_edge, bottom: y + row_h };
             text::draw(buffer, &row.title, &fonts.section, theme.tertiary, rect, Align::Left);
             continue;
