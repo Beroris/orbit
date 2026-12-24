@@ -8,7 +8,7 @@ use crate::hook::INJECTED_TAG;
 use crate::util::{exe_name, process_image_path, wide};
 use orbit_core::Settings;
 use orbit_data::{Formats, NewClip};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
@@ -74,6 +74,12 @@ impl ClipboardGuard {
 }
 
 impl ClipboardGuard {
+    /// Opens the clipboard and closes it again, if nobody has it open.
+    fn touch() -> bool {
+        let Ok(_open) = OPEN.try_lock() else { return false };
+        unsafe { OpenClipboard(None).is_ok() && CloseClipboard().is_ok() }
+    }
+
     /// Notes that this write is Orbit's own. The number to remember only exists after closing,
     /// because closing a changed clipboard moves it again, so `drop` reads it.
     fn wrote(&self) {
@@ -165,7 +171,7 @@ unsafe fn read_format(format: u32) -> Option<Vec<u8>> {
         }
         let handle = GetClipboardData(format).ok()?;
         let global = HGLOBAL(handle.0);
-        let bytes = GlobalSize(global);
+        let bytes = read_size(global);
         if bytes == 0 || bytes > MAX_FORMAT_BYTES {
             return None;
         }
@@ -187,6 +193,35 @@ unsafe fn read_formats() -> Formats {
 /// Reads the current clipboard if it qualifies. Called after `WM_CLIPBOARDUPDATE`. Content goes
 /// straight to the data thread, and nothing here is ever logged.
 pub fn capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
+    let captured = read_capture(limits);
+    let_go_of_copy();
+    captured
+}
+
+/// Something big was read from the clipboard, or was too big to be.
+static READ_BIG: AtomicBool = AtomicBool::new(false);
+const BIG_READ: usize = 256 * 1024;
+
+/// How many bytes are behind a handle from the clipboard, noting whether that's a lot. By then
+/// Windows has copied them into this process, whether or not they turn out to be wanted.
+unsafe fn read_size(global: HGLOBAL) -> usize {
+    let bytes = unsafe { GlobalSize(global) };
+    if bytes >= BIG_READ {
+        READ_BIG.store(true, Ordering::Relaxed);
+    }
+    bytes
+}
+
+/// Windows' own copy of what's read stays in this process after the clipboard is closed: a
+/// screenshot left 13 MB behind until something else was copied. Opening the clipboard again lets it
+/// go. Nobody waits for that, and if someone else has the clipboard the next big read will do it.
+fn let_go_of_copy() {
+    if READ_BIG.swap(false, Ordering::Relaxed) && !ClipboardGuard::touch() {
+        READ_BIG.store(true, Ordering::Relaxed);
+    }
+}
+
+fn read_capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
     // Holding the clipboard first means the owner and the content can't change between the checks
     // and the read, so a copy can't be saved under another app's name.
     let _guard = ClipboardGuard::open()?;
@@ -225,7 +260,7 @@ pub fn capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
         if has_format(CF_UNICODETEXT.0 as u32) {
             let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
             let global = HGLOBAL(handle.0);
-            let bytes = GlobalSize(global);
+            let bytes = read_size(global);
             // The size includes the terminator and can be rounded up, so this only rules out what
             // can't fit. The exact check on the text follows.
             if bytes == 0 || bytes > (limits.max_item_bytes as usize + 8) * 2 {
@@ -248,7 +283,7 @@ pub fn capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
         if limits.capture_images && has_format(CF_DIB.0 as u32) {
             let handle = GetClipboardData(CF_DIB.0 as u32).ok()?;
             let global = HGLOBAL(handle.0);
-            let bytes = GlobalSize(global);
+            let bytes = read_size(global);
             if !(40..=MAX_IMAGE_BYTES).contains(&bytes) {
                 return None;
             }
@@ -472,6 +507,12 @@ pub fn take_text() -> Option<String> {
 }
 
 fn read_text_from(even_kept_back: bool) -> Option<String> {
+    let text = read_text_now(even_kept_back);
+    let_go_of_copy();
+    text
+}
+
+fn read_text_now(even_kept_back: bool) -> Option<String> {
     let _guard = ClipboardGuard::open()?;
     if !even_kept_back && app_opted_out() {
         return None;
@@ -482,7 +523,7 @@ fn read_text_from(even_kept_back: bool) -> Option<String> {
         }
         let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?;
         let global = HGLOBAL(handle.0);
-        let bytes = GlobalSize(global);
+        let bytes = read_size(global);
         let pointer = GlobalLock(global) as *const u16;
         if pointer.is_null() {
             return None;

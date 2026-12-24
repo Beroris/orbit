@@ -664,13 +664,13 @@ No embedded web server, driver or privileged daemon, as the brief requires. It a
 
 **Why.** Closing the window and opening a new one made it flash about three times.
 
-## What's kept for drawing stays through the idle trim
+## What opening draws stays through the idle trim
 
-**Decision.** Fifteen seconds after the launcher hides, Orbit still gives its working set back, but keeps the text, symbols and shadow it has already drawn. They leave physical memory with everything else and come back when the launcher opens. They're let go for good when memory is short, or at every trim in low resource mode.
+**Decision.** Fifteen seconds after the launcher hides, Orbit gives its working set back and lets go of the text and symbols it has drawn, except those the home search drew as it opened, before any key or click. Those are let go too when memory is short, or at every trim in low resource mode.
 
-**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping it halves that frame, with figures in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
+**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping everything halved that frame, but also kept up to 3 MB that typing had left behind, which the next open doesn't use. Figures are in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
 
-**Cost.** Up to 3 MB more private memory while idle. The working set after the trim is the same.
+**Cost.** The first results typed after a pause are drawn afresh, as is a list opened by its own hotkey, or a search kept from last time.
 
 ## Cards under the search box
 

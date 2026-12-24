@@ -7506,6 +7506,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     if owned.recording_launcher || owned.hotkey_target.is_some() {
                         pause_shortcuts(&owned, false);
                     }
+                    owned.context.main.post(crate::app::WM_ORBIT_RECLAIM, 1, 0);
                 }
                 LRESULT(0)
             }

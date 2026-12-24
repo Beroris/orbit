@@ -55,20 +55,22 @@ fn engine() -> Option<&'static Engine> {
                 let fonts = six.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).ok()?;
                 has_family(&fonts.cast().ok()?, VARIABLE_UI).then_some((six, fonts))
             });
-            let geist = factory.cast::<IDWriteFactory6>().ok().and_then(|six| Some((six.clone(), geist_fonts(&six)?)));
+            let geist = factory.cast::<IDWriteFactory6>().ok().and_then(|six| Some((six.clone(), geist_fonts(&six, &marker)?)));
             Some(Engine { factory, geist, variable, renderer, marker })
         })
         .as_ref()
 }
 
 /// Geist as a font collection of its own, read from memory. Nothing is installed on the system,
-/// and letters Geist lacks still come from Windows' fallback fonts.
-fn geist_fonts(factory: &IDWriteFactory6) -> Option<IDWriteFontCollection2> {
+/// and letters Geist lacks still come from Windows' fallback fonts. The font is part of the exe, so
+/// it's always there to read. DirectWrite makes a copy unless it's told of something that owns the
+/// bytes, and any object will do for that.
+fn geist_fonts(factory: &IDWriteFactory6, owner: &IUnknown) -> Option<IDWriteFontCollection2> {
     unsafe {
         let loader = factory.CreateInMemoryFontFileLoader().ok()?;
         factory.RegisterFontFileLoader(&loader).ok()?;
         let bytes = crate::gfx::GEIST;
-        let file = loader.CreateInMemoryFontFileReference(factory, bytes.as_ptr() as *const _, bytes.len() as u32, None).ok()?;
+        let file = loader.CreateInMemoryFontFileReference(factory, bytes.as_ptr() as *const _, bytes.len() as u32, owner).ok()?;
         let builder: IDWriteFontSetBuilder1 = factory.CreateFontSetBuilder().ok()?.cast().ok()?;
         builder.AddFontFile(&file).ok()?;
         let set = builder.CreateFontSet().ok()?;
@@ -188,15 +190,20 @@ pub fn width(text: &str, face: &Face) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let known = CACHE.with(|cache| cache.borrow().widths.get(&(face.id, text.to_string())).copied());
+    let known = CACHE.with(|cache| {
+        cache.borrow_mut().widths.get_mut(&(face.id, text.to_string())).map(|(width, opening)| {
+            *opening = mark_opening(*opening);
+            *width
+        })
+    });
     if let Some(width) = known {
         return width;
     }
     let width = measure(text, face);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.bytes += text.len() + 16;
-        cache.widths.insert((face.id, text.to_string()), width);
+        cache.bytes += width_bytes(text);
+        cache.widths.insert((face.id, text.to_string()), (width, mark_opening(0)));
     });
     width
 }
@@ -242,6 +249,8 @@ struct Drawn {
     plain: Vec<u8>,
     /// For the marked stretches, if there are any.
     marked: Vec<u8>,
+    /// The last opening of the launcher that drew it before a key or click, or 0.
+    opening: u32,
 }
 
 /// What makes one line of drawn text different from another.
@@ -255,13 +264,35 @@ struct DrawnKey {
     spans: Vec<Span>,
 }
 
-/// Text drawn and measured since the launcher last hid. Redrawing a frame, as the selection glides
+/// Text already drawn and measured. Redrawing a frame, as the selection glides
 /// or a menu rises, then costs a blend per line instead of laying it out and rasterizing it again.
 #[derive(Default)]
 struct Cache {
     drawn: std::collections::HashMap<DrawnKey, Drawn>,
-    widths: std::collections::HashMap<(u32, String), i32>,
+    /// How wide each is, and the last opening that asked, as for [`Drawn::opening`].
+    widths: std::collections::HashMap<(u32, String), (i32, u32)>,
     bytes: usize,
+}
+
+impl Cache {
+    /// Lets go of all but what the last opening drew.
+    fn keep_opening(&mut self) {
+        let last = last_opening();
+        self.drawn.retain(|_, drawn| last != 0 && drawn.opening == last);
+        self.widths.retain(|_, width| last != 0 && width.1 == last);
+        self.drawn.shrink_to_fit();
+        self.widths.shrink_to_fit();
+        self.bytes = self.drawn.iter().map(|(key, drawn)| drawn_bytes(key, drawn)).sum::<usize>()
+            + self.widths.keys().map(|(_, text)| width_bytes(text)).sum::<usize>();
+    }
+}
+
+fn drawn_bytes(key: &DrawnKey, drawn: &Drawn) -> usize {
+    drawn.plain.len() + drawn.marked.len() + key.text.len() + 64
+}
+
+fn width_bytes(text: &str) -> usize {
+    text.len() + 16
 }
 
 /// Past this, the cache starts again. A frame's text takes a few hundred kilobytes at most.
@@ -272,16 +303,51 @@ thread_local! {
     static WEIGHTS: std::cell::RefCell<Vec<(Rgb, [u8; 256])>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Lets go of the text kept for redrawing, as when the launcher hides.
+/// Lets go of the text kept for redrawing, as when memory is short.
 pub fn forget_drawn() {
     CACHE.with(|cache| *cache.borrow_mut() = Cache::default());
+}
+
+/// Lets go of the text the next opening of the launcher isn't likely to draw.
+pub fn keep_opening() {
+    CACHE.with(|cache| cache.borrow_mut().keep_opening());
+}
+
+thread_local! {
+    /// How many times the launcher has opened on its home search, and whether what's drawn now is
+    /// still what opening it shows, with nothing pressed yet.
+    static OPENING: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, false)) };
+}
+
+/// The launcher is opening on its home search. What's drawn from here is what the next opening
+/// will most likely draw too, so it's marked, to be kept while the launcher is closed.
+pub fn opening_began() {
+    OPENING.with(|opening| opening.set((opening.get().0.wrapping_add(1).max(1), true)));
+}
+
+/// Something was pressed, or the launcher closed: what's drawn now isn't part of opening it.
+pub fn opening_over() {
+    OPENING.with(|opening| opening.set((opening.get().0, false)));
+}
+
+/// The last opening, or 0 before there has been one.
+pub fn last_opening() -> u32 {
+    OPENING.with(|opening| opening.get().0)
+}
+
+/// The mark for something drawn now that was last marked `was`.
+pub fn mark_opening(was: u32) -> u32 {
+    OPENING.with(|opening| if opening.get().1 { opening.get().0 } else { was })
 }
 
 fn trim_cache() {
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.bytes > CACHE_MOST_BYTES {
-            *cache = Cache::default();
+            cache.keep_opening();
+            if cache.bytes > CACHE_MOST_BYTES / 2 {
+                *cache = Cache::default();
+            }
         }
     });
 }
@@ -310,7 +376,13 @@ pub fn draw_marked(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, rect:
         return;
     }
     let key = DrawnKey { face: face.id, text: text.to_string(), width: box_width, height: box_height, align: align as u8, spans: spans.to_vec() };
-    let done = CACHE.with(|cache| cache.borrow().drawn.get(&key).map(|drawn| blend_drawn(buffer, drawn, rect, ink, marked_ink)).is_some());
+    let done = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let Some(drawn) = cache.drawn.get_mut(&key) else { return false };
+        drawn.opening = mark_opening(drawn.opening);
+        blend_drawn(buffer, drawn, rect, ink, marked_ink);
+        true
+    });
     if done {
         return;
     }
@@ -318,7 +390,7 @@ pub fn draw_marked(buffer: &Backbuffer, text: &str, face: &Face, ink: Rgb, rect:
     blend_drawn(buffer, &drawn, rect, ink, marked_ink);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.bytes += drawn.plain.len() + drawn.marked.len() + key.text.len() + 64;
+        cache.bytes += drawn_bytes(&key, &drawn);
         cache.drawn.insert(key, drawn);
     });
     trim_cache();
@@ -1330,6 +1402,46 @@ mod tests {
         // A heavier weight is wider, so the weight axis really reaches the font.
         let (light, heavy) = (Face::ui(14.0, 14.0, 400).unwrap(), Face::ui(14.0, 14.0, 700).unwrap());
         assert!(width("Orbit launcher", &heavy) > width("Orbit launcher", &light));
+    }
+
+    #[test]
+    fn only_what_opening_drew_is_kept_while_closed() {
+        let face = face();
+        let buffer = Backbuffer::new(200, 40).unwrap();
+        let rect = RECT { left: 0, top: 0, right: 200, bottom: 40 };
+        let say = |text: &str| draw(&buffer, text, &face, Rgb(255, 255, 255), rect, Align::Left);
+        let kept = || {
+            CACHE.with(|cache| {
+                let cache = cache.borrow();
+                let mut texts: Vec<String> = cache.drawn.keys().map(|key| key.text.clone()).collect();
+                texts.sort();
+                texts
+            })
+        };
+        forget_drawn();
+        say("before any opening");
+        keep_opening();
+        assert!(kept().is_empty(), "nothing is known to be wanted yet");
+
+        opening_began();
+        say("home");
+        say("card");
+        opening_over();
+        say("typed");
+        width("typed too", &face);
+        keep_opening();
+        assert_eq!(kept(), ["card", "home"]);
+        let bytes = CACHE.with(|cache| (cache.borrow().bytes, cache.borrow().widths.len()));
+        assert!(bytes.0 > 0 && bytes.1 == 0, "what's gone isn't counted: {bytes:?}");
+
+        // The next opening doesn't show the card, so it goes. What's drawn again is marked again.
+        opening_began();
+        say("home");
+        opening_over();
+        say("home");
+        keep_opening();
+        assert_eq!(kept(), ["home"]);
+        forget_drawn();
     }
 
     fn inked(buffer: &Backbuffer) -> usize {

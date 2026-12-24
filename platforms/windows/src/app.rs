@@ -721,6 +721,14 @@ fn forget_drawing() {
     crate::gfx::forget_shadows();
 }
 
+/// The same, but for what opening the launcher draws first. Making that again was most of what
+/// opening it after a pause took, and it's a small part of what a while of typing leaves behind.
+fn keep_opening_drawing() {
+    crate::text::keep_opening();
+    crate::symbols::keep_opening();
+    crate::gfx::forget_shadows();
+}
+
 /// How many rows a notch of the wheel scrolls, from how many lines Windows says a notch is.
 fn wheel_rows(visible: usize) -> i32 {
     let mut lines = 3u32;
@@ -1407,6 +1415,7 @@ impl App {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 // A click without moving the pointer first is using it all the same.
                 self.keyed = false;
+                crate::text::opening_over();
                 self.double_press = message == WM_LBUTTONDBLCLK;
                 let (x, y) = self.panel_point(lparam);
                 self.pressed_button = self.footer_button_at(x, y);
@@ -1446,11 +1455,13 @@ impl App {
             }
             WM_RBUTTONUP => {
                 self.keyed = false;
+                crate::text::opening_over();
                 let (x, y) = self.panel_point(lparam);
                 self.on_click(x, y, true);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
+                crate::text::opening_over();
                 let delta = (wparam.0 >> 16) as i16 as i32;
                 if self.on_ai_wheel(delta) {
                     return Some(LRESULT(0));
@@ -2235,6 +2246,9 @@ impl App {
             // so what fills it straight after, such as a list arriving, is there at once too.
             self.motion.settle();
             self.keyed = true;
+            if self.view.scope == Scope::Root {
+                crate::text::opening_began();
+            }
             ui::render(self);
             times.t1 = qpc();
             let (width, full_height) = ui::frame_size(self.dpi, ui::window_size(self.dpi, self.full_rows() as i32));
@@ -2307,6 +2321,7 @@ impl App {
             self.parked_form = Some((form, Instant::now()));
         }
         self.visible = false;
+        crate::text::opening_over();
         if let Some(game) = self.game.as_mut() {
             game.pause();
         }
@@ -2317,8 +2332,9 @@ impl App {
             // A list of what's in someone's vault isn't left lying around to come back with, and the
             // emoji list is big enough to be worth letting go of.
             self.view.scope = Scope::Root;
-            self.view.rows.clear();
-            self.view.static_rows.clear();
+            // Cleared, the emoji list would keep its room for thousands of rows.
+            self.view.rows = Vec::new();
+            self.view.static_rows = Vec::new();
             self.view.grid = None;
             self.emoji_table = Vec::new();
             self.emoji_cache = HashMap::new();
@@ -2359,19 +2375,17 @@ impl App {
     }
 
     /// Gives memory back once the launcher has been closed a while. What's kept to draw quickly
-    /// stays, out of the working set with everything else, unless memory is short: making it all
-    /// again was most of what the next open took.
+    /// goes too, but for what the next open draws first, which stays unless memory is short.
+    /// The data thread gives back its own share once it has been idle a while.
     fn trim_while_hidden(&mut self) {
         if !self.visible {
             if self.check_memory_pressure() || self.settings.low_resource_mode {
                 forget_drawing();
+            } else {
+                keep_opening_drawing();
             }
-            // Freed memory stays with the heap until it's asked to give whole free blocks back.
-            unsafe {
-                if let Ok(heap) = windows::Win32::System::Memory::GetProcessHeap() {
-                    windows::Win32::System::Memory::HeapCompact(heap, windows::Win32::System::Memory::HEAP_FLAGS(0));
-                }
-            }
+            // Freed memory stays with the heap until it's asked to give it back.
+            release_free_heap();
             self.trim_working_set();
         }
     }
@@ -2512,6 +2526,10 @@ impl App {
             }
             TIMER_RECLAIM => {
                 crate::editor::release_rich_edit();
+                // Settings keeps its text where the launcher does, and may have closed long after.
+                if !self.visible && !crate::settings_win::is_open() {
+                    keep_opening_drawing();
+                }
                 release_free_heap();
             }
             TIMER_EXT_IDLE => self.on_extension_idle(),
@@ -3264,6 +3282,9 @@ impl App {
         self.stop_pointing(vk);
         // Whatever a key changes is there at once: no glide, no fade, no rising menu.
         self.keyed |= !is_modifier(vk);
+        if !is_modifier(vk) {
+            crate::text::opening_over();
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         // Space on a card under the search box acts on the card, and types nothing.
         let space_on_card = vk == 0x20 && !ctrl && self.widget_focus().is_some();
@@ -5153,7 +5174,9 @@ impl App {
             }
         };
         let place_of = |glyph: &str| table.iter().position(|entry| entry.glyph == glyph).map(|at| at as u16);
-        let mut rows = Vec::with_capacity(table.len() + 16);
+        // Pinned and recent emoji are in the list twice, and each section has a title.
+        let kept = &self.settings.emoji;
+        let mut rows = Vec::with_capacity(table.len() + emoji::groups().len() + kept.pinned.len() + kept.recent.len() + 2);
         if query.trim().is_empty() {
             let mut section = |title: &str, glyphs: &[String]| {
                 let places: Vec<u16> = glyphs.iter().filter_map(|glyph| place_of(glyph)).filter(|&at| shown(at)).collect();
@@ -7994,9 +8017,9 @@ fn data_row(row: DataRow, now: i64) -> Row {
     }
 }
 
-/// Returns freed heap memory to Windows. Used after an unusual peak such as a very large note,
-/// not on any routine path, because the heap would otherwise keep it for reuse.
-fn release_free_heap() {
+/// Returns freed heap memory to Windows, which the heap would otherwise keep for reuse. For when
+/// something big has gone or Orbit has been idle a while, not for while it's being used.
+pub(crate) fn release_free_heap() {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
     #[repr(C)]
     struct OptimizeInfo {
