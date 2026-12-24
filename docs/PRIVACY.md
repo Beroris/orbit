@@ -228,7 +228,7 @@ An extension is a program, run with your permissions, like any program you start
 | Usage counts | `command_usage` table in `orbit.db` | Item key (for example an app id or command key), count, last used time. Never the text you typed. There is no UI to clear it. |
 | Settings | `settings.json` | Shortcuts, HyperKey bindings, quick links, custom commands (program, arguments, working directory), aliases, pinned and hidden item keys, exclusion lists. Anything you type into a command's arguments is stored here as plain text. |
 | App index and icons | `apps.json`, `icons/` | Installed apps found in the Start Menu and Windows app listing: names, ids or paths, icons. Cache; rebuilt if deleted, and whenever an app is installed, updated or removed (Start Menu folder changes, and Windows' package catalog events for Store and other packaged apps). |
-| Crash log | `crash.log` | Thread name and source `file:line` of a panic. The panic message is deliberately not written, because it could quote user data. |
+| Crash log | `crash.log` | Time, thread name and source `file:line` of a panic. The panic message is deliberately not written, because it could quote user data. |
 | Benchmark timing log | A path you pass with `--bench-log` | Only if you start Orbit with that option. Timestamps, a source label, query **length** and result count. Never query text. |
 
 ## What is never logged
@@ -359,7 +359,7 @@ This is best effort. An app that doesn't mark its copies and isn't on your list 
 
 A normal run writes no log of keys, queries or clipboard contents.
 
-- `crash.log` in the data folder, only after a Rust panic: the source location and thread name, never the panic message.
+- `crash.log` in the data folder, only after a Rust panic: the time, source location and thread name, never the panic message.
 - With `--bench-log`, a timing CSV at the path you give. It has timings, counts, permission states, messages shown to you (`report` lines), the skip decision for each copy, and in `state` lines the first row's title. A `state` line can therefore contain text you typed in the launcher. `--bench-log` is a test flag, and the default run doesn't write this file. `feature_checks.sh` verifies that clipboard bodies stay out of it.
 
 The event tap stores nothing except an in-memory bounded trigger buffer for expansion, which is never written anywhere.

@@ -131,7 +131,7 @@ fn parse_args() -> Args {
             "--backdrop" => args.backdrop = iter.next().and_then(|t| ui::Backdrop::parse(&t.to_string_lossy())),
             // Draws one frame to a file and exits, without ever showing a window or taking focus.
             "--preview-frame" => {
-                args.preview = iter.next().map(|out| app::Preview { out: PathBuf::from(out), query: String::new(), actions: false, scope: None, select: 0, hover: None, motion: None, typed: None, marked: false, bench: None, step: 0 });
+                args.preview = iter.next().map(|out| app::Preview { out: PathBuf::from(out), query: String::new(), actions: false, scope: None, select: 0, hover: None, motion: None, typed: None, marked: false, bench: None, scale: 0, theme: None, step: 0 });
             }
             // Draws a row as if the pointer were over it.
             "--preview-hover" => {
@@ -197,13 +197,16 @@ fn parse_args() -> Args {
                 }
             }
             "--preview-theme" => {
-                let theme = iter.next().map(|t| t.to_string_lossy().to_lowercase());
+                let theme = match iter.next().map(|t| t.to_string_lossy().to_lowercase()).as_deref() {
+                    Some("dark") => Some(orbit_core::settings::Appearance::Dark),
+                    Some("light") => Some(orbit_core::settings::Appearance::Light),
+                    _ => None,
+                };
+                if let Some(preview) = &mut args.preview {
+                    preview.theme = theme;
+                }
                 if let Some(preview) = &mut args.settings_preview {
-                    preview.theme = match theme.as_deref() {
-                        Some("dark") => Some(orbit_core::settings::Appearance::Dark),
-                        Some("light") => Some(orbit_core::settings::Appearance::Light),
-                        _ => None,
-                    };
+                    preview.theme = theme;
                 }
             }
             "--preview-empty" => {
@@ -225,6 +228,9 @@ fn parse_args() -> Args {
             // Draws at this scale, such as 200 for 200%, whatever the screen's own.
             "--preview-scale" => {
                 let scale = iter.next().and_then(|t| t.to_string_lossy().parse().ok()).unwrap_or(0);
+                if let Some(preview) = &mut args.preview {
+                    preview.scale = scale;
+                }
                 if let Some(preview) = &mut args.settings_preview {
                     preview.scale = scale;
                 }
@@ -259,7 +265,8 @@ fn install_crash_handlers(dir: PathBuf) {
         // Location only: a panic message could quote user data.
         let location = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
         let thread = std::thread::current().name().unwrap_or("?").to_string();
-        let line = format!("panic on thread {thread} at {location}\n");
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let line = format!("{at} panic on thread {thread} at {location}\n");
         use std::io::Write;
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
             let _ = file.write_all(line.as_bytes());
@@ -350,6 +357,7 @@ fn main() {
             route(&message);
         }
     }
+    app::shut_down();
 }
 
 /// Everything the app does with a message that arrives: what its loop runs for each one, and

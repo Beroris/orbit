@@ -156,7 +156,7 @@ Order, from `main.rs` and `app::startup`:
 
 1. Parse arguments. `--index-apps` runs the indexer and exits without creating a window. An exe whose name has "setup" in it, or `--setup`, runs Orbit Setup's install; `--uninstall` runs its uninstall. Both happen before the single-instance check, and with `--silent` or `/VERYSILENT` they show no window.
 2. Single-instance check. A second instance toggles the first and exits.
-3. Create the data directory, install the panic hook and the unhandled-exception filter. Both release any virtual modifiers. The panic hook appends the thread name and `file:line` to `crash.log`, never the panic message.
+3. Create the data directory, install the panic hook and the unhandled-exception filter. Both release any virtual modifiers. The panic hook appends the time, the thread name and `file:line` to `crash.log`, never the panic message.
 4. Load `settings.json` (damaged file moved to `settings.damaged.json`, newer-schema file loaded read-only) and `apps.json`.
 5. Create the hidden launcher window and its edit control.
 6. Start the `orbit-data` thread (opens the store and migrates there).
@@ -190,7 +190,7 @@ Default data directory: `%LOCALAPPDATA%\Orbit` (falls back to `%USERPROFILE%\App
 | `icons/icon-stamps.json`, `icons/icons-read` | indexer child | What each app icon was read from (a packaged app's folder, or the program's time and size), and when every icon was last read. An icon is read again when its stamp changes, and all of them once a day. |
 | `extensions/<id>/` | UI thread | Extensions added from Settings, each a copy of its folder. See [EXTENSIONS.md](EXTENSIONS.md). |
 | `extension-data/<id>/` | the extension itself | Wherever an extension keeps its own things, given to it as `ORBIT_EXTENSION_DATA`. |
-| `crash.log` | panic hook | Thread name and source location of panics. |
+| `crash.log` | panic hook | Time (Unix seconds), thread name and source location of panics. |
 | `*.tmp` | atomic writers | Transient; a write goes to a `.tmp` file and is renamed. |
 
 Outside the data directory: an optional `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value named `Orbit` when "launch at login" is on, and export folders under `Documents`. Formats are in [DATA_PORTABILITY.md](DATA_PORTABILITY.md); what is stored and how to delete it is in [PRIVACY.md](PRIVACY.md).

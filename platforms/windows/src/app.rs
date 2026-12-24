@@ -224,6 +224,10 @@ pub struct Preview {
     pub marked: bool,
     /// Times drawing it instead, into this text file. See `bench_frames`.
     pub bench: Option<PathBuf>,
+    /// Draws at this scale, such as 200 for 200%, or at the screen's own for 0.
+    pub scale: u32,
+    /// Draws in this colour scheme, instead of the one in the settings.
+    pub theme: Option<orbit_core::settings::Appearance>,
     pub step: u32,
 }
 
@@ -406,6 +410,8 @@ pub struct App {
     web_row_waiting: Option<String>,
     /// Apps with open windows. Forgotten each time the launcher opens.
     running_apps: Option<launch::RunningApps>,
+    /// Those apps while they're still being gathered, which starts as the launcher opens.
+    running_apps_coming: Option<std::thread::JoinHandle<launch::RunningApps>>,
     hotkey_override: Option<Chord>,
     suspended: bool,
     clip_listening: bool,
@@ -540,6 +546,14 @@ fn is_deferrable(message: u32) -> bool {
         WM_COMMAND | WM_ACTIVATE | WM_HOTKEY | WM_DPICHANGED | WM_CLIPBOARDUPDATE | WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED | WM_PAINT
             | WM_POWERBROADCAST | WM_WTSSESSION_CHANGE | WM_DISPLAYCHANGE | WM_TIMER | WM_ENDSESSION
     ) || (WM_APP..0xC000).contains(&message)
+}
+
+/// Lets go of everything once the message loop has ended. Left for the thread to take apart as it
+/// exits, its windows were still sent messages, and those looked for an app that was half gone:
+/// a panic in crash.log on every quit.
+pub fn shut_down() {
+    let app = APP.with(|cell| cell.borrow_mut().take());
+    drop(app);
 }
 
 pub unsafe extern "system" fn main_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -973,6 +987,9 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
     if options.preview.is_none() {
         settings.launch_at_login = launch_at_login_registered();
     }
+    if let Some(theme) = options.preview.as_ref().and_then(|preview| preview.theme) {
+        settings.appearance = theme;
+    }
     let first_run = !settings.onboarded;
     let apps = indexer::load_index(&options.data_dir);
     let needs_index = apps.is_none();
@@ -993,7 +1010,10 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         if RegisterClassExW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let dpi = GetDpiForSystem();
+        let dpi = match &options.preview {
+            Some(preview) if preview.scale > 0 => 96 * preview.scale.clamp(50, 400) / 100,
+            _ => GetDpiForSystem(),
+        };
         let visible_rows = settings.launcher.max_visible_rows.clamp(3, 12) as i32;
         let (panel_width, height) = ui::window_size(dpi, visible_rows);
         let (width, frame_height) = ui::frame_size(dpi, (panel_width, height));
@@ -1161,6 +1181,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             can_undo_trash: false,
             web_row_waiting: None,
             running_apps: None,
+            running_apps_coming: None,
             hotkey_override: options.hotkey_override,
             suspended: false,
             clip_listening: false,
@@ -2164,6 +2185,7 @@ impl App {
     /// The hot path. See docs/PERFORMANCE_BUDGET.md for what each timestamp means.
     pub fn show(&mut self, scope: Scope, source: &str, t0: i64) {
         self.running_apps = None;
+        self.running_apps_coming = None;
         let mut times = ShowTimes { t0, ..Default::default() };
         unsafe {
             if !self.visible {
@@ -2250,6 +2272,11 @@ impl App {
             }
             let _ = KillTimer(Some(self.main), TIMER_TRIM);
         }
+        // The first letter typed marks the apps that are open. Looking through every window takes
+        // longer than the search does, so it's done while the first key is still on its way.
+        if self.settings.launcher.focus_running_app {
+            self.running_apps_coming = std::thread::Builder::new().name("running-apps".into()).spawn(launch::RunningApps::gather).ok();
+        }
         self.restart_caret();
         self.metrics.record_show(source, times);
         if self.preview.is_none() && self.link_icons_at.is_some_and(|at| at.elapsed() >= LINK_ICONS_AGAIN) {
@@ -2326,10 +2353,13 @@ impl App {
     }
 
     /// Gives memory back once the launcher has been closed a while. What's kept to draw quickly
-    /// goes too, and is quick to make again.
+    /// stays, out of the working set with everything else, unless memory is short: making it all
+    /// again was most of what the next open took.
     fn trim_while_hidden(&mut self) {
         if !self.visible {
-            forget_drawing();
+            if self.settings.low_resource_mode || self.shed_active {
+                forget_drawing();
+            }
             // Freed memory stays with the heap until it's asked to give whole free blocks back.
             unsafe {
                 if let Ok(heap) = windows::Win32::System::Memory::GetProcessHeap() {
@@ -4977,6 +5007,7 @@ impl App {
         if self.menu.is_none() {
             self.view.visible_rows = self.list_rows();
         }
+        self.view.waiting = false;
         let scope = self.view.scope.clone();
         if !matches!(scope, Scope::LinkArgs { .. } | Scope::Actions { .. }) {
             self.link_args = None;
@@ -5298,7 +5329,8 @@ impl App {
         }
 
         if self.running_apps.is_none() && self.settings.launcher.focus_running_app {
-            self.running_apps = Some(launch::RunningApps::gather());
+            let gathered = self.running_apps_coming.take().and_then(|coming| coming.join().ok());
+            self.running_apps = Some(gathered.unwrap_or_else(launch::RunningApps::gather));
         }
         self.catalog.index.search(q, ROW_LIMIT, &mut self.scratch, &mut self.hits);
         self.push_hits();
@@ -5317,6 +5349,7 @@ impl App {
         if self.view.rows.is_empty() {
             if searches_data {
                 self.web_row_waiting = Some(q.to_string());
+                self.view.waiting = true;
             } else {
                 self.push_web_row(q);
             }
@@ -5337,7 +5370,8 @@ impl App {
         if let Some(link) = self.settings.links.iter().find(|link| link.url.contains("{query}")) {
             let url = fill_url_template(&link.url, q);
             let mut row = Row::op(format!("{} for “{q}”", link.name), "", GLYPH_WEB, Op::OpenUrl(url));
-            row.kind = "Web";
+            row.kind = crate::rows::KIND_FALLBACK;
+            row.accessory = Some("Web".into());
             // Above any files, which always come last.
             let at = self.root_files_start();
             self.view.rows.insert(at, row);
@@ -5486,6 +5520,7 @@ impl App {
             self.view.rows.push(Row::info("Clipboard history is off", "Nothing you copy is recorded", GLYPH_INFO));
             return;
         }
+        self.view.waiting = true;
         self.worker.search(self.seq, data_scope, query.to_string(), 200);
     }
 
@@ -5621,6 +5656,7 @@ impl App {
     fn merge_results(&mut self, scope: DataScope, query: &str, rows: Vec<DataRow>) {
         let now = now_unix();
         let converted = rows.into_iter().map(|row| data_row(row, now));
+        self.view.waiting = false;
         match scope {
             DataScope::Root => {
                 // A menu may have opened since this search started.
@@ -6319,6 +6355,7 @@ impl App {
                 };
                 // It's no longer running, so its row stops saying so.
                 self.running_apps = None;
+                self.running_apps_coming = None;
                 self.refresh_results();
                 self.report(&message);
             }

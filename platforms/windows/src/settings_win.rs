@@ -4285,10 +4285,16 @@ fn keep_focus(s: &mut State) {
 /// give it to. Given the window, and not its state, which it only takes to read what was kept:
 /// the control that gets the keyboard and the window are told there and then, and take it.
 fn give_focus_back(root: HWND) -> bool {
-    let Some(kept) = state(root).map(|s| std::mem::take(&mut s.focus_kept)) else { return false };
+    let Some((kept, instead)) = state(root).map(|s| (std::mem::take(&mut s.focus_kept), first_stop(s, s.page).unwrap_or(s.list))) else { return false };
     unsafe {
         if IsChild(root, kept).as_bool() && IsWindowVisible(kept).as_bool() && IsWindowEnabled(kept).as_bool() {
             let _ = SetFocus(Some(kept));
+            return true;
+        }
+        // Its page was changed while the window was away, as by Manage Extensions in the launcher.
+        // The keyboard goes to the page that's there now, not to the window and nothing in it.
+        if IsChild(root, kept).as_bool() {
+            let _ = SetFocus(Some(instead));
             return true;
         }
     }
@@ -7942,6 +7948,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.note("The game gets the keys while it fills the screen.");
         b.end_card();
         b.caption("Apps that keep this shortcut for themselves");
+        b.note("Hotkeys you give to an app or a command still work in them.");
         let (launcher_edit, _, launcher_list) = build_picker(&mut b, PICKER_LAUNCHER);
 
         b.heading("In the launcher");
@@ -10089,6 +10096,19 @@ pub fn preview_selfcheck() -> Vec<String> {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
             routed(30);
             check("a click on the window's own minimise button keeps the box's place too", small && !IsIconic(root).as_bool() && GetFocus() == s.find, format!("minimised {small}, focus {:?}", GetFocus()));
+            // Another page was opened while it was minimised: the keyboard is on that page.
+            select_page(s, PAGE_GENERAL);
+            routed(10);
+            let start = first_stop(s, PAGE_GENERAL).unwrap_or_default();
+            forms::focus(start);
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None);
+            routed(30);
+            select_page(s, PAGE_HOTKEYS);
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            let now = GetFocus();
+            check("a page changed while it was minimised has the keyboard once it's back", IsChild(root, now).as_bool() && IsWindowVisible(now).as_bool() && now != start, format!("was {start:?}, is {now:?}"));
             // The right button there presses nothing, so it's a press somewhere else.
             forms::focus(s.find);
             let _ = PostMessageW(Some(root), WM_RBUTTONDOWN, WPARAM(2), on_it);
