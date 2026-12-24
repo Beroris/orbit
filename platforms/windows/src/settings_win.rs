@@ -10102,14 +10102,17 @@ pub fn preview_selfcheck() -> Vec<String> {
             routed(10);
             let start = first_stop(s, PAGE_GENERAL).unwrap_or_default();
             forms::focus(start);
+            // As the app's loop notes it, once a key or a click has put it there.
+            focus_moved(root);
             SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None);
             routed(30);
+            let kept = s.focus_kept == start;
             select_page(s, PAGE_HOTKEYS);
             SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
             routed(30);
             let now = GetFocus();
-            check("a page changed while it was minimised has the keyboard once it's back", IsChild(root, now).as_bool() && IsWindowVisible(now).as_bool() && now != start, format!("was {start:?}, is {now:?}"));
+            check("a page changed while it was minimised has the keyboard once it's back", kept && Some(now) == first_stop(s, PAGE_HOTKEYS), format!("was {start:?}, kept {kept}, is {now:?}, the page starts at {:?}", first_stop(s, PAGE_HOTKEYS)));
             // The right button there presses nothing, so it's a press somewhere else.
             forms::focus(s.find);
             let _ = PostMessageW(Some(root), WM_RBUTTONDOWN, WPARAM(2), on_it);

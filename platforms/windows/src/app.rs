@@ -410,8 +410,6 @@ pub struct App {
     web_row_waiting: Option<String>,
     /// Apps with open windows. Forgotten each time the launcher opens.
     running_apps: Option<launch::RunningApps>,
-    /// Those apps while they're still being gathered, which starts as the launcher opens.
-    running_apps_coming: Option<std::sync::mpsc::Receiver<launch::RunningApps>>,
     hotkey_override: Option<Chord>,
     suspended: bool,
     clip_listening: bool,
@@ -1181,7 +1179,6 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             can_undo_trash: false,
             web_row_waiting: None,
             running_apps: None,
-            running_apps_coming: None,
             hotkey_override: options.hotkey_override,
             suspended: false,
             clip_listening: false,
@@ -2185,7 +2182,6 @@ impl App {
     /// The hot path. See docs/PERFORMANCE_BUDGET.md for what each timestamp means.
     pub fn show(&mut self, scope: Scope, source: &str, t0: i64) {
         self.running_apps = None;
-        self.running_apps_coming = None;
         let mut times = ShowTimes { t0, ..Default::default() };
         unsafe {
             if !self.visible {
@@ -2271,16 +2267,6 @@ impl App {
                 times.t2_composed = qpc();
             }
             let _ = KillTimer(Some(self.main), TIMER_TRIM);
-        }
-        // The first letter typed marks the apps that are open. Looking through every window takes
-        // longer than the search does, so it's done while the first key is still on its way.
-        // A search kept from last time has already had to look.
-        if self.settings.launcher.focus_running_app && self.running_apps.is_none() {
-            let (send, coming) = std::sync::mpsc::channel();
-            let started = std::thread::Builder::new().name("running-apps".into()).spawn(move || {
-                let _ = send.send(launch::RunningApps::gather());
-            });
-            self.running_apps_coming = started.is_ok().then_some(coming);
         }
         self.restart_caret();
         self.metrics.record_show(source, times);
@@ -5335,8 +5321,7 @@ impl App {
         }
 
         if self.running_apps.is_none() && self.settings.launcher.focus_running_app {
-            let gathered = self.running_apps_coming.take().and_then(|coming| coming.recv_timeout(std::time::Duration::from_millis(100)).ok());
-            self.running_apps = Some(gathered.unwrap_or_else(launch::RunningApps::gather));
+            self.running_apps = Some(launch::RunningApps::gather());
         }
         self.catalog.index.search(q, ROW_LIMIT, &mut self.scratch, &mut self.hits);
         self.push_hits();
@@ -6361,7 +6346,6 @@ impl App {
                 };
                 // It's no longer running, so its row stops saying so.
                 self.running_apps = None;
-                self.running_apps_coming = None;
                 self.refresh_results();
                 self.report(&message);
             }
