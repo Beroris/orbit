@@ -222,6 +222,8 @@ pub struct Preview {
     pub typed: Option<String>,
     /// Whether what's typed is drawn selected.
     pub marked: bool,
+    /// Times drawing it instead, into this text file. See `bench_frames`.
+    pub bench: Option<PathBuf>,
     pub step: u32,
 }
 
@@ -2778,6 +2780,9 @@ impl App {
                 if let Some(frame) = &self.frame {
                     let _ = frame.write_raw(&preview.out);
                 }
+                if let Some(path) = &preview.bench {
+                    let _ = std::fs::write(path, self.bench_frames());
+                }
                 unsafe { PostQuitMessage(0) };
                 return;
             }
@@ -2787,6 +2792,57 @@ impl App {
         unsafe {
             let _ = SetTimer(Some(self.main), TIMER_PREVIEW, 500, None);
         }
+    }
+
+    /// How long the frame on show takes to draw and hand to Windows: again, as while typing or
+    /// moving; as the launcher opens; and as it opens after sitting closed long enough to have
+    /// given its memory back. Nothing is shown, so this can run while someone uses the PC.
+    fn bench_frames(&mut self) -> String {
+        fn line(name: &str, mut ms: Vec<f64>) -> String {
+            ms.sort_by(f64::total_cmp);
+            let at = |p: f64| ms[((ms.len() - 1) as f64 * p).round() as usize];
+            format!("{name}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms, {} samples\n", at(0.5), at(0.95), at(1.0), ms.len())
+        }
+        let ms = |from: Instant| from.elapsed().as_secs_f64() * 1000.0;
+        let mut frame = |app: &mut App| {
+            let start = Instant::now();
+            ui::render(app);
+            if let Some(frame) = &app.frame {
+                frame.present(app.main, None);
+            }
+            ms(start)
+        };
+        let mut out = String::new();
+        out += &line("drawn again", (0..400).map(|_| frame(self)).collect());
+        let mut opened = |app: &mut App, trim: bool, times: usize| {
+            let mut all = Vec::new();
+            for _ in 0..times {
+                app.motion.settle();
+                app.backbuffer = None;
+                app.frame = None;
+                if trim {
+                    app.visible = false;
+                    app.trim_while_hidden();
+                    app.visible = true;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                all.push(frame(app));
+            }
+            all
+        };
+        out += &line("opened", opened(self, false, 100));
+        out += &line("opened after idle", opened(self, true, 60));
+        out += &line(
+            "looking for running apps",
+            (0..60)
+                .map(|_| {
+                    let start = Instant::now();
+                    std::hint::black_box(launch::RunningApps::gather());
+                    ms(start)
+                })
+                .collect(),
+        );
+        out
     }
 
     // --- Hotkeys and input ----------------------------------------------------------------
