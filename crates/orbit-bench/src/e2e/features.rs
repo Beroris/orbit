@@ -3188,6 +3188,8 @@ fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink:
     report.check("a picture pastes promptly after copying from Orbit's search box", own_copy.is_some_and(|ms| ms < 800.0) as u32, 1);
     if let Some(ms) = own_copy {
         report.add("pasting a large picture: after copying from Orbit's search box", ms, "ms", false);
+        let left = settled(&session) - after_kb[0];
+        report.check("nor is that one kept in memory", (left < MOST_KB) as u32, 1);
     }
 
     // Two different ones, the second as soon as the first is there.

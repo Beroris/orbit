@@ -672,6 +672,14 @@ No embedded web server, driver or privileged daemon, as the brief requires. It a
 
 **Cost.** The first results typed after a pause are drawn afresh, as is a list opened by its own hotkey, or a search kept from last time.
 
+## A brief process of its own puts big pictures on the clipboard
+
+**Decision.** Pasting or copying a stored picture of 2 MB or more starts `orbit --put-picture`, which puts it on the clipboard and ends. If that fails, crashes or takes over a second, Orbit does it itself.
+
+**Why.** Windows leaves the process that puts something on the clipboard holding a copy of it, until something else is copied, and offers no way to let go of it sooner. For a screenshot that was 14 MB. The owner asked that a copied picture not stay in memory.
+
+**Cost.** About 30 to 40 ms more for a big picture, mostly for the process to start. Smaller ones aren't worth that, so they stay in memory until the next copy.
+
 ## Cards under the search box
 
 **Decision.** While nothing is typed on the home search, a row of up to four cards can sit between the search box and the list: Weather, Now Playing, Timer and Notes. The row is 12 units wide and always full: a card is 3, 4, 6, 8, 9 or all 12 units, adding or removing one shares the row evenly, and making one wider takes the room from its nearest neighbours. A card shows more as it grows: Weather adds the day's high and low and then the coming hours, Now Playing adds its buttons, Notes adds a second and third note. The row is empty until "Manage Widgets" adds a card, and "Show or Hide Widgets" or Settings → General puts it away without forgetting it. The cards take the room of two results, so the launcher is no taller, and a launcher set too short to leave three results shows none. Up from the first result moves onto the cards, Left and Right between them, Down back; Enter opens the card's own view, Space plays, pauses or starts, and Ctrl+K or a right click lists everything else, including moving, resizing and removing. Typing anything puts them away. The card with the keys takes the same fill a selected result has. With the Spotlight extension on, Enter on the Now Playing card opens Play on Spotlight when nothing is playing, and the card's menu has it always, with Like This Song and Toggle Shuffle when the music is Spotlight's. With music playing, Enter and Space play and pause. The card's buttons act when the mouse button goes down, and play or pause changes its symbol at once, before the app has answered. A key held down on a card is one press: Windows says which key-downs are repeats, and those are left alone.

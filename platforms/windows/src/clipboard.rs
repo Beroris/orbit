@@ -80,10 +80,11 @@ impl ClipboardGuard {
 }
 
 impl ClipboardGuard {
-    /// Opens the clipboard and closes it again, if nobody has it open.
-    fn touch() -> bool {
-        let Some(_open) = hold() else { return false };
-        unsafe { OpenClipboard(None).is_ok() && CloseClipboard().is_ok() }
+    /// The same with one try, for when someone is waiting.
+    fn open_now() -> Option<ClipboardGuard> {
+        let open = hold()?;
+        unsafe { OpenClipboard(None) }.ok()?;
+        Some(ClipboardGuard { wrote: std::cell::Cell::new(false), _open: open })
     }
 
     /// Notes that this write is Orbit's own. The number to remember only exists after closing,
@@ -202,7 +203,7 @@ pub fn capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
     let captured = read_capture(limits);
     // This has a thread to itself, and every other clipboard program looks at the same moment, so
     // it's worth a few tries.
-    let_go_of_copy(|| ClipboardGuard::open().is_some());
+    let_go_of_copy(ClipboardGuard::open);
     captured
 }
 
@@ -222,10 +223,13 @@ unsafe fn read_size(global: HGLOBAL) -> usize {
 
 /// Windows' own copy of what's read stays in this process after the clipboard is closed: a
 /// screenshot left 13 MB behind until something else was copied. Opening the clipboard again lets it
-/// go, which `reopen` does. If another program has it all that time, the next read will.
-fn let_go_of_copy(reopen: fn() -> bool) {
-    if READ_BIG.swap(false, Ordering::Relaxed) && !reopen() {
-        READ_BIG.store(true, Ordering::Relaxed);
+/// go. If another program has it all that time, the next read will. The note is cleared while the
+/// clipboard is open, so it can't be one another thread's read has just made.
+fn let_go_of_copy(reopen: fn() -> Option<ClipboardGuard>) {
+    if READ_BIG.load(Ordering::Relaxed)
+        && let Some(_open) = reopen()
+    {
+        READ_BIG.store(false, Ordering::Relaxed);
     }
 }
 
@@ -605,7 +609,7 @@ pub fn take_text() -> Option<String> {
 fn read_text_from(even_kept_back: bool) -> Option<String> {
     let text = read_text_now(even_kept_back);
     // Someone may be waiting for this text, so one try.
-    let_go_of_copy(ClipboardGuard::touch);
+    let_go_of_copy(ClipboardGuard::open_now);
     text
 }
 

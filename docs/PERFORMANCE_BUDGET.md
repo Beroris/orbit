@@ -121,13 +121,40 @@ Measured on 2026-12-24 in a Windows 11 virtual machine (4 of a Ryzen 5 2600's th
 | Search over 100,000 items | 2.61 ms (2.57–2.69) | 1.44 ms (1.41–1.46) | 4 |
 | The same, p95 | 7.41 ms (7.11–7.77) | 3.01 ms (2.88–3.02) | 4 |
 | Search over 10,000 items | 0.27 ms (0.27–0.28) | 0.17 ms (0.17–0.17) | 4 |
-| Private memory while idle | 12.4 MB (12.1–12.4) | 15.0 MB (13.7–15.6) | 3 |
+| Private memory while idle | 12.5 MB (12.4–13.2) | 8.4 MB (8.2–8.6) | 3 and 2 |
 | Working set while idle | 2.7 MB | 2.7 MB | 3 |
 | Quit | 3.2 s | 0.03 s | 3 |
 
-Two costs went. The trim used to throw away the text, symbols and shadow already drawn, which the next open had to make again; now they stay, for about 2.7 MB more private memory (see [DECISIONS.md](DECISIONS.md)). And a full list of results no longer has every remaining item checked for the kinds of match worth least. Quitting took three seconds because Orbit's state was taken apart after its thread had begun to end, which panicked.
+Two costs went. The trim used to throw away the text and symbols already drawn, which the next open had to make again. Now what the home search draws as it opens stays, and only that: keeping everything left 15.0 MB while idle (see [DECISIONS.md](DECISIONS.md)). And a full list of results no longer has every remaining item checked for the kinds of match worth least. Quitting took three seconds because Orbit's state was taken apart after its thread had begun to end, which panicked.
+
+The memory row was measured later the same day than the rows above it, on a smaller virtual machine beside two busy ones, with the changes below in. Opening after the trim was 7.23 ms in 1.9.0 and 3.96 ms after in the quietest round there.
 
 Typing to a drawn frame, an open soon after the last, idle CPU (at most one tick of the clock it is counted with) and idle disk writes (none) didn't change. After 600 opens in a row, private memory was 7.0 MB in 1.9.0 and 7.1 MB after, one run each.
+
+## Copied pictures
+
+Measured on 2026-12-24 with `orbit-bench pictures`, on the smaller virtual machine. Private memory is the median of 3 runs, half a second after the trim. The picture is 2560x1440 (14 MB).
+
+| Private memory | 1.9.0 | After |
+|---|---:|---:|
+| Before any | 4.5 MB | 4.2 MB |
+| After the emoji list | 7.1 MB | 5.1 MB |
+| After copying a large picture | 21.2 MB | 5.2 MB |
+| After copying five more | 20.8 MB | 5.2 MB |
+| After copying 14 MB of text, too long to keep | 21.7 MB | 6.1 MB |
+| After pasting a large picture from history | 22.6 MB | 7.0 MB |
+
+Windows leaves a copy of what's read from the clipboard, or put on it, in the process that did so. Orbit opens the clipboard once more after reading something big, which lets go of the first kind. Nothing lets go of the second, so another process puts big pictures there and ends.
+
+| Enter to Ctrl+V reaching the window, quietest round | 1.9.0 | After |
+|---|---:|---:|
+| 200x160 picture | 9.7 ms | 10.5 ms |
+| 640x480 picture | 10.4 ms | 10.8 ms |
+| 2560x1440 picture | 27 ms | 56 ms |
+| The same, the first after Orbit starts | 22 ms | 61 ms |
+| The same, when the other process hangs | | 1.1 s |
+
+With two other virtual machines busy, the large picture took 92 to 105 ms in 1.9.0 and 150 to 195 ms after. Starting the other process took 25 ms on a desktop PC (Ryzen 5 5600X).
 
 ## Method
 
