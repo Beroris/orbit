@@ -10720,10 +10720,12 @@ mod tests {
         let (github, weather) = (at_of(BuiltinExt::GitHub), at_of(BuiltinExt::Weather));
         let rows = extension_rows(&items, &entries, &settings, "", |_| false);
         assert_eq!(rows[0], SearchRow::Header(COLUMN_TITLES), "the column titles come first");
-        assert_eq!(rows.len(), 1 + entries.len(), "with every one closed, no commands show");
+        // Spotlight has a row only on a PC that has it.
+        let shown = entries.iter().filter(|entry| entry.builtin != Some(BuiltinExt::Spotlight) || crate::spotlight::installed()).count();
+        assert_eq!(rows.len(), 1 + shown, "with every one closed, no commands show");
         settings.extensions.github = true;
         let rows = extension_rows(&items, &entries, &settings, "", |_| false);
-        assert_eq!(rows.len(), 1 + entries.len(), "and turning one on doesn't open it by itself");
+        assert_eq!(rows.len(), 1 + shown, "and turning one on doesn't open it by itself");
         let rows = extension_rows(&items, &entries, &settings, "", |e| e == github || e == weather);
         let at = rows.iter().position(|row| *row == SearchRow::Extension(github)).unwrap();
         assert!(rows[at + 1..at + 5].iter().all(|row| matches!(row, SearchRow::Item(item) if items[*item].group_name == "GitHub")), "an open one has its four commands under it");
