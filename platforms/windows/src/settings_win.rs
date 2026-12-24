@@ -9085,7 +9085,8 @@ pub fn preview_selfcheck() -> Vec<String> {
         refresh_table(s, TABLE_EXTENSIONS);
         let ext_row = |s: &State, ext: BuiltinExt| s.tables[TABLE_EXTENSIONS].rows.iter().position(|row| matches!(row, SearchRow::Extension(e) if s.ext_entries[*e].builtin == Some(ext)));
         let shown = s.tables[TABLE_EXTENSIONS].rows.iter().filter(|row| matches!(row, SearchRow::Extension(_))).count();
-        check("the Extensions table lists every extension", shown == s.ext_entries.len() && s.tables[TABLE_EXTENSIONS].rows.first() == Some(&SearchRow::Header(COLUMN_TITLES)), format!("{shown} of {}", s.ext_entries.len()));
+        let expected = s.ext_entries.iter().filter(|entry| entry.builtin != Some(BuiltinExt::Spotlight) || crate::spotlight::installed()).count();
+        check("the Extensions table lists every extension", shown == expected && s.tables[TABLE_EXTENSIONS].rows.first() == Some(&SearchRow::Header(COLUMN_TITLES)), format!("{shown} of {expected}"));
         let github_was = s.base.extensions.github;
         if let Some(github) = ext_row(s, BuiltinExt::GitHub) {
             if github_was {
@@ -10733,7 +10734,7 @@ mod tests {
         assert!(matches!(rows[at + 1], SearchRow::Item(item) if items[item].group_name == "Weather"), "and one with a single command has it under it too");
         settings.extensions.github = false;
         let rows = extension_rows(&items, &entries, &settings, "", |e| e == github);
-        assert_eq!(rows.len(), 1 + entries.len() + 4, "one that's off still opens, to show what it has");
+        assert_eq!(rows.len(), 1 + shown + 4, "one that's off still opens, to show what it has");
         let rows = extension_rows(&items, &entries, &settings, "starred", |e| e == github);
         assert_eq!(rows.len(), 3, "a command's name finds its extension, with just that command: {rows:?}");
         let rows = extension_rows(&items, &entries, &settings, "starred", |_| false);
