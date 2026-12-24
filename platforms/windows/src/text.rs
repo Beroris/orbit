@@ -295,7 +295,7 @@ fn width_bytes(text: &str) -> usize {
     text.len() + 16
 }
 
-/// Past this, the cache starts again. A frame's text takes a few hundred kilobytes at most.
+/// Past this, all but what opening the launcher draws goes. A frame's text takes a few hundred kilobytes at most.
 const CACHE_MOST_BYTES: usize = 3 << 20;
 
 thread_local! {
@@ -325,7 +325,7 @@ pub fn opening_began() {
     OPENING.with(|opening| opening.set((opening.get().0.wrapping_add(1).max(1), true)));
 }
 
-/// Something was pressed, or the launcher closed: what's drawn now isn't part of opening it.
+/// Something was pressed, another list was opened, or the launcher closed: what's drawn now isn't part of opening it.
 pub fn opening_over() {
     OPENING.with(|opening| opening.set((opening.get().0, false)));
 }
@@ -451,7 +451,7 @@ fn crop(plain: Vec<u8>, marked: Vec<u8>, width: i32, height: i32) -> Drawn {
         }
     }
     if x1 <= x0 || y1 <= y0 {
-        return Drawn { x: 0, y: 0, width: 0, height: 0, plain: Vec::new(), marked: Vec::new() };
+        return Drawn { x: 0, y: 0, width: 0, height: 0, plain: Vec::new(), marked: Vec::new(), opening: mark_opening(0) };
     }
     let cut = |plane: &[u8]| -> Vec<u8> {
         if plane.is_empty() {
@@ -459,7 +459,15 @@ fn crop(plain: Vec<u8>, marked: Vec<u8>, width: i32, height: i32) -> Drawn {
         }
         (y0..y1).flat_map(|y| plane[y * w + x0..y * w + x1].iter().copied()).collect()
     };
-    Drawn { x: x0 as i32, y: y0 as i32, width: (x1 - x0) as i32, height: (y1 - y0) as i32, plain: cut(&plain), marked: cut(&marked) }
+    Drawn {
+        x: x0 as i32,
+        y: y0 as i32,
+        width: (x1 - x0) as i32,
+        height: (y1 - y0) as i32,
+        plain: cut(&plain),
+        marked: cut(&marked),
+        opening: mark_opening(0),
+    }
 }
 
 /// Blends a line kept by [`capture_line`] into its box, cut off at the box's edges.

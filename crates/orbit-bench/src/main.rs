@@ -1,6 +1,6 @@
 //! `orbit-bench`: measures Orbit and fails if it got slower or larger.
 //!
-//!   orbit-bench [core] [data] [e2e] [features] [--out DIR] [--name NAME] [--baseline FILE]
+//!   orbit-bench [core] [data] [e2e] [features] [pictures] [--out DIR] [--name NAME] [--baseline FILE]
 //!               [--write-baseline FILE] [--orbit PATH] [--opens N] [--idle-secs N]
 //!               [--records N] [--pressure-mb N] [--real-app NAME:PROCESS] [--work-dir DIR]
 //!
@@ -111,7 +111,7 @@ fn main() {
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| panic!("{arg} needs a value"));
         match arg.as_str() {
-            "core" | "data" | "e2e" | "features" => suites.push(arg.clone()),
+            "core" | "data" | "e2e" | "features" | "pictures" => suites.push(arg.clone()),
             "--out" => out_dir = PathBuf::from(value()),
             "--name" => name = value(),
             "--baseline" => baseline = Some(PathBuf::from(value())),
@@ -157,9 +157,9 @@ fn main() {
         match suite.as_str() {
             "core" => core_bench::run(&mut report, 200),
             "data" => data_bench::run(&mut report, &std::env::temp_dir().join("orbit-bench-data")),
-            "features" => {
+            "features" | "pictures" => {
                 #[cfg(windows)]
-                e2e::features::run(
+                (if suite == "pictures" { e2e::features::run_pictures } else { e2e::features::run })(
                     &mut report,
                     &E2eOptions {
                         orbit: orbit.clone().unwrap_or_else(|| exe_dir.join("orbit.exe")),

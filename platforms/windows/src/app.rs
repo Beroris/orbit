@@ -2332,15 +2332,18 @@ impl App {
             // A list of what's in someone's vault isn't left lying around to come back with, and the
             // emoji list is big enough to be worth letting go of.
             self.view.scope = Scope::Root;
-            // Cleared, the emoji list would keep its room for thousands of rows.
-            self.view.rows = Vec::new();
-            self.view.static_rows = Vec::new();
+            self.view.rows.clear();
+            self.view.static_rows.clear();
             self.view.grid = None;
-            self.emoji_table = Vec::new();
-            self.emoji_cache = HashMap::new();
             self.view.last_query = Some(String::new());
             self.set_query_text("");
         }
+        // The emoji list may have been left for another before closing, and its room for thousands of
+        // rows stays with whatever list came after it. It's all made again when it's next opened.
+        self.emoji_table = Vec::new();
+        self.emoji_cache = HashMap::new();
+        self.view.rows.shrink_to_fit();
+        self.view.static_rows.shrink_to_fit();
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_CARET);
         }
@@ -2867,6 +2870,8 @@ impl App {
             }
             ms(start)
         };
+        // These frames stand for the launcher as it opens, which `show` would have said.
+        crate::text::opening_began();
         let mut out = String::new();
         out += &line("drawn again", (0..400).map(|_| frame(self)).collect());
         let opened = |app: &mut App, trim: bool, times: usize| {
@@ -4917,6 +4922,8 @@ impl App {
 
     /// Switches what the launcher shows. `keep_query` retains the current text.
     pub fn set_scope(&mut self, scope: Scope, keep_query: bool) {
+        // A shortcut can open another list over the home search with no key reaching it.
+        crate::text::opening_over();
         // Lists that arrive later start empty, not showing the last list's rows.
         if matches!(scope, Scope::Files | Scope::Extension { .. }) && scope != self.view.scope {
             self.view.rows.clear();
@@ -5174,9 +5181,9 @@ impl App {
             }
         };
         let place_of = |glyph: &str| table.iter().position(|entry| entry.glyph == glyph).map(|at| at as u16);
-        // Pinned and recent emoji are in the list twice, and each section has a title.
+        // Pinned and recent emoji are in the list twice, and there's room for each section's title.
         let kept = &self.settings.emoji;
-        let mut rows = Vec::with_capacity(table.len() + emoji::groups().len() + kept.pinned.len() + kept.recent.len() + 2);
+        let mut rows = Vec::with_capacity(table.len() + kept.pinned.len() + kept.recent.len() + 32);
         if query.trim().is_empty() {
             let mut section = |title: &str, glyphs: &[String]| {
                 let places: Vec<u16> = glyphs.iter().filter_map(|glyph| place_of(glyph)).filter(|&at| shown(at)).collect();
@@ -6088,6 +6095,7 @@ impl App {
     }
 
     fn push_view(&mut self) {
+        crate::text::opening_over();
         self.seq += 1; // results still on their way belong to the view being left
         self.ext_before_view = self.ext_requests;
         self.web_row_waiting = None;
@@ -7439,15 +7447,10 @@ impl App {
             }
             ClipKind::Image => {
                 let path = self.dir.join("clipboard-images").join(&blob);
-                // The worker made a PNG beside it for pasting. A bitmap alone still pastes.
-                let png = std::fs::read(path.with_extension("png")).ok();
-                match std::fs::read(&path) {
-                    Ok(bytes) if clipboard::write_dib(&bytes, png.as_deref()) => {
-                        if insert {
-                            self.start_paste();
-                        }
-                    }
-                    _ => self.report("That image is no longer available."),
+                if !clipboard::write_picture(&path) {
+                    self.report("That image is no longer available.");
+                } else if insert {
+                    self.start_paste();
                 }
             }
         }
@@ -8020,7 +8023,7 @@ fn data_row(row: DataRow, now: i64) -> Row {
 /// Returns freed heap memory to Windows, which the heap would otherwise keep for reuse. For when
 /// something big has gone or Orbit has been idle a while, not for while it's being used.
 pub(crate) fn release_free_heap() {
-    use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation};
     #[repr(C)]
     struct OptimizeInfo {
         version: u32,
@@ -8035,6 +8038,8 @@ pub(crate) fn release_free_heap() {
                 Some(&info as *const _ as *const _),
                 std::mem::size_of_val(&info),
             );
+            // That empties the heap's caches. This joins the free blocks up and gives back big ones.
+            HeapCompact(heap, HEAP_FLAGS(0));
         }
     }
 }

@@ -93,7 +93,7 @@ How long the launcher takes to draw one frame, before it's shown. Measured on 20
 | First frame after opening, actions menu | 7.71 ms | 3.03 ms |
 | A frame while the bottom edge moves | | 1.0 to 1.7 ms |
 
-Most of the time went on drawing symbols pixel by pixel and on laying out and rasterizing text on every frame. Both are now kept between frames (see [ARCHITECTURE.md](ARCHITECTURE.md)), which costs up to 3 MB for text, let go when the working set was trimmed (it now stays, see below). The three frames compared came out the same, byte for byte, as 1.3.1's. Showing the frame (`UpdateLayeredWindow`) takes about 0.1 ms on top.
+Most of the time went on drawing symbols pixel by pixel and on laying out and rasterizing text on every frame. Both are now kept between frames (see [ARCHITECTURE.md](ARCHITECTURE.md)), which costs up to 3 MB for text, let go when the working set was trimmed (now all but what opening draws, see below). The three frames compared came out the same, byte for byte, as 1.3.1's. Showing the frame (`UpdateLayeredWindow`) takes about 0.1 ms on top.
 
 The real window, from `orbit-bench e2e` on 2026-11-12 (Ryzen 5 5600X, 2560x1440 at 300 Hz), 1.3.1 then 1.4.0, one run each, p50:
 

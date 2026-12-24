@@ -75,6 +75,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     quit: bool,
     index_apps: bool,
+    /// Put this picture on the clipboard and end. See `clipboard::write_picture`.
+    put_picture: Option<PathBuf>,
     refresh_icons: bool,
     bench_log: Option<PathBuf>,
     hotkey: Option<Chord>,
@@ -104,6 +106,7 @@ fn parse_args() -> Args {
             // Closes the running Orbit, as the installer does before it replaces or removes it.
             "--quit" => args.quit = true,
             "--index-apps" => args.index_apps = true,
+            "--put-picture" => args.put_picture = iter.next().map(PathBuf::from),
             "--refresh-icons" => args.refresh_icons = true,
             "--bench-log" => args.bench_log = iter.next().map(PathBuf::from),
             "--hotkey" => {
@@ -289,6 +292,9 @@ fn main() {
     // Before anything global: no single-instance check, hook, hotkey or tray icon.
     if let Some(preview) = args.settings_preview {
         std::process::exit(settings_preview::run(preview, args.data_dir));
+    }
+    if let Some(file) = &args.put_picture {
+        std::process::exit(clipboard::run_put_picture(file));
     }
     // Setup and the uninstaller run before anything global, and never as the launcher.
     if args.uninstall {

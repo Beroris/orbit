@@ -8,15 +8,17 @@ use crate::hook::INJECTED_TAG;
 use crate::util::{exe_name, process_image_path, wide};
 use orbit_core::Settings;
 use orbit_data::{Formats, NewClip};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY,
@@ -48,6 +50,16 @@ struct ClipboardGuard {
     _open: MutexGuard<'static, ()>,
 }
 
+/// The lock on its own, if no other thread of Orbit's has the clipboard.
+fn hold() -> Option<MutexGuard<'static, ()>> {
+    match OPEN.try_lock() {
+        Ok(open) => Some(open),
+        // Nothing it guards can be left half done: the clipboard closes as a panic unwinds.
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl ClipboardGuard {
     fn open() -> Option<ClipboardGuard> {
         // Another process may hold the clipboard for a moment, and a clipboard tool can hold it for
@@ -55,13 +67,7 @@ impl ClipboardGuard {
         // off the launcher thread, or for a single user action. Orbit's own threads are waited for
         // the same way, with the same few tries, so a stuck one can't hang the launcher.
         for attempt in 0..7 {
-            let open = match OPEN.try_lock() {
-                Ok(open) => Some(open),
-                // Nothing it guards can be left half done: the clipboard closes as a panic unwinds.
-                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if let Some(open) = open
+            if let Some(open) = hold()
                 && unsafe { OpenClipboard(None) }.is_ok()
             {
                 return Some(ClipboardGuard { wrote: std::cell::Cell::new(false), _open: open });
@@ -76,7 +82,7 @@ impl ClipboardGuard {
 impl ClipboardGuard {
     /// Opens the clipboard and closes it again, if nobody has it open.
     fn touch() -> bool {
-        let Ok(_open) = OPEN.try_lock() else { return false };
+        let Some(_open) = hold() else { return false };
         unsafe { OpenClipboard(None).is_ok() && CloseClipboard().is_ok() }
     }
 
@@ -194,7 +200,9 @@ unsafe fn read_formats() -> Formats {
 /// straight to the data thread, and nothing here is ever logged.
 pub fn capture(limits: &CaptureLimits<'_>) -> Option<Capture> {
     let captured = read_capture(limits);
-    let_go_of_copy();
+    // This has a thread to itself, and every other clipboard program looks at the same moment, so
+    // it's worth a few tries.
+    let_go_of_copy(|| ClipboardGuard::open().is_some());
     captured
 }
 
@@ -214,9 +222,9 @@ unsafe fn read_size(global: HGLOBAL) -> usize {
 
 /// Windows' own copy of what's read stays in this process after the clipboard is closed: a
 /// screenshot left 13 MB behind until something else was copied. Opening the clipboard again lets it
-/// go. Nobody waits for that, and if someone else has the clipboard the next big read will do it.
-fn let_go_of_copy() {
-    if READ_BIG.swap(false, Ordering::Relaxed) && !ClipboardGuard::touch() {
+/// go, which `reopen` does. If another program has it all that time, the next read will.
+fn let_go_of_copy(reopen: fn() -> bool) {
+    if READ_BIG.swap(false, Ordering::Relaxed) && !reopen() {
         READ_BIG.store(true, Ordering::Relaxed);
     }
 }
@@ -424,9 +432,56 @@ pub fn clear_if_unchanged(sequence: u32) -> bool {
     true
 }
 
+/// Puts a picture from history on the clipboard. Whichever process does that is left holding a copy
+/// of it until something else is copied, and nothing lets go of it sooner, so for all but a small
+/// one it's a copy of Orbit that does this and then ends. If that doesn't work, Orbit does it.
+pub fn write_picture(file: &Path) -> bool {
+    let big = std::fs::metadata(file).is_ok_and(|about| about.len() >= BIG_READ as u64);
+    (big && write_picture_elsewhere(file)) || write_picture_here(file)
+}
+
+/// How long the other process may take. It needs a few hundredths of a second.
+const ELSEWHERE_MS: u32 = 1000;
+
+fn write_picture_elsewhere(file: &Path) -> bool {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    // Orbit's own reads wait until it's known which change to the clipboard was this one.
+    let Some(_open) = hold() else { return false };
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let before = unsafe { GetClipboardSequenceNumber() };
+    let Ok(mut child) = std::process::Command::new(exe).arg("--put-picture").arg(file).creation_flags(CREATE_NO_WINDOW.0).spawn() else {
+        return false;
+    };
+    if unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ELSEWHERE_MS) } != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    let Some(sequence) = child.wait().ok().and_then(|status| status.code()) else { return false };
+    // One that crashed ends with a number too, so it's only believed if it's true.
+    let sequence = sequence as u32;
+    let there = sequence != 0 && sequence != before && sequence == unsafe { GetClipboardSequenceNumber() } && has_format(CF_DIB.0 as u32);
+    if there {
+        OWN_WRITE_SEQ.store(sequence, Ordering::Relaxed);
+    }
+    there
+}
+
+/// `--put-picture`, in the other process. Its exit code is the clipboard's sequence number once the
+/// picture is there, or 0 if it couldn't be put there.
+pub fn run_put_picture(file: &Path) -> i32 {
+    if write_picture_here(file) { OWN_WRITE_SEQ.load(Ordering::Relaxed) as i32 } else { 0 }
+}
+
+fn write_picture_here(file: &Path) -> bool {
+    // The data thread made a PNG beside it for pasting. A bitmap alone still pastes.
+    let png = std::fs::read(file.with_extension("png")).ok();
+    std::fs::read(file).is_ok_and(|bytes| write_dib(&bytes, png.as_deref()))
+}
+
 /// Puts a picture on the clipboard as a bitmap, and as a PNG too when there is one. Browsers and
 /// apps built on them, such as Electron apps, paste the PNG and keep its transparency.
-pub fn write_dib(data: &[u8], png: Option<&[u8]>) -> bool {
+fn write_dib(data: &[u8], png: Option<&[u8]>) -> bool {
     let Some(guard) = ClipboardGuard::open() else {
         return false;
     };
@@ -508,7 +563,8 @@ pub fn take_text() -> Option<String> {
 
 fn read_text_from(even_kept_back: bool) -> Option<String> {
     let text = read_text_now(even_kept_back);
-    let_go_of_copy();
+    // Someone may be waiting for this text, so one try.
+    let_go_of_copy(ClipboardGuard::touch);
     text
 }
 
