@@ -411,7 +411,7 @@ pub struct App {
     /// Apps with open windows. Forgotten each time the launcher opens.
     running_apps: Option<launch::RunningApps>,
     /// Those apps while they're still being gathered, which starts as the launcher opens.
-    running_apps_coming: Option<std::thread::JoinHandle<launch::RunningApps>>,
+    running_apps_coming: Option<std::sync::mpsc::Receiver<launch::RunningApps>>,
     hotkey_override: Option<Chord>,
     suspended: bool,
     clip_listening: bool,
@@ -2274,8 +2274,13 @@ impl App {
         }
         // The first letter typed marks the apps that are open. Looking through every window takes
         // longer than the search does, so it's done while the first key is still on its way.
-        if self.settings.launcher.focus_running_app {
-            self.running_apps_coming = std::thread::Builder::new().name("running-apps".into()).spawn(launch::RunningApps::gather).ok();
+        // A search kept from last time has already had to look.
+        if self.settings.launcher.focus_running_app && self.running_apps.is_none() {
+            let (send, coming) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new().name("running-apps".into()).spawn(move || {
+                let _ = send.send(launch::RunningApps::gather());
+            });
+            self.running_apps_coming = started.is_ok().then_some(coming);
         }
         self.restart_caret();
         self.metrics.record_show(source, times);
@@ -2357,7 +2362,7 @@ impl App {
     /// again was most of what the next open took.
     fn trim_while_hidden(&mut self) {
         if !self.visible {
-            if self.settings.low_resource_mode || self.shed_active {
+            if self.check_memory_pressure() || self.settings.low_resource_mode {
                 forget_drawing();
             }
             // Freed memory stays with the heap until it's asked to give whole free blocks back.
@@ -2834,7 +2839,7 @@ impl App {
             format!("{name}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms, {} samples\n", at(0.5), at(0.95), at(1.0), ms.len())
         }
         let ms = |from: Instant| from.elapsed().as_secs_f64() * 1000.0;
-        let mut frame = |app: &mut App| {
+        let frame = |app: &mut App| {
             let start = Instant::now();
             ui::render(app);
             if let Some(frame) = &app.frame {
@@ -2844,7 +2849,7 @@ impl App {
         };
         let mut out = String::new();
         out += &line("drawn again", (0..400).map(|_| frame(self)).collect());
-        let mut opened = |app: &mut App, trim: bool, times: usize| {
+        let opened = |app: &mut App, trim: bool, times: usize| {
             let mut all = Vec::new();
             for _ in 0..times {
                 app.motion.settle();
@@ -5197,6 +5202,7 @@ impl App {
             // until they arrive, unless it's from another tab.
             self.view.rows.retain(|row| matches!(row.source, RowSource::Note { .. }) || row.primary == Some(Op::NewNote));
             self.view.async_insert_at = self.view.rows.len();
+            self.view.waiting = true;
             self.worker.search(self.seq, DataScope::Notes, q.to_string(), ROW_LIMIT);
             return;
         }
@@ -5329,7 +5335,7 @@ impl App {
         }
 
         if self.running_apps.is_none() && self.settings.launcher.focus_running_app {
-            let gathered = self.running_apps_coming.take().and_then(|coming| coming.join().ok());
+            let gathered = self.running_apps_coming.take().and_then(|coming| coming.recv_timeout(std::time::Duration::from_millis(100)).ok());
             self.running_apps = Some(gathered.unwrap_or_else(launch::RunningApps::gather));
         }
         self.catalog.index.search(q, ROW_LIMIT, &mut self.scratch, &mut self.hits);

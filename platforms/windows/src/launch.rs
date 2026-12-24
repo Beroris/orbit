@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EnumChildWindows, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE,
-    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, InternalGetWindowText,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindow, ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
@@ -164,10 +164,12 @@ unsafe extern "system" fn find_child(child: HWND, lparam: LPARAM) -> BOOL {
 }
 
 /// A window someone would call "the app": visible, titled, top-level, and not a tool palette.
+/// Sends no message, as asking for a title the usual way does for a window of Orbit's own: this
+/// runs on another thread while the one those windows belong to waits for it.
 fn is_app_window(hwnd: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool()
-            || GetWindowTextLengthW(hwnd) == 0
+            || InternalGetWindowText(hwnd, &mut [0u16; 2]) == 0
             || GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
             || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
         {

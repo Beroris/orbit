@@ -217,6 +217,8 @@ fn run(
                     Req::LoadIcon { hash, size } => {
                         reply(Resp::Icon { hash, size, pixels: load_icon(&dir, hash, size) })
                     }
+                    // Nothing can be found, but the list is told so and doesn't wait for good.
+                    Req::Search { seq, scope, query, .. } => reply(Resp::Results { seq, scope, query, rows: Vec::new() }),
                     Req::Shutdown => {
                         reply(Resp::Finished);
                         break;
@@ -239,7 +241,10 @@ fn run(
                 }
                 match search(&store, scope, &query, limit) {
                     Ok(rows) => reply(Resp::Results { seq, scope, query, rows }),
-                    Err(error) => reply(Resp::Failed(format!("Search failed: {error}"))),
+                    Err(error) => {
+                        reply(Resp::Results { seq, scope, query, rows: Vec::new() });
+                        reply(Resp::Failed(format!("Search failed: {error}")));
+                    }
                 }
             }
             Req::LoadIcon { hash, size } => {
