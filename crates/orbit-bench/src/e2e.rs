@@ -728,6 +728,8 @@ pub fn run(report: &mut Report, options: &E2eOptions) {
     // Start: launch to window existing and shortcut registered.
     let sink = Sink::start();
     let t_start = Instant::now();
+    // Only not waited for if its window never appears, and Windows leaves nothing behind for that.
+    #[allow(clippy::zombie_processes)]
     let child = Command::new(&options.orbit)
         .arg("--data-dir")
         .arg(&dir)

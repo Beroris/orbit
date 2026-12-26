@@ -1856,7 +1856,7 @@ fn app_picker(report: &mut Report, options: &E2eOptions, root: &Path, sink: &Sin
             if back {
                 press(VK_ESCAPE.0);
                 let name = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-                let added = saved_and_closed(&dir).is_some_and(|s| s.hyper.excluded_apps.iter().any(|entry| *entry == name));
+                let added = saved_and_closed(&dir).is_some_and(|s| s.hyper.excluded_apps.contains(&name));
                 report.check("app picker: Browse adds the program chosen", added as u32, 1);
             } else {
                 report.check("app picker: Browse adds the program chosen", 0, 1);
