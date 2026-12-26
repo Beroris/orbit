@@ -5,16 +5,22 @@
 //! the same one, the later change wins, on every device. Talking to the server is the platform's
 //! part: this module decides what the document says.
 //!
-//! Only what [`SCALARS`] and [`Kind`] name is shared. Everything else belongs to one device: its
-//! shortcuts and keyboard hooks, its screen, clipboard history (where a shorter limit deletes
-//! things), custom commands and extensions (which run programs), and what was agreed to there.
+//! Only what's named here is shared. Everything else belongs to one device: its shortcuts and
+//! keyboard hooks, its screen, clipboard history (where a shorter limit deletes things), custom
+//! commands and extensions (which run programs), and what was agreed to there.
+//!
+//! Some of what's shared only means something on one system: an app's id, a file's path. Those
+//! entries are under `on/windows/`, `on/macos/` or `on/linux/`, so they go between two Windows PCs
+//! but never to a Mac. A Mac keeps them in the document as it does anything else it doesn't know.
 
 use crate::settings::{QuickLink, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA: u32 = 1;
+/// 1 was in test builds only. It gave a Mac the paths and app ids of a PC, and favourites were one
+/// value. An Orbit that knows only 1 takes 2 for a newer one's and never writes over it.
+pub const SCHEMA: u32 = 2;
 
 /// Settings by path, `launcher.glass` or `links/<id>`, that aren't at their default. A default
 /// that was taken away, such as the first quicklink, is there as null.
@@ -32,8 +38,6 @@ const SCALARS: &[&str] = &[
     "fetch_link_icons",
     "fetch_exchange_rates",
     "fetch_weather",
-    "pinned",
-    "emoji.pinned",
     "launcher.preserve_query",
     "launcher.max_visible_rows",
     "launcher.focus_running_app",
@@ -43,7 +47,6 @@ const SCALARS: &[&str] = &[
     "launcher.glass",
     "launcher.fit_results",
     "launcher.animate",
-    "launcher.excluded_apps",
     "launcher.pass_through_in_games",
     "launcher.copy_formatted",
     "launcher.scope_tabs",
@@ -52,24 +55,42 @@ const SCALARS: &[&str] = &[
     "launcher.show_widgets",
 ];
 
-/// Collections shared an item at a time, so that one added on each of two devices keeps both.
-enum Kind<'a> {
-    Link(&'a str),
-    Hidden(&'a str),
-    Alias(&'a str),
-}
+/// The same, but only between devices with the same system: these are names of programs.
+const OWN_SCALARS: &[&str] = &["launcher.excluded_apps"];
 
+// What's shared an item at a time, so that one added on each of two devices keeps both.
 const LINKS: &str = "links/";
+/// The app a quicklink opens with, by the link's id. Always under a system.
+const OPEN_WITH: &str = "open_with/";
 const HIDDEN: &str = "hidden/";
 const ALIASES: &str = "aliases/";
+const PINNED: &str = "pinned/";
+const EMOJI: &str = "emoji.pinned/";
+/// The order favourites are in. Always under a system, since its own apps are among them.
+const PINNED_ORDER: &str = "pinned.order";
+const EMOJI_ORDER: &str = "emoji.order";
 
-impl Kind<'_> {
-    fn of(path: &str) -> Option<Kind<'_>> {
-        path.strip_prefix(LINKS)
-            .map(Kind::Link)
-            .or_else(|| path.strip_prefix(HIDDEN).map(Kind::Hidden))
-            .or_else(|| path.strip_prefix(ALIASES).map(Kind::Alias))
-    }
+/// `path` as it is for one system only.
+fn own(system: &str, path: &str) -> String {
+    format!("on/{system}/{path}")
+}
+
+/// Whether a quicklink opens something on the computer it was made on. Asked the same way on every
+/// system, unlike `links::is_path`: a Mac has to know a Windows path when it sees one.
+fn is_local(url: &str) -> bool {
+    let url = url.trim().trim_matches('"');
+    let bytes = url.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes.get(2), None | Some(b'\\' | b'/'));
+    let rooted = url.starts_with('/') && !url.starts_with("//");
+    drive || rooted || url.starts_with("\\\\") || url.starts_with('~') || url.starts_with('%') || url.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
+/// Whether what a key names is only on this system, or only on this device: its apps, its custom
+/// commands, and quicklinks to its files.
+fn is_own(key: &str, links: &[QuickLink]) -> bool {
+    key.starts_with("app:")
+        || key.starts_with("custom:")
+        || key.strip_prefix("link:").is_some_and(|id| links.iter().any(|link| link.id == id && is_local(&link.url)))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -105,6 +126,8 @@ impl Document {
         let value: Value = serde_json::from_slice(bytes).map_err(|_| Unreadable::Damaged)?;
         match value.get("schema").and_then(Value::as_u64) {
             Some(schema) if schema > SCHEMA as u64 => Err(Unreadable::Newer),
+            // From a test build, which has everything in it in its own settings too: started afresh.
+            Some(schema) if schema < SCHEMA as u64 => Ok(Document::default()),
             Some(_) => serde_json::from_value(value).map_err(|_| Unreadable::Damaged),
             None => Err(Unreadable::Damaged),
         }
@@ -138,6 +161,8 @@ impl Document {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Memory {
+    /// The document's version these paths are from. 0 in what a test build wrote.
+    schema: u32,
     /// The settings as they last were here.
     pub seen: Entries,
     /// Changed here and not yet on the server.
@@ -152,12 +177,24 @@ impl Memory {
     pub fn on_connecting(settings: &Settings) -> Memory {
         let seen = entries(settings);
         let dirty = seen.keys().map(|path| (path.clone(), BEFORE_CONNECTING)).collect();
-        Memory { seen, dirty, changed: Stamps::new() }
+        Memory { schema: SCHEMA, seen, dirty, changed: Stamps::new() }
+    }
+
+    /// What was kept from the last time Orbit ran. The device starts over as one that has just been
+    /// connected when that can't be compared with `settings`:
+    /// - An earlier version kept it, about paths that aren't there any more.
+    /// - `were_read` is false: the file of settings was missing or damaged, so these are the
+    ///   defaults. They'd pass for changes made here, and every other device would be reset too.
+    pub fn brought_up_to_date(self, settings: &Settings, were_read: bool) -> Memory {
+        if were_read && self.schema == SCHEMA { self } else { Memory::on_connecting(settings) }
     }
 
     /// Marks what's different from last time as changed at `now`. Says whether anything was.
     pub fn note(&mut self, settings: &Settings, now: u64) -> bool {
-        let entries = entries(settings);
+        self.note_entries(entries(settings), now)
+    }
+
+    fn note_entries(&mut self, entries: Entries, now: u64) -> bool {
         let paths: BTreeSet<&String> = self.seen.keys().chain(entries.keys()).collect();
         let changed: Vec<String> = paths.into_iter().filter(|path| self.seen.get(*path) != entries.get(*path)).cloned().collect();
         for path in &changed {
@@ -191,45 +228,100 @@ fn link_value(link: &QuickLink) -> Value {
 
 /// What of `settings` is shared and isn't at its default.
 pub fn entries(settings: &Settings) -> Entries {
-    let default = Settings::default();
-    let (value, default_value) = (to_value(settings), to_value(&default));
-    let mut out = Entries::new();
-    for path in SCALARS {
-        let pointer = pointer(path);
-        if let Some(value) = value.pointer(&pointer) {
-            if Some(value) != default_value.pointer(&pointer) {
-                out.insert(path.to_string(), value.clone());
-            }
-        }
-    }
-    for link in &settings.links {
-        if !default.links.contains(link) {
-            out.insert(format!("{LINKS}{}", link.id), link_value(link));
-        }
-    }
-    for link in &default.links {
-        if !settings.links.iter().any(|other| other.id == link.id) {
-            out.insert(format!("{LINKS}{}", link.id), Value::Null);
-        }
-    }
-    for key in &settings.hidden {
-        out.insert(format!("{HIDDEN}{key}"), Value::Bool(true));
-    }
-    for (key, alias) in &settings.aliases {
-        out.insert(format!("{ALIASES}{key}"), Value::String(alias.clone()));
-    }
-    out
+    entries_on(std::env::consts::OS, settings)
 }
 
 /// `settings` with every shared setting as `document` has it, and the rest as it was. A value this
 /// version can't use leaves that one setting alone.
 pub fn applied(settings: &Settings, document: &Document) -> Settings {
+    applied_on(std::env::consts::OS, settings, document)
+}
+
+/// Every setting shared as one value: its path in the document, and its place in settings.json.
+fn scalars(system: &str) -> impl Iterator<Item = (String, String)> {
+    let own = OWN_SCALARS.iter().map(move |path| (own(system, path), pointer(path)));
+    SCALARS.iter().map(|path| (path.to_string(), pointer(path))).chain(own)
+}
+
+fn entries_on(system: &str, settings: &Settings) -> Entries {
+    let default = Settings::default();
+    let (value, default_value) = (to_value(settings), to_value(&default));
+    let mut out = Entries::new();
+    for (path, pointer) in scalars(system) {
+        if let Some(value) = value.pointer(&pointer) {
+            if Some(value) != default_value.pointer(&pointer) {
+                out.insert(path, value.clone());
+            }
+        }
+    }
+    for link in &settings.links {
+        if is_local(&link.url) {
+            out.insert(own(system, &format!("{LINKS}{}", link.id)), link_value(link));
+            continue;
+        }
+        let mut shared = link.clone();
+        let app = std::mem::take(&mut shared.open_with);
+        if !default.links.contains(&shared) {
+            out.insert(format!("{LINKS}{}", link.id), link_value(&shared));
+        }
+        if !app.is_empty() {
+            out.insert(own(system, &format!("{OPEN_WITH}{}", link.id)), Value::String(app));
+        }
+    }
+    for link in &default.links {
+        if !settings.links.iter().any(|other| other.id == link.id && !is_local(&other.url)) {
+            out.insert(format!("{LINKS}{}", link.id), Value::Null);
+        }
+    }
+    let place = |kind: &str, key: &str| {
+        let path = format!("{kind}{key}");
+        if is_own(key, &settings.links) { own(system, &path) } else { path }
+    };
+    out.extend(settings.hidden.iter().map(|key| (place(HIDDEN, key), Value::Bool(true))));
+    out.extend(settings.aliases.iter().map(|(key, alias)| (place(ALIASES, key), Value::String(alias.clone()))));
+    out.extend(settings.pinned.iter().map(|key| (place(PINNED, key), Value::Bool(true))));
+    out.extend(settings.emoji.pinned.iter().map(|glyph| (format!("{EMOJI}{glyph}"), Value::Bool(true))));
+    for (path, list) in [(own(system, PINNED_ORDER), &settings.pinned), (EMOJI_ORDER.to_string(), &settings.emoji.pinned)] {
+        if !list.is_empty() {
+            out.insert(path, Value::from(list.clone()));
+        }
+    }
+    out
+}
+
+/// The entries of one kind for this system, shared and its own, without what comes before the key.
+fn of_kind<'a>(document: &'a Document, system: &str, kind: &str) -> Vec<(&'a str, &'a str, &'a Value)> {
+    let own = own(system, kind);
+    let find = |path: &'a String| path.strip_prefix(kind).or_else(|| path.strip_prefix(own.as_str()));
+    document.entries.iter().filter_map(|(path, value)| Some((find(path)?, path.as_str(), value))).collect()
+}
+
+/// A list whose items are shared one by one, in the order it was last put in. What has been added
+/// elsewhere since comes after, the newest last, so every device has the same list.
+fn in_order(document: &Document, system: &str, kind: &str, order: &str) -> Vec<String> {
+    let mut items: Vec<(u64, &str)> = of_kind(document, system, kind)
+        .into_iter()
+        .filter(|(_, _, value)| **value == Value::Bool(true))
+        .map(|(key, path, _)| (document.changed.get(path).copied().unwrap_or(0), key))
+        .collect();
+    items.sort();
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    let order = document.entries.get(order).and_then(Value::as_array);
+    let ordered = order.into_iter().flatten().filter_map(Value::as_str).filter(|key| items.iter().any(|(_, item)| item == key));
+    for key in ordered.chain(items.iter().map(|(_, key)| *key)) {
+        if !out.iter().any(|other| other == key) {
+            out.push(key.to_string());
+        }
+    }
+    out
+}
+
+fn applied_on(system: &str, settings: &Settings, document: &Document) -> Settings {
     let default = Settings::default();
     let default_value = to_value(&default);
     let mut out = settings.clone();
-    for path in SCALARS {
-        let pointer = pointer(path);
-        let Some(want) = document.entries.get(*path).or_else(|| default_value.pointer(&pointer)) else { continue };
+    for (path, pointer) in scalars(system) {
+        let Some(want) = document.entries.get(&path).or_else(|| default_value.pointer(&pointer)) else { continue };
         let mut value = to_value(&out);
         let Some(place) = value.pointer_mut(&pointer).filter(|place| *place != want) else { continue };
         *place = want.clone();
@@ -237,38 +329,53 @@ pub fn applied(settings: &Settings, document: &Document) -> Settings {
             out = changed;
         }
     }
+    out.links = links(system, &out.links, &default.links, document);
 
-    let mut links = Vec::new();
-    for link in &out.links {
-        match document.entries.get(&format!("{LINKS}{}", link.id)) {
-            Some(Value::Null) => {}
-            Some(value) => links.push(read_link(&link.id, value).unwrap_or_else(|| link.clone())),
-            None => links.extend(default.links.iter().find(|other| other.id == link.id).cloned()),
+    // What's hidden stays in the order it's in here, which nothing depends on.
+    let hidden: Vec<&str> = of_kind(document, system, HIDDEN).into_iter().filter(|(_, _, value)| **value == Value::Bool(true)).map(|(key, ..)| key).collect();
+    out.hidden.retain(|key| hidden.contains(&key.as_str()));
+    for key in hidden {
+        if !out.hidden.iter().any(|other| other == key) {
+            out.hidden.push(key.to_string());
         }
     }
-    for link in &default.links {
-        let taken_away = document.entries.get(&format!("{LINKS}{}", link.id)).is_some();
-        if !taken_away && !links.iter().any(|other| other.id == link.id) {
-            links.push(link.clone());
+    out.aliases = of_kind(document, system, ALIASES).into_iter().filter_map(|(key, _, value)| Some((key.to_string(), value.as_str()?.to_string()))).collect();
+    out.pinned = in_order(document, system, PINNED, &own(system, PINNED_ORDER));
+    out.emoji.pinned = in_order(document, system, EMOJI, EMOJI_ORDER);
+    out
+}
+
+/// The quicklinks `document` has for this system, those that are here already in the order they're in.
+fn links(system: &str, here: &[QuickLink], default: &[QuickLink], document: &Document) -> Vec<QuickLink> {
+    let mut ids: Vec<&str> = here.iter().chain(default).map(|link| link.id.as_str()).collect();
+    ids.extend(of_kind(document, system, LINKS).into_iter().map(|(id, ..)| id));
+    let mut out: Vec<QuickLink> = Vec::new();
+    for id in ids {
+        if out.iter().any(|link| link.id == id) {
+            continue;
         }
-    }
-    let mut hidden: Vec<String> = out.hidden.iter().filter(|key| document.entries.contains_key(&format!("{HIDDEN}{key}"))).cloned().collect();
-    let mut aliases = BTreeMap::new();
-    for (path, value) in &document.entries {
-        match Kind::of(path) {
-            Some(Kind::Link(id)) if !links.iter().any(|link| link.id == id) => links.extend(read_link(id, value)),
-            Some(Kind::Hidden(key)) if *value == Value::Bool(true) && !hidden.iter().any(|other| other == key) => hidden.push(key.to_string()),
-            Some(Kind::Alias(key)) => {
-                if let Some(alias) = value.as_str() {
-                    aliases.insert(key.to_string(), alias.to_string());
-                }
-            }
-            _ => {}
+        let as_here = || here.iter().find(|link| link.id == id).cloned();
+        let path = format!("{LINKS}{id}");
+        // One to a file here goes before a web link of the same id from another system.
+        if let Some(value) = document.entries.get(&own(system, &path)) {
+            out.extend(read_link(id, value).or_else(as_here));
+            continue;
         }
+        let link = match document.entries.get(&path) {
+            Some(Value::Null) => None,
+            Some(value) => match read_link(id, value) {
+                // Only a test build or a mistake would share a path. It isn't one from here.
+                Some(link) if is_local(&link.url) => None,
+                Some(link) => Some(link),
+                None => as_here(),
+            },
+            None => default.iter().find(|link| link.id == id).cloned(),
+        };
+        out.extend(link.map(|link| {
+            let app = document.entries.get(&own(system, &format!("{OPEN_WITH}{id}"))).and_then(Value::as_str);
+            QuickLink { open_with: app.unwrap_or_default().to_string(), ..link }
+        }));
     }
-    out.links = links;
-    out.hidden = hidden;
-    out.aliases = aliases;
     out
 }
 
@@ -318,6 +425,7 @@ mod tests {
 
     /// A device and the server, as the platform drives them.
     struct Device {
+        system: &'static str,
         settings: Settings,
         memory: Memory,
     }
@@ -343,19 +451,25 @@ mod tests {
 
     impl Device {
         fn new(settings: Settings) -> Device {
-            Device { memory: Memory::on_connecting(&settings), settings }
+            Device::on("windows", settings)
+        }
+
+        fn on(system: &'static str, settings: Settings) -> Device {
+            let seen = entries_on(system, &settings);
+            let dirty = seen.keys().map(|path| (path.clone(), BEFORE_CONNECTING)).collect();
+            Device { system, memory: Memory { schema: SCHEMA, seen, dirty, changed: Stamps::new() }, settings }
         }
 
         fn change(&mut self, now: u64, change: impl FnOnce(&mut Settings)) {
             change(&mut self.settings);
-            self.memory.note(&self.settings, now);
+            self.memory.note_entries(entries_on(self.system, &self.settings), now);
         }
 
         /// Takes in what was fetched and gives what to send, if anything.
         fn take_in(&mut self, fetched: &Document) -> Option<Document> {
             let merged = fetched.merged(&self.memory.seen, &self.memory.dirty);
-            self.settings = applied(&self.settings, &merged);
-            self.memory.seen = entries(&self.settings);
+            self.settings = applied_on(self.system, &self.settings, &merged);
+            self.memory.seen = entries_on(self.system, &self.settings);
             if merged == *fetched {
                 self.memory.settled(fetched);
                 return None;
@@ -389,8 +503,8 @@ mod tests {
     #[test]
     fn every_shared_path_is_a_real_setting() {
         let value = to_value(&Settings::default());
-        for path in SCALARS {
-            assert!(value.pointer(&pointer(path)).is_some(), "{path}");
+        for (path, pointer) in scalars("windows") {
+            assert!(value.pointer(&pointer).is_some(), "{path}");
         }
     }
 
@@ -583,16 +697,39 @@ mod tests {
         let kept: Memory = serde_json::from_str(&serde_json::to_string(&a.memory).unwrap()).unwrap();
         assert_eq!(kept, a.memory);
         // Changed while Orbit wasn't running, or saved just before it stopped.
-        let mut again = Device { settings: a.settings.clone(), memory: kept };
+        let mut again = Device { system: a.system, settings: a.settings.clone(), memory: kept.brought_up_to_date(&a.settings, true) };
+        assert_eq!(again.memory, a.memory);
         again.settings.launcher.glass = false;
-        assert!(again.memory.note(&again.settings, 200));
+        let now = entries_on(again.system, &again.settings);
+        assert!(again.memory.note_entries(now.clone(), 200));
         assert_eq!(again.memory.dirty.len(), 2);
-        assert!(!again.memory.note(&again.settings, 300), "and only once");
+        assert!(!again.memory.note_entries(now, 300), "and only once");
+    }
+
+    #[test]
+    fn a_lost_settings_file_resets_no_other_device() {
+        let (mut a, mut b, mut server) = two();
+        a.change(100, |s| {
+            s.appearance = Appearance::Dark;
+            s.links = vec![link("wiki", "Wiki")];
+            s.pinned = vec!["link:wiki".into()];
+        });
+        a.sync(&mut server);
+        b.sync(&mut server);
+        let shared = b.settings.clone();
+        // Damaged, so Orbit starts with the defaults, and only what sync remembers is left.
+        a.settings = Settings::default();
+        a.memory = a.memory.brought_up_to_date(&a.settings, false);
+        a.memory.note_entries(entries_on(a.system, &a.settings), 200);
+        a.sync(&mut server);
+        b.sync(&mut server);
+        assert_eq!(b.settings, shared);
+        assert_eq!(a.settings, shared, "and it has its own back");
     }
 
     #[test]
     fn what_a_later_version_added_is_carried_along() {
-        let text = r#"{"schema":1,"entries":{"icon_style":"neon","brand.new":{"a":1},"launcher.max_visible_rows":"lots","links/x":7},"changed":{"icon_style":50,"brand.new":50,"launcher.max_visible_rows":50,"links/x":50},"later":[1]}"#;
+        let text = r#"{"schema":2,"entries":{"icon_style":"neon","brand.new":{"a":1},"launcher.max_visible_rows":"lots","links/x":7},"changed":{"icon_style":50,"brand.new":50,"launcher.max_visible_rows":50,"links/x":50},"later":[1]}"#;
         let mut server = Server { document: Document::parse(text.as_bytes()).unwrap(), revision: 3 };
         let mut a = Device::new(Settings::default());
         assert_eq!(a.take_in(&server.document.clone()), None, "nothing to send back");
@@ -606,10 +743,173 @@ mod tests {
 
     #[test]
     fn a_newer_or_damaged_document_is_left_alone() {
-        assert_eq!(Document::parse(br#"{"schema":2,"entries":[]}"#), Err(Unreadable::Newer));
-        assert_eq!(Document::parse(br#"{"schema":1,"entries":[]}"#), Err(Unreadable::Damaged));
+        assert_eq!(Document::parse(br#"{"schema":3,"entries":[]}"#), Err(Unreadable::Newer));
+        assert_eq!(Document::parse(br#"{"schema":2,"entries":[]}"#), Err(Unreadable::Damaged));
         assert_eq!(Document::parse(b"{}"), Err(Unreadable::Damaged));
         assert_eq!(Document::parse(b"<html>"), Err(Unreadable::Damaged));
+    }
+
+    fn pc_and_mac() -> (Device, Device, Server) {
+        (Device::on("windows", Settings::default()), Device::on("macos", Settings::default()), Server::default())
+    }
+
+    fn ids(device: &Device) -> Vec<&str> {
+        device.settings.links.iter().map(|link| link.id.as_str()).collect()
+    }
+
+    #[test]
+    fn what_only_one_system_has_stays_there_and_reaches_another_device_like_it() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| {
+            s.links.push(QuickLink { url: r"C:\Users\me\Work".into(), ..link("work", "Work") });
+            s.links.push(QuickLink { open_with: "firefox.exe".into(), ..link("news", "News") });
+            s.launcher.excluded_apps = vec!["game.exe".into()];
+            s.hidden = vec!["app:notepad".into(), "cmd:help".into(), "link:work".into()];
+            s.aliases = BTreeMap::from([("app:code".into(), "ed".into()), ("cmd:notes".into(), "n".into())]);
+            s.pinned = vec!["app:code".into(), "link:news".into(), "link:work".into(), "custom:build".into()];
+        });
+        mac.change(110, |s| {
+            s.links.push(QuickLink { url: "~/Downloads".into(), ..link("downloads", "Downloads") });
+            s.pinned = vec!["app:com.apple.Safari".into()];
+        });
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        pc.sync(&mut server);
+        assert_eq!(ids(&mac), ["default-search", "downloads", "news"]);
+        assert_eq!(mac.settings.links[2].open_with, "", "a Mac has no firefox.exe");
+        assert!(mac.settings.launcher.excluded_apps.is_empty());
+        assert_eq!(mac.settings.hidden, ["cmd:help"]);
+        assert_eq!(mac.settings.aliases, BTreeMap::from([("cmd:notes".into(), "n".into())]));
+        assert_eq!(mac.settings.pinned, ["app:com.apple.Safari", "link:news"]);
+        assert_eq!(ids(&pc), ["default-search", "work", "news"], "and the PC doesn't get the Mac's folder");
+        assert_eq!(pc.settings.links[2].open_with, "firefox.exe");
+
+        // The Mac picks an app of its own for the same link, and renames it.
+        mac.change(200, |s| {
+            s.links[2].open_with = "org.mozilla.firefox".into();
+            s.links[2].name = "The News".into();
+        });
+        mac.sync(&mut server);
+        pc.sync(&mut server);
+        assert_eq!((pc.settings.links[2].name.as_str(), pc.settings.links[2].open_with.as_str()), ("The News", "firefox.exe"));
+
+        let mut laptop = Device::on("windows", Settings::default());
+        laptop.sync(&mut server);
+        assert_eq!(entries_on("windows", &laptop.settings), entries_on("windows", &pc.settings), "another PC gets all of the PC's");
+        assert_eq!(laptop.settings.pinned, pc.settings.pinned, "in its order");
+    }
+
+    #[test]
+    fn a_link_that_becomes_a_path_leaves_the_other_system_and_comes_back_with_its_address() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| s.links[0].url = r"D:\Search".into());
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        pc.sync(&mut server);
+        assert!(mac.settings.links.is_empty(), "it isn't the web search it was");
+        assert_eq!(pc.settings.links[0].url, r"D:\Search");
+        pc.change(200, |s| s.links = Settings::default().links);
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        assert_eq!(mac.settings.links, Settings::default().links);
+    }
+
+    #[test]
+    fn two_links_that_share_an_id_never_become_one_or_two_of_the_same() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| s.links.push(QuickLink { url: r"C:\Docs".into(), ..link("docs", "Docs") }));
+        mac.change(110, |s| s.links.push(link("docs", "Docs")));
+        for _ in 0..2 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        assert_eq!((ids(&pc), ids(&mac)), (vec!["default-search", "docs"], vec!["default-search", "docs"]));
+        assert_eq!((pc.settings.links[1].url.as_str(), mac.settings.links[1].url.as_str()), (r"C:\Docs", "https://docs.example"));
+    }
+
+    #[test]
+    fn favourites_changed_apart_are_all_kept() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(50, |s| {
+            s.pinned = vec!["app:code".into(), "cmd:notes".into()];
+            s.emoji.pinned = vec!["🙂".into(), "🎉".into()];
+        });
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        pc.change(100, |s| {
+            s.pinned.insert(0, "cmd:emoji".into());
+            s.emoji.pinned.insert(0, "👍".into());
+        });
+        mac.change(110, |s| {
+            s.pinned = vec!["cmd:timer".into(), "cmd:notes".into()];
+            s.emoji.pinned = vec!["🎉".into(), "🔥".into()];
+        });
+        for _ in 0..2 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        assert_eq!(pc.settings.pinned, ["cmd:emoji", "app:code", "cmd:notes", "cmd:timer"], "each system keeps its own order");
+        assert_eq!(mac.settings.pinned, ["cmd:timer", "cmd:notes", "cmd:emoji"]);
+        assert_eq!(mac.settings.emoji.pinned, ["🎉", "🔥", "👍"], "one taken off is gone, and two added are both there");
+        assert_eq!(pc.settings.emoji.pinned, mac.settings.emoji.pinned);
+        pc.change(200, |s| s.pinned.retain(|key| key != "cmd:notes"));
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        assert_eq!(mac.settings.pinned, ["cmd:timer", "cmd:emoji"]);
+    }
+
+    /// Whatever a document holds, taking it in must not look like a change made here: that would be
+    /// sent, taken in elsewhere, and so on for ever.
+    #[test]
+    fn taking_in_a_document_is_never_a_change_of_its_own() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| {
+            s.links = vec![link("a", "A"), QuickLink { url: "file:///c:/x".into(), ..link("b", "B") }];
+            s.pinned = vec!["link:b".into(), "app:x".into(), "link:a".into(), "link:gone".into()];
+            s.hidden = vec!["link:a".into(), "app:y".into()];
+        });
+        mac.change(100, |s| s.pinned = vec!["link:b".into(), "cmd:help".into()]);
+        for _ in 0..3 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        let revision = server.revision;
+        for device in [&mut pc, &mut mac] {
+            device.sync(&mut server);
+            device.change(900, |_| {});
+            assert!(device.memory.dirty.is_empty(), "{:?}", device.memory.dirty);
+        }
+        assert_eq!(server.revision, revision);
+    }
+
+    /// The build before this one (`SCHEMA` 1) against a document from this one, and the other way.
+    #[test]
+    fn an_orbit_that_knows_only_the_first_format_can_undo_nothing() {
+        let (mut pc, _, mut server) = pc_and_mac();
+        pc.change(100, |s| s.pinned = vec!["cmd:notes".into()]);
+        pc.sync(&mut server);
+        let text: Value = serde_json::from_str(&server.document.to_json()).unwrap();
+        assert!(text["schema"].as_u64() > Some(1), "its test for a newer document, which it then leaves alone");
+
+        let old = br#"{"schema":1,"entries":{"pinned":["app:notepad"],"links/x":{"id":"x","name":"X","url":"C:\\x","alias":""}},"changed":{"pinned":9999999999999,"links/x":9999999999999}}"#;
+        let mut server = Server { document: Document::parse(old).unwrap(), revision: 7 };
+        pc.memory = serde_json::from_value::<Memory>(json!({"seen": {"pinned": ["cmd:notes"]}, "dirty": {"pinned": 5}})).unwrap().brought_up_to_date(&pc.settings, true);
+        let before = pc.settings.clone();
+        assert!(pc.take_in(&server.document.clone()).is_some(), "it starts the document afresh");
+        assert_eq!(pc.settings, before, "from its own settings, and loses none");
+        pc.sync(&mut server);
+        assert_eq!(server.document.schema, SCHEMA);
+        assert!(server.document.entries.contains_key("pinned/cmd:notes") && !server.document.entries.contains_key("pinned"));
+    }
+
+    #[test]
+    fn paths_are_known_on_every_system() {
+        for local in [r"C:\", "c:/x", "D:", r"\\nas\films", "~/Downloads", "~", "/Applications", r"%APPDATA%\x", "file:///x", "FILE:x", r#" "C:\Program Files\x" "#] {
+            assert!(is_local(local), "{local}");
+        }
+        for web in ["https://a.example/~me", "a.example", "//a.example/x", "mailto:a@b.example", "ms-settings:display", "{url}", "", "c", "é:x"] {
+            assert!(!is_local(web), "{web}");
+        }
     }
 
     #[test]

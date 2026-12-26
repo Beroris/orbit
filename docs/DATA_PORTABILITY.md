@@ -82,13 +82,31 @@ Settings → Data → Sync shares one JSON document through a server of your own
 
 ```json
 {
-  "schema": 1,
-  "entries": { "appearance": "dark", "launcher.glass": false, "links/github": { "id": "github", "name": "GitHub", "url": "https://github.com", "alias": "gh" } },
-  "changed": { "appearance": 1, "launcher.glass": 1797891334516, "links/github": 1797891336796 }
+  "schema": 2,
+  "entries": {
+    "appearance": "dark",
+    "launcher.glass": false,
+    "links/github": { "id": "github", "name": "GitHub", "url": "https://github.com", "alias": "gh" },
+    "pinned/link:github": true,
+    "on/windows/open_with/github": "MSEdge",
+    "on/windows/pinned.order": ["link:github"]
+  },
+  "changed": {
+    "appearance": 1,
+    "launcher.glass": 1797891334516,
+    "links/github": 1797891336796,
+    "pinned/link:github": 1797891340120,
+    "on/windows/open_with/github": 1797891336796,
+    "on/windows/pinned.order": 1797891340120
+  }
 }
 ```
 
-`entries` has the shared settings that aren't at their defaults, by their place in `settings.json`; quicklinks, hidden items and aliases have an entry each. `changed` has when each was last changed, in milliseconds since 1970, also for one that's gone back to its default or been deleted. 1 means it was set before that device was connected. Entries and fields this version doesn't know are kept as they are.
+`entries` has the shared settings that aren't at their defaults, by their place in `settings.json`; quicklinks, hidden items, aliases, favourites and pinned emoji have an entry each. `changed` has when each was last changed, in milliseconds since 1970, also for one that's gone back to its default or been deleted. 1 means it was set before that device was connected. Entries and fields this version doesn't know are kept as they are.
+
+What only means something on one system is under `on/windows/`, `on/macos/` or `on/linux/`, and the other systems keep it without using it: quicklinks to files and folders, the app a quicklink opens with, the apps that keep the launcher's shortcut, the order of favourites, and favourites, aliases and hidden items that are apps, custom commands or quicklinks to files.
+
+Version 1 was only in test builds. A document in it is replaced by the first device that syncs, and an Orbit that knows only version 1 stops at a version 2 document rather than write over it.
 
 The server has to answer two requests at `/v1/orbit/documents/settings`, both with `Authorization: Bearer <token>`:
 

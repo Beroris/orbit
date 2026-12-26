@@ -968,23 +968,27 @@ unsafe fn times_sign_for(edit: HWND, c: u32) -> Option<u32> {
     None
 }
 
-fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
+/// The settings, whether to leave the file alone, what to tell the user, and whether they were read
+/// from the file at all rather than being the defaults.
+fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>, bool) {
     let path = dir.join("settings.json");
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Settings::default(), false, None);
+        return (Settings::default(), false, None, false);
     };
     let (settings, outcome) = Settings::parse(&text);
     match outcome {
-        LoadOutcome::Loaded | LoadOutcome::Missing => (settings, false, None),
+        LoadOutcome::Loaded => (settings, false, None, true),
+        LoadOutcome::Missing => (settings, false, None, false),
         LoadOutcome::Corrupt(_) => {
             // Keep the damaged file for the user, and start from defaults.
             let _ = std::fs::rename(&path, dir.join("settings.damaged.json"));
-            (settings, false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()))
+            (settings, false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()), false)
         }
         LoadOutcome::NewerVersion(version) => (
             settings,
             true,
             Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved.")),
+            false,
         ),
     }
 }
@@ -994,7 +998,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
     let start = options.start;
     let updated = options.updated;
     let _ = std::fs::create_dir_all(&options.data_dir);
-    let (mut settings, read_only, settings_notice) = load_settings(&options.data_dir);
+    let (mut settings, read_only, settings_notice, settings_were_read) = load_settings(&options.data_dir);
     if options.preview.is_none() {
         settings.launch_at_login = launch_at_login_registered();
     }
@@ -1287,7 +1291,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             app.sync_link_icons();
             // Settings Orbit couldn't read, or can't save, aren't for sharing.
             if !app.settings_read_only {
-                crate::sync::start(send, &app.dir, &app.settings, false);
+                crate::sync::start(send, &app.dir, &app.settings, settings_were_read, false);
             }
         }
         let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);

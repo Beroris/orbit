@@ -124,14 +124,19 @@ const SERVER_PROBLEM: Trouble = Trouble::Other("The server had a problem. Orbit 
 // --- On the launcher's thread ----------------------------------------------------------------
 
 /// Reads what's remembered and, if this device is connected, syncs a little later. `main` is
-/// empty for a preview, which only looks.
-pub fn start(main: SendHwnd, dir: &Path, settings: &Settings, preview: bool) {
+/// empty for a preview, which only looks. `were_read` is false when these are the defaults because
+/// settings.json was missing or damaged.
+pub fn start(main: SendHwnd, dir: &Path, settings: &Settings, were_read: bool, preview: bool) {
     let state = std::fs::read_to_string(dir.join(STATE_FILE)).ok().and_then(|text| serde_json::from_str::<State>(&text).ok());
+    let state = state.map(|state| State { memory: state.memory.brought_up_to_date(settings, were_read), ..state });
     SYNC.with(|sync| *sync.borrow_mut() = Some(Sync { main, dir: dir.to_path_buf(), state, phase: Phase::Waiting, round: 0, under_way: false, attempts: 0, unsaved: false }));
     if !preview {
         // What was changed while Orbit wasn't running counts too.
         settings_saved(settings);
-        with(|sync| sync.schedule(FIRST_MS));
+        with(|sync| {
+            sync.save();
+            sync.schedule(FIRST_MS);
+        });
     }
 }
 
@@ -517,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_document_is_read_with_its_revision() {
-        let (url, asked) = once("HTTP/1.1 200 OK\r\nSync-Revision: 7\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"schema\":1,\"entries\":{},\"changed\":{}}\n");
+        let (url, asked) = once("HTTP/1.1 200 OK\r\nSync-Revision: 7\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"schema\":2,\"entries\":{},\"changed\":{}}\n");
         assert_eq!(get(&url, "a-token"), Ok((Document::default(), 7)));
         let asked = asked.join().unwrap();
         assert!(asked.starts_with("GET /v1/orbit/documents/settings HTTP/1.1\r\n"), "{asked}");
