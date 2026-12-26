@@ -968,28 +968,29 @@ unsafe fn times_sign_for(edit: HWND, c: u32) -> Option<u32> {
     None
 }
 
-/// The settings, whether to leave the file alone, what to tell the user, and whether they were read
-/// from the file at all rather than being the defaults.
-fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>, bool) {
+/// The settings, whether to leave the file alone, and what to tell the user.
+fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
     let path = dir.join("settings.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Settings::default(), false, None, false);
+    let (settings, outcome) = match util::read_patiently(&path) {
+        Ok(text) => match String::from_utf8(text) {
+            Ok(text) => Settings::parse(&text),
+            Err(error) => (Settings::default(), LoadOutcome::Corrupt(error.to_string())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Settings::default(), LoadOutcome::Missing),
+        // It's there, and most likely good. Saving the defaults over it would lose it.
+        Err(_) => {
+            return (Settings::default(), true, Some("Orbit couldn't open your settings file, so defaults are in use and changes won't be saved. Restart Orbit to try again.".to_string()));
+        }
     };
-    let (settings, outcome) = Settings::parse(&text);
     match outcome {
-        LoadOutcome::Loaded => (settings, false, None, true),
-        LoadOutcome::Missing => (settings, false, None, false),
+        LoadOutcome::Loaded => (settings, false, None),
+        LoadOutcome::Missing => (crate::sync::restored(dir, settings), false, None),
         LoadOutcome::Corrupt(_) => {
             // Keep the damaged file for the user, and start from defaults.
             let _ = std::fs::rename(&path, dir.join("settings.damaged.json"));
-            (settings, false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()), false)
+            (crate::sync::restored(dir, settings), false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()))
         }
-        LoadOutcome::NewerVersion(version) => (
-            settings,
-            true,
-            Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved.")),
-            false,
-        ),
+        LoadOutcome::NewerVersion(version) => (settings, true, Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved."))),
     }
 }
 
@@ -998,7 +999,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
     let start = options.start;
     let updated = options.updated;
     let _ = std::fs::create_dir_all(&options.data_dir);
-    let (mut settings, read_only, settings_notice, settings_were_read) = load_settings(&options.data_dir);
+    let (mut settings, read_only, settings_notice) = load_settings(&options.data_dir);
     if options.preview.is_none() {
         settings.launch_at_login = launch_at_login_registered();
     }
@@ -1291,7 +1292,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             app.sync_link_icons();
             // Settings Orbit couldn't read, or can't save, aren't for sharing.
             if !app.settings_read_only {
-                crate::sync::start(send, &app.dir, &app.settings, settings_were_read, false);
+                crate::sync::start(send, &app.dir, &app.settings, false);
             }
         }
         let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
@@ -8405,6 +8406,49 @@ mod tests {
             assert!(apart + small <= big, "{launcher}/{blur}: inset {inset}");
             assert!(inset <= (big - small) * 0.3 + 2.0, "and no further in than it needs to be");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::load_settings;
+    use orbit_core::Settings;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_settings_file_is_only_replaced_when_it_is_no_good() {
+        let dir = std::env::temp_dir().join(format!("orbit-settings-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let (settings, leave_alone, notice) = load_settings(&dir);
+        assert!(settings == Settings::default() && !leave_alone && notice.is_none(), "there's none yet");
+
+        let mut mine = Settings::default();
+        mine.launcher.max_visible_rows = 5;
+        std::fs::write(&path, mine.to_json()).unwrap();
+        assert!(load_settings(&dir) == (mine.clone(), false, None));
+
+        // Another program has it to itself, so what's in it can't be known.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let (settings, leave_alone, notice) = load_settings(&dir);
+        assert!(settings == Settings::default() && leave_alone && notice.is_some_and(|text| text.contains("couldn't open")));
+        // Let go of a moment later, it's read after all.
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        assert!(load_settings(&dir) == (mine, false, None));
+        later.join().unwrap();
+
+        for bad in [&b"{ nope"[..], b"{\"hotkey_notice\":\"\xff\"}"] {
+            std::fs::write(&path, bad).unwrap();
+            let (settings, leave_alone, notice) = load_settings(&dir);
+            assert!(settings == Settings::default() && !leave_alone && notice.is_some());
+            assert_eq!(std::fs::read(dir.join("settings.damaged.json")).unwrap(), bad, "kept, as it was");
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

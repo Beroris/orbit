@@ -122,6 +122,27 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Writes through a temporary file and renames, so a crash leaves the old or the new content
 /// and never a partial file.
+/// Reads a file that another program, such as a backup, may have open for a moment. Adds no wait
+/// when it's there or isn't.
+pub fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    patiently(|| std::fs::read(path))
+}
+
+/// Deletes a file in the same way. True once it's gone, or if there wasn't one.
+pub fn remove_patiently(path: &Path) -> bool {
+    patiently(|| std::fs::remove_file(path)).is_ok() || !path.exists()
+}
+
+fn patiently<T>(mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for wait in [10, 40, 150] {
+        match act() {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(std::time::Duration::from_millis(wait)),
+            done => return done,
+        }
+    }
+    act()
+}
+
 pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, content)?;
@@ -234,6 +255,11 @@ pub fn box_for_post<T: Send + 'static>(value: T) -> usize {
     pointer
 }
 
+/// Whether a box from [`box_for_post`] is still on its way.
+pub fn is_on_its_way(pointer: usize) -> bool {
+    POSTED.lock().is_ok_and(|posted| posted.contains(&pointer))
+}
+
 /// Takes back a box from [`box_for_post`]. A value that isn't one of those gives `None`.
 pub fn take_posted<T: Send + 'static>(pointer: usize) -> Option<Box<T>> {
     let mut posted = POSTED.lock().ok()?;
@@ -250,7 +276,9 @@ mod posted_tests {
     fn only_a_box_we_sent_can_be_taken_and_only_once() {
         let pointer = box_for_post(String::from("hello"));
         assert!(take_posted::<String>(0x1234).is_none());
+        assert!(is_on_its_way(pointer));
         assert_eq!(*take_posted::<String>(pointer).unwrap(), "hello");
+        assert!(!is_on_its_way(pointer));
         assert!(take_posted::<String>(pointer).is_none());
     }
 }

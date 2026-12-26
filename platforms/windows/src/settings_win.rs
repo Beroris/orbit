@@ -5214,7 +5214,9 @@ fn save_now(s: &mut State) -> Option<String> {
             s.base.hidden.clear();
             s.unhide_all = false;
         }
-        s.context.main.post(WM_ORBIT_SETTINGS_APPLY, crate::util::box_for_post(settings), unhide as isize);
+        let boxed = crate::util::box_for_post(settings);
+        LAST_SENT.with(|last| last.set(boxed));
+        s.context.main.post(WM_ORBIT_SETTINGS_APPLY, boxed, unhide as isize);
     }
     problem
 }
@@ -7634,9 +7636,17 @@ pub fn sync_changed(problem: Option<&str>) {
     }
 }
 
-/// Sends the launcher what's been changed here and not sent yet, and says whether there was
-/// anything. It arrives as its own message.
+thread_local! {
+    /// The settings last sent to the launcher, as `box_for_post` gave them.
+    static LAST_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sends the launcher what's been changed here and not sent yet, and says whether there's anything
+/// it doesn't have, which may have been sent already. It arrives as its own message.
 pub fn flush() -> bool {
+    if crate::util::is_on_its_way(LAST_SENT.with(|last| last.get())) {
+        return true;
+    }
     let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return false };
     if collect(s).0 == s.last_saved {
         return false;

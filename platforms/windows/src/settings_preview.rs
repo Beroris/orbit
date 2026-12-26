@@ -317,7 +317,7 @@ pub fn run(preview: SettingsPreview, dir: Option<PathBuf>) -> i32 {
     if let Some(theme) = preview.theme {
         settings.appearance = theme;
     }
-    crate::sync::start(SendHwnd::new(HWND::default()), &dir, &settings, true, true);
+    crate::sync::start(SendHwnd::new(HWND::default()), &dir, &settings, true);
     let theme = crate::ui::resolve_theme(settings.appearance);
     crate::rows::set_icon_style(settings.icon_style);
     // Nothing answers: the receiver just stays open while the form is up.

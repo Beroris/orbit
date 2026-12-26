@@ -712,7 +712,11 @@ What belongs to one device stays there: shortcuts and HyperKey, the screen, clip
 
 What only means something on one system goes between devices with that system and no others: ids of apps, paths of files, and the apps that keep the shortcut. It's in the document under the system's name, and other systems carry it along. The order of favourites is kept for each system too, as each has favourites the others don't: one order for all would lose the places of whatever the last device to write it lacks. A favourite added on one system goes last on the others. This is the document's version 2. Version 1, in test builds only, had favourites as one list and gave every system the paths and ids of the others. An Orbit that knows only version 1 takes version 2 for a newer Orbit's and leaves it alone, so it can't undo this.
 
-`settings.json` is written before `sync.json` says a change was taken in. The other way round, a write that failed left an old value that read as a new change after a restart, and undid the other device's. When `settings.json` is missing or damaged and Orbit starts with the defaults, the device counts as one just connected. Its defaults would otherwise pass for changes and reset every device.
+`settings.json` is written before `sync.json` says a change was taken in. The other way round, a write that failed left an old value that read as a new change after a restart, and undid the other device's. What's coming in is noted in `sync.json` first, so that when Orbit stops in between, it isn't taken for a change made here either. When `settings.json` is missing or damaged, what's shared is put back from `sync.json`, with any change still waiting. The defaults would otherwise pass for changes and reset every device.
+
+A server can lose its document, or go back to an older copy from a backup. Each device knows the time of everything it has seen there, so it offers again what's missing or older now, rather than taking the loss for a reset. To empty the document for good, disconnect every device first.
+
+A quicklink's id comes from its name. When two devices each made a "Docs" for a different address before either had seen the other's, the second to sync gives its own a new id, and both stay.
 
 **Why.** The owner asked for settings to follow them between PCs through their own server, starting with one document. Merging setting by setting means the server only has to keep a document and a revision number, and nobody is asked to choose between two versions of a file.
 

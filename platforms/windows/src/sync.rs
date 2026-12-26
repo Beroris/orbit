@@ -12,13 +12,13 @@
 //!
 //! A change is written to `sync.json` before anything is sent and forgotten only once the server
 //! has it, so one made with no connection waits through a restart. The token is in
-//! `sync-token.bin`, encrypted with DPAPI so only this Windows account can read it. It's never
-//! in settings.json, an export or a log.
+//! `sync-token.bin` with the address it's for, encrypted with DPAPI so only this Windows account can
+//! read it. It's never in settings.json, an export or a log.
 
 use crate::http::{self, Failure};
 use crate::util::SendHwnd;
 use orbit_core::Settings;
-use orbit_core::sync::{self as shared, Document, Memory, Unreadable};
+use orbit_core::sync::{self as shared, Document, Memory, Taken, Unreadable};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -120,15 +120,32 @@ pub enum Trouble {
 
 const NOT_A_SERVER: Trouble = Trouble::Other("That address didn't answer as a sync server does.");
 const SERVER_PROBLEM: Trouble = Trouble::Other("The server had a problem. Orbit will try again.");
+/// Without its notes, a crash could make old settings look like new changes.
+const CANT_SAVE: Trouble = Trouble::Other("Couldn't save sync's own notes. Orbit will try again.");
+const CANT_SAVE_SETTINGS: Trouble = Trouble::Other("Couldn't save your settings, so nothing was synced. Orbit will try again.");
 
 // --- On the launcher's thread ----------------------------------------------------------------
 
+/// What's in `sync.json`, if it's for an address the token may go to: anyone could have changed it.
+fn read_state(dir: &Path) -> Option<State> {
+    let text = crate::util::read_patiently(&dir.join(STATE_FILE)).ok()?;
+    let state = serde_json::from_slice::<State>(&text).ok()?;
+    (shared::server_address(&state.address).as_deref() == Ok(&state.address)).then_some(state)
+}
+
+/// `defaults`, which stand in for settings that were missing or damaged, with what's shared as it
+/// last was here. Otherwise they'd pass for changes, and be sent to every other device.
+pub fn restored(dir: &Path, defaults: Settings) -> Settings {
+    match read_state(dir) {
+        Some(state) => state.memory.restored(&defaults),
+        None => defaults,
+    }
+}
+
 /// Reads what's remembered and, if this device is connected, syncs a little later. `main` is
-/// empty for a preview, which only looks. `were_read` is false when these are the defaults because
-/// settings.json was missing or damaged.
-pub fn start(main: SendHwnd, dir: &Path, settings: &Settings, were_read: bool, preview: bool) {
-    let state = std::fs::read_to_string(dir.join(STATE_FILE)).ok().and_then(|text| serde_json::from_str::<State>(&text).ok());
-    let state = state.map(|state| State { memory: state.memory.brought_up_to_date(settings, were_read), ..state });
+/// empty for a preview, which only looks.
+pub fn start(main: SendHwnd, dir: &Path, settings: &Settings, preview: bool) {
+    let state = read_state(dir).map(|state| State { memory: state.memory.resumed(settings), ..state });
     SYNC.with(|sync| *sync.borrow_mut() = Some(Sync { main, dir: dir.to_path_buf(), state, phase: Phase::Waiting, round: 0, under_way: false, attempts: 0, unsaved: false }));
     if !preview {
         // What was changed while Orbit wasn't running counts too.
@@ -175,7 +192,10 @@ pub fn connect(address: &str, copied: Option<String>, settings: &Settings) -> Re
         return Err("Copy this device's token from your sync server first, then press Connect.".into());
     }
     let token = shared::device_token(&copied).ok_or("What's copied isn't a device token. Copy just the token, then press Connect.")?;
-    let sealed = crate::util::protect(token.as_bytes(), true).ok_or("Windows couldn't encrypt the token.")?;
+    if shared::has_token(&address, token) {
+        return Err("Your token is in the address. Type the server's address there, then copy the token again and press Connect.".into());
+    }
+    let sealed = crate::util::protect(shared::sealed_token(&address, token).as_bytes(), true).ok_or("Windows couldn't encrypt the token.")?;
     with(|sync| {
         crate::util::write_atomic(&sync.dir.join(TOKEN_FILE), &sealed).map_err(|_| "Couldn't save the token.".to_string())?;
         // A new token for the same server carries on: what's waiting to be sent still is.
@@ -192,25 +212,29 @@ pub fn connect(address: &str, copied: Option<String>, settings: &Settings) -> Re
     .unwrap_or_else(|| Err("Orbit isn't ready yet. Try again in a moment.".into()))
 }
 
-/// Stops syncing here. The settings stay as they are, and so does the server's document.
-pub fn disconnect() {
+/// Stops syncing here. The settings stay as they are, and so does the server's document. Left
+/// behind, either file would have it connected again at the next start, so that isn't called done.
+pub fn disconnect() -> Result<(), &'static str> {
     with(|sync| {
         sync.abandon();
+        for file in [TOKEN_FILE, STATE_FILE] {
+            if !crate::util::remove_patiently(&sync.dir.join(file)) {
+                sync.phase = Phase::Waiting;
+                sync.schedule(LOOK_MS);
+                return Err("Couldn't delete the token or sync's notes. Try again in a moment.");
+            }
+        }
         sync.state = None;
         sync.phase = Phase::Waiting;
-        for file in [TOKEN_FILE, STATE_FILE] {
-            let _ = std::fs::remove_file(sync.dir.join(file));
-        }
-    });
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }
 
 /// What to do with a fetched document.
 pub struct Merge {
-    /// The settings as every device will have them.
-    pub settings: Settings,
-    fetched: Document,
+    pub taken: Taken,
     revision: u64,
-    merged: Document,
 }
 
 /// The document arrived. `None` when there's nothing to take in: it failed, or the round is over.
@@ -227,9 +251,7 @@ pub fn got(round: u64, got: Got, settings: &Settings) -> Option<Merge> {
             }
         };
         sync.note(settings);
-        let memory = &sync.state.as_ref()?.memory;
-        let merged = fetched.merged(&memory.seen, &memory.dirty);
-        Some(Merge { settings: shared::applied(settings, &merged), fetched, revision, merged })
+        Some(Merge { taken: sync.state.as_ref()?.memory.take_in(settings, &fetched), revision })
     })?
 }
 
@@ -243,31 +265,61 @@ pub fn not_now() {
     });
 }
 
-/// The caller is about to use these settings from the server, so they aren't changes made here.
-/// That's only written down by `take_in`, once the settings are saved. The other way round, a crash
-/// in between would leave the old settings looking like newer changes.
-pub fn expect(settings: &Settings) {
+/// The settings couldn't be written to their file, so nothing can be taken in.
+pub fn cant_save_settings() {
     with(|sync| {
         if let Some(state) = &mut sync.state {
-            state.memory.seen = shared::entries(settings);
+            state.memory.expect_nothing();
+        }
+        sync.failed(CANT_SAVE_SETTINGS);
+        sync.schedule(RETRY_MS);
+    });
+}
+
+/// The caller is about to write the settings of `merge` to their file. That's noted first, so that
+/// if Orbit stops in between, they aren't taken for changes made here. False when it couldn't be,
+/// and then the caller mustn't.
+pub fn expect(merge: &Merge) -> bool {
+    with(|sync| {
+        let Some(state) = &mut sync.state else { return false };
+        state.memory.expect(&merge.taken);
+        if sync.save() {
+            return true;
+        }
+        if let Some(state) = &mut sync.state {
+            state.memory.expect_nothing();
+        }
+        sync.failed(CANT_SAVE);
+        sync.schedule(RETRY_MS);
+        false
+    })
+    .unwrap_or(false)
+}
+
+/// The settings are in their file as `merge` has them, and about to be used.
+pub fn taken_in(merge: &Merge) {
+    with(|sync| {
+        if let Some(state) = &mut sync.state {
+            state.memory = merge.taken.memory.clone();
         }
     });
 }
 
-/// The settings are as `merge` has them. Sends what the server doesn't have yet.
-pub fn take_in(merge: Merge) {
+/// Sends what the server doesn't have yet, after `taken_in`.
+pub fn send(merge: Merge) {
     with(|sync| {
-        let round = sync.round;
-        let Some(state) = &mut sync.state else { return };
-        if merge.merged == merge.fetched {
-            state.memory.settled(&merge.fetched);
+        if !merge.taken.is_news {
             sync.done();
             return;
         }
-        sync.save();
+        if !sync.save() {
+            sync.failed(CANT_SAVE);
+            return;
+        }
+        let round = sync.round;
         sync.spawn(move |url, token| {
-            let sent = put(url, token, &merge.merged, merge.revision);
-            Message::Sent(round, merge.merged, sent)
+            let sent = put(url, token, &merge.taken.document, merge.revision);
+            Message::Sent(round, merge.taken.document, sent)
         });
     });
 }
@@ -336,6 +388,11 @@ impl Sync {
             return;
         }
         self.save_if_owed();
+        if self.unsaved {
+            self.failed(CANT_SAVE);
+            self.schedule(RETRY_MS);
+            return;
+        }
         self.under_way = true;
         self.attempts += 1;
         self.round += 1;
@@ -349,7 +406,7 @@ impl Sync {
     fn spawn(&mut self, work: impl FnOnce(&str, &str) -> Message + Send + 'static) {
         let Some(state) = &self.state else { return };
         let url = format!("{}/v1/orbit/documents/{}", state.address, state.document);
-        let Some(token) = read_token(&self.dir) else {
+        let Some(token) = read_token(&self.dir, &state.address) else {
             self.failed(Trouble::Refused);
             return;
         };
@@ -369,7 +426,7 @@ impl Sync {
         self.phase = Phase::Synced(crate::util::local_date_time().1);
         self.save();
         // Something may have changed here while this was on its way.
-        let waiting = self.state.as_ref().is_some_and(|state| !state.memory.dirty.is_empty());
+        let waiting = self.state.as_ref().is_some_and(|state| state.memory.waiting() > 0);
         self.schedule(match () {
             _ if waiting => CHANGED_MS,
             _ if self.unsaved => RETRY_MS,
@@ -388,7 +445,7 @@ impl Sync {
             Trouble::Overtaken => Phase::Waiting,
             Trouble::Other(why) => Phase::Failed(why),
         };
-        let waiting = self.state.as_ref().is_some_and(|state| !state.memory.dirty.is_empty());
+        let waiting = self.state.as_ref().is_some_and(|state| state.memory.waiting() > 0);
         self.schedule(match trouble {
             Trouble::Refused => REFUSED_MS,
             _ if waiting => RETRY_MS,
@@ -401,9 +458,10 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis() as u64)
 }
 
-fn read_token(dir: &Path) -> Option<String> {
+fn read_token(dir: &Path, address: &str) -> Option<String> {
     let sealed = std::fs::read(dir.join(TOKEN_FILE)).ok()?;
-    String::from_utf8(crate::util::protect(&sealed, false)?).ok()
+    let kept = String::from_utf8(crate::util::protect(&sealed, false)?).ok()?;
+    shared::opened_token(&kept, address).map(str::to_string)
 }
 
 // --- What Settings shows -----------------------------------------------------------------------
@@ -415,7 +473,7 @@ pub fn address() -> Option<String> {
 
 /// A line for Settings, its button's label, and whether that can be pressed.
 pub fn row() -> (String, &'static str, bool) {
-    let state = with(|sync| sync.state.as_ref().map(|state| (sync.phase.clone(), state.memory.dirty.len()))).flatten();
+    let state = with(|sync| sync.state.as_ref().map(|state| (sync.phase.clone(), state.memory.waiting()))).flatten();
     let Some((phase, waiting)) = state else {
         return ("Off. Copy this device's token, then press Connect.".into(), "Connect", true);
     };
@@ -570,12 +628,32 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_were_lost_come_back_from_what_sync_remembers() {
+        let dir = std::env::temp_dir().join(format!("orbit-sync-restored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::default();
+        settings.launcher.glass = !settings.launcher.glass;
+        let keep = |address: &str| {
+            let state = State { address: address.into(), document: settings_document(), memory: Memory::on_connecting(&settings) };
+            std::fs::write(dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
+        };
+        assert_eq!(restored(&dir, Settings::default()), Settings::default(), "with no sync there's nothing to go by");
+        keep("https://sync.example.com");
+        assert_eq!(restored(&dir, Settings::default()), settings);
+        keep("http://sync.example.com");
+        assert!(read_state(&dir).is_none(), "an address the token mustn't go to isn't used");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_token_is_kept_encrypted() {
         let dir = std::env::temp_dir().join(format!("orbit-sync-token-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let token = "a-device-token-that-is-long-enough";
-        std::fs::write(dir.join(TOKEN_FILE), crate::util::protect(token.as_bytes(), true).unwrap()).unwrap();
-        assert_eq!(read_token(&dir).as_deref(), Some(token));
+        let kept = shared::sealed_token("https://sync.example.com", token);
+        std::fs::write(dir.join(TOKEN_FILE), crate::util::protect(kept.as_bytes(), true).unwrap()).unwrap();
+        assert_eq!(read_token(&dir, "https://sync.example.com").as_deref(), Some(token));
+        assert_eq!(read_token(&dir, "https://old.example.com"), None, "it's for no other server");
         let kept = std::fs::read(dir.join(TOKEN_FILE)).unwrap();
         assert!(!kept.windows(8).any(|part| part == &token.as_bytes()[..8]));
         let _ = std::fs::remove_dir_all(&dir);

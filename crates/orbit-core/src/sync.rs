@@ -96,10 +96,8 @@ fn is_own(key: &str, links: &[QuickLink]) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub schema: u32,
-    #[serde(default)]
     pub entries: Entries,
     /// Kept for an entry that's gone too, which is how another device learns it was taken away.
-    #[serde(default)]
     pub changed: Stamps,
     /// Whatever a later version adds, carried along untouched.
     #[serde(flatten)]
@@ -140,7 +138,7 @@ impl Document {
     /// This document with the device's own changes put in, each unless the document has a later
     /// one. `local` is the device's entries now and `dirty` the ones it changed since it last
     /// synced. Equal times keep the document's, so that every device settles on the same value.
-    pub fn merged(&self, local: &Entries, dirty: &Stamps) -> Document {
+    fn merged(&self, local: &Entries, dirty: &Stamps) -> Document {
         let mut out = self.clone();
         for (path, at) in dirty {
             if *at <= out.changed.get(path).copied().unwrap_or(0) {
@@ -164,29 +162,81 @@ pub struct Memory {
     /// The document's version these paths are from. 0 in what a test build wrote.
     schema: u32,
     /// The settings as they last were here.
-    pub seen: Entries,
+    seen: Entries,
     /// Changed here and not yet on the server.
-    pub dirty: Stamps,
-    /// The times in the document as it last was on the server.
-    pub changed: Stamps,
+    dirty: Stamps,
+    /// The times in the document as this device last took it in.
+    changed: Stamps,
+    /// Entries of that document this device has otherwise or not at all: another system's, and what
+    /// a later version added. They're never this device's to put back.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    others: BTreeSet<String>,
+    /// What this will be once settings that came in are in their file. Written down first, so that a
+    /// crash in between doesn't leave them looking like changes made here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arriving: Option<Box<Memory>>,
+}
+
+/// What comes of a document from the server. Nothing has changed yet: see [`Memory::take_in`].
+pub struct Taken {
+    /// The settings as every device will have them.
+    pub settings: Settings,
+    /// The document as the server should have it.
+    pub document: Document,
+    /// Whether that isn't what it has now.
+    pub is_news: bool,
+    /// What to remember once `settings` are in their file.
+    pub memory: Memory,
 }
 
 impl Memory {
     /// For a device that has just been connected. What it has already is offered as older than
     /// anything on the server: it fills gaps there and replaces nothing.
     pub fn on_connecting(settings: &Settings) -> Memory {
-        let seen = entries(settings);
-        let dirty = seen.keys().map(|path| (path.clone(), BEFORE_CONNECTING)).collect();
-        Memory { schema: SCHEMA, seen, dirty, changed: Stamps::new() }
+        Memory::new(entries(settings))
     }
 
-    /// What was kept from the last time Orbit ran. The device starts over as one that has just been
-    /// connected when that can't be compared with `settings`:
-    /// - An earlier version kept it, about paths that aren't there any more.
-    /// - `were_read` is false: the file of settings was missing or damaged, so these are the
-    ///   defaults. They'd pass for changes made here, and every other device would be reset too.
-    pub fn brought_up_to_date(self, settings: &Settings, were_read: bool) -> Memory {
-        if were_read && self.schema == SCHEMA { self } else { Memory::on_connecting(settings) }
+    fn new(seen: Entries) -> Memory {
+        let dirty = seen.keys().map(|path| (path.clone(), BEFORE_CONNECTING)).collect();
+        Memory { schema: SCHEMA, seen, dirty, ..Default::default() }
+    }
+
+    /// `settings` with what's shared as it last was here. For when their file was missing or damaged
+    /// and they're the defaults, which would pass for changes and reset every other device.
+    pub fn restored(&self, settings: &Settings) -> Settings {
+        self.restored_on(std::env::consts::OS, settings)
+    }
+
+    fn restored_on(&self, system: &str, settings: &Settings) -> Settings {
+        if self.schema != SCHEMA {
+            return settings.clone();
+        }
+        applied_on(system, settings, &Document { entries: self.seen.clone(), changed: self.changed.clone(), ..Default::default() })
+    }
+
+    /// What was kept from the last time Orbit ran, for the settings it starts with. What an earlier
+    /// version kept is about paths that aren't there any more, so the device starts over as one that
+    /// has just been connected.
+    pub fn resumed(self, settings: &Settings) -> Memory {
+        self.resumed_with(entries(settings))
+    }
+
+    fn resumed_with(mut self, now: Entries) -> Memory {
+        if self.schema != SCHEMA {
+            return Memory::new(now);
+        }
+        // Orbit stopped while settings were coming in. Those that are in the file did come in.
+        if let Some(new) = self.arriving.take() {
+            let paths: BTreeSet<&String> = self.seen.keys().chain(new.seen.keys()).chain(new.changed.keys()).chain(new.dirty.keys()).collect();
+            let arrived: Vec<String> = paths.into_iter().filter(|path| now.get(*path) == new.seen.get(*path)).cloned().collect();
+            for path in arrived {
+                put(&mut self.seen, &path, new.seen.get(&path).cloned());
+                put(&mut self.dirty, &path, new.dirty.get(&path).copied());
+                put(&mut self.changed, &path, new.changed.get(&path).copied());
+            }
+            self.others = new.others;
+        }
+        self
     }
 
     /// Marks what's different from last time as changed at `now`. Says whether anything was.
@@ -201,10 +251,101 @@ impl Memory {
             // Later than any change this device knows of, even where its clock is behind the clock
             // of the device that made that one.
             let known = self.changed.get(path).max(self.dirty.get(path)).copied().unwrap_or(0);
-            self.dirty.insert(path.clone(), now.max(known + 1));
+            self.dirty.insert(path.clone(), now.max(known.saturating_add(1)));
         }
         self.seen = entries;
         !changed.is_empty()
+    }
+
+    /// How many changes the server doesn't have yet.
+    pub fn waiting(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// Puts what `fetched` says together with what's here. `settings` have been through
+    /// [`Memory::note`]. Nothing here changes: when the settings that come of it are different, the
+    /// host says so with [`Memory::expect`], writes the settings to their file, and only then
+    /// remembers what [`Taken::memory`] has. When it can't, all is as it was.
+    pub fn take_in(&self, settings: &Settings, fetched: &Document) -> Taken {
+        self.take_in_on(std::env::consts::OS, settings, fetched)
+    }
+
+    fn take_in_on(&self, system: &str, settings: &Settings, fetched: &Document) -> Taken {
+        let mut memory = self.clone();
+        memory.arriving = None;
+        let mut settings = settings.clone();
+        memory.keep_both(system, &mut settings, fetched);
+        let missing = memory.offer_again(fetched);
+        let document = fetched.merged(&memory.seen, &memory.dirty);
+        let settings = applied_on(system, &settings, &document);
+        memory.seen = entries_on(system, &settings);
+        memory.changed = fetched.changed.clone();
+        memory.changed.extend(missing);
+        // The order of a list is as it's drawn here, with what was added since, and still ours.
+        let is_order = |path: &str| path.ends_with(PINNED_ORDER) || path == EMOJI_ORDER;
+        let ours = |path: &str, value: &Value| memory.seen.get(path).is_some_and(|seen| seen == value || is_order(path));
+        memory.others = document.entries.iter().filter(|(path, value)| !ours(path, value)).map(|(path, _)| path.clone()).collect();
+        let is_news = document != *fetched;
+        if !is_news {
+            memory.settled(fetched);
+        }
+        Taken { settings, document, is_news, memory }
+    }
+
+    /// A server can lose its document, or go back to an older copy of it. What this device has seen
+    /// there and isn't there now wasn't taken away by anyone, as that would have a later time. So
+    /// it's offered again, rather than taken for the defaults. Gives what that was.
+    fn offer_again(&mut self, fetched: &Document) -> Stamps {
+        let is_missing = |path: &str, at: u64| at > fetched.changed.get(path).copied().unwrap_or(0) && !self.others.contains(path);
+        let missing: Stamps = self.changed.iter().filter(|(path, at)| is_missing(path, **at)).map(|(path, at)| (path.clone(), *at)).collect();
+        for (path, at) in &missing {
+            self.dirty.entry(path.clone()).or_insert(*at);
+        }
+        missing
+    }
+
+    /// Ids of quicklinks come from their names, so two devices can each have made a "Docs" for a
+    /// different address without knowing of the other's. The one here gets an id of its own then.
+    fn keep_both(&mut self, system: &str, settings: &mut Settings, fetched: &Document) {
+        let default = Settings::default();
+        for at in 0..settings.links.len() {
+            let link = &settings.links[at];
+            let path = link_path(system, link);
+            let new_here = self.dirty.contains_key(&path) && !self.changed.contains_key(&path);
+            let theirs = fetched.entries.get(&path).and_then(|value| read_link(&link.id, value));
+            if !new_here || theirs.is_none_or(|theirs| theirs.url == link.url) || default.links.iter().any(|first| first.id == link.id) {
+                continue;
+            }
+            let ending = |id: &str| format!("{LINKS}{id}");
+            let taken = |id: &str| settings.links.iter().any(|link| link.id == id) || fetched.changed.keys().chain(fetched.entries.keys()).any(|path| path.ends_with(&ending(id)));
+            let Some(id) = (2..).map(|n| format!("{}-{n}", link.id)).find(|id| !taken(id)) else { continue };
+            let (old_key, new_key) = (format!("link:{}", link.id), format!("link:{id}"));
+            settings.links[at].id = id;
+            for key in settings.pinned.iter_mut().chain(&mut settings.hidden).filter(|key| **key == old_key) {
+                key.clone_from(&new_key);
+            }
+            if let Some(alias) = settings.aliases.remove(&old_key) {
+                settings.aliases.insert(new_key, alias);
+            }
+            // It was never on the server by its old id, so there's nothing to take away there.
+            let now = entries_on(system, settings);
+            let when = self.dirty[&path];
+            self.dirty.retain(|path, _| now.contains_key(path) || !self.seen.contains_key(path));
+            for path in now.keys().filter(|path| self.seen.get(*path) != now.get(*path)) {
+                self.dirty.entry(path.clone()).or_insert(when);
+            }
+            self.seen = now;
+        }
+    }
+
+    /// The settings of `taken` are about to be written to their file.
+    pub fn expect(&mut self, taken: &Taken) {
+        self.arriving = Some(Box::new(taken.memory.clone()));
+    }
+
+    /// They couldn't be.
+    pub fn expect_nothing(&mut self) {
+        self.arriving = None;
     }
 
     /// `document` is on the server. Anything changed here after it was put together stays marked.
@@ -212,6 +353,13 @@ impl Memory {
         self.dirty.retain(|path, at| *at > document.changed.get(path).copied().unwrap_or(0));
         self.changed = document.changed.clone();
     }
+}
+
+fn put<T>(map: &mut BTreeMap<String, T>, path: &str, value: Option<T>) {
+    match value {
+        Some(value) => map.insert(path.to_string(), value),
+        None => map.remove(path),
+    };
 }
 
 fn to_value(settings: &Settings) -> Value {
@@ -226,15 +374,15 @@ fn link_value(link: &QuickLink) -> Value {
     serde_json::to_value(link).expect("a quicklink always serialises")
 }
 
-/// What of `settings` is shared and isn't at its default.
-pub fn entries(settings: &Settings) -> Entries {
-    entries_on(std::env::consts::OS, settings)
+/// Where a quicklink is in the document.
+fn link_path(system: &str, link: &QuickLink) -> String {
+    let path = format!("{LINKS}{}", link.id);
+    if is_local(&link.url) { own(system, &path) } else { path }
 }
 
-/// `settings` with every shared setting as `document` has it, and the rest as it was. A value this
-/// version can't use leaves that one setting alone.
-pub fn applied(settings: &Settings, document: &Document) -> Settings {
-    applied_on(std::env::consts::OS, settings, document)
+/// What of `settings` is shared and isn't at its default.
+fn entries(settings: &Settings) -> Entries {
+    entries_on(std::env::consts::OS, settings)
 }
 
 /// Every setting shared as one value: its path in the document, and its place in settings.json.
@@ -256,13 +404,13 @@ fn entries_on(system: &str, settings: &Settings) -> Entries {
     }
     for link in &settings.links {
         if is_local(&link.url) {
-            out.insert(own(system, &format!("{LINKS}{}", link.id)), link_value(link));
+            out.insert(link_path(system, link), link_value(link));
             continue;
         }
         let mut shared = link.clone();
         let app = std::mem::take(&mut shared.open_with);
         if !default.links.contains(&shared) {
-            out.insert(format!("{LINKS}{}", link.id), link_value(&shared));
+            out.insert(link_path(system, link), link_value(&shared));
         }
         if !app.is_empty() {
             out.insert(own(system, &format!("{OPEN_WITH}{}", link.id)), Value::String(app));
@@ -296,10 +444,18 @@ fn of_kind<'a>(document: &'a Document, system: &str, kind: &str) -> Vec<(&'a str
     document.entries.iter().filter_map(|(path, value)| Some((find(path)?, path.as_str(), value))).collect()
 }
 
+/// The same, for a kind whose keys name something in the launcher. Another system can share one that
+/// here is this system's own, as when both have a quicklink with the same id. That one isn't meant.
+fn of_keys<'a>(document: &'a Document, system: &str, kind: &str, links: &[QuickLink]) -> Vec<(&'a str, &'a str, &'a Value)> {
+    let mut found = of_kind(document, system, kind);
+    found.retain(|(key, path, _)| !path.starts_with(kind) || !is_own(key, links));
+    found
+}
+
 /// A list whose items are shared one by one, in the order it was last put in. What has been added
 /// elsewhere since comes after, the newest last, so every device has the same list.
-fn in_order(document: &Document, system: &str, kind: &str, order: &str) -> Vec<String> {
-    let mut items: Vec<(u64, &str)> = of_kind(document, system, kind)
+fn in_order(document: &Document, items: Vec<(&str, &str, &Value)>, order: &str) -> Vec<String> {
+    let mut items: Vec<(u64, &str)> = items
         .into_iter()
         .filter(|(_, _, value)| **value == Value::Bool(true))
         .map(|(key, path, _)| (document.changed.get(path).copied().unwrap_or(0), key))
@@ -316,6 +472,8 @@ fn in_order(document: &Document, system: &str, kind: &str, order: &str) -> Vec<S
     out
 }
 
+/// `settings` with every shared setting as `document` has it, and the rest as it was. A value this
+/// version can't use leaves that one setting alone.
 fn applied_on(system: &str, settings: &Settings, document: &Document) -> Settings {
     let default = Settings::default();
     let default_value = to_value(&default);
@@ -325,23 +483,26 @@ fn applied_on(system: &str, settings: &Settings, document: &Document) -> Setting
         let mut value = to_value(&out);
         let Some(place) = value.pointer_mut(&pointer).filter(|place| *place != want) else { continue };
         *place = want.clone();
-        if let Ok(changed) = serde_json::from_value(value) {
-            out = changed;
+        let Ok(changed) = serde_json::from_value::<Settings>(value) else { continue };
+        // A choice this version doesn't have is read as the default, which nobody chose.
+        if want.is_string() && to_value(&changed).pointer(&pointer) != Some(want) {
+            continue;
         }
+        out = changed;
     }
     out.links = links(system, &out.links, &default.links, document);
 
     // What's hidden stays in the order it's in here, which nothing depends on.
-    let hidden: Vec<&str> = of_kind(document, system, HIDDEN).into_iter().filter(|(_, _, value)| **value == Value::Bool(true)).map(|(key, ..)| key).collect();
+    let hidden: Vec<&str> = of_keys(document, system, HIDDEN, &out.links).into_iter().filter(|(_, _, value)| **value == Value::Bool(true)).map(|(key, ..)| key).collect();
     out.hidden.retain(|key| hidden.contains(&key.as_str()));
     for key in hidden {
         if !out.hidden.iter().any(|other| other == key) {
             out.hidden.push(key.to_string());
         }
     }
-    out.aliases = of_kind(document, system, ALIASES).into_iter().filter_map(|(key, _, value)| Some((key.to_string(), value.as_str()?.to_string()))).collect();
-    out.pinned = in_order(document, system, PINNED, &own(system, PINNED_ORDER));
-    out.emoji.pinned = in_order(document, system, EMOJI, EMOJI_ORDER);
+    out.aliases = of_keys(document, system, ALIASES, &out.links).into_iter().filter_map(|(key, _, value)| Some((key.to_string(), value.as_str()?.to_string()))).collect();
+    out.pinned = in_order(document, of_keys(document, system, PINNED, &out.links), &own(system, PINNED_ORDER));
+    out.emoji.pinned = in_order(document, of_kind(document, system, EMOJI), EMOJI_ORDER);
     out
 }
 
@@ -404,10 +565,31 @@ pub fn server_address(typed: &str) -> Result<String, &'static str> {
     if host.is_empty() || port.parse::<u16>().is_err() {
         return Err("That address isn't one Orbit can use. It should look like https://sync.example.com.");
     }
+    // A token pasted in the wrong box would pass for the name of a computer, be looked up as one and
+    // stay in a file.
+    if !host.contains('.') && host.len() >= 32 {
+        return Err("That looks like a token. This is for your server's address, like https://sync.example.com.");
+    }
     if !secure && !matches!(host, "127.0.0.1" | "localhost") {
         return Err("The address has to start with https://, so your token isn't sent in the clear.");
     }
     Ok(address)
+}
+
+/// Whether an address has the token in it, and so mustn't be kept or looked up.
+pub fn has_token(address: &str, token: &str) -> bool {
+    address.to_ascii_lowercase().contains(&token.to_ascii_lowercase())
+}
+
+/// A token as it's kept, together with the only server it's for. If Orbit stops halfway through
+/// changing servers, the new token then can't go to the old one.
+pub fn sealed_token(address: &str, token: &str) -> String {
+    format!("{address}\n{token}")
+}
+
+/// The token of [`sealed_token`], if it's for the server at `address`.
+pub fn opened_token<'a>(kept: &'a str, address: &str) -> Option<&'a str> {
+    kept.split_once('\n').filter(|(server, _)| *server == address).map(|(_, token)| token)
 }
 
 /// A device's token as copied, if it can be one.
@@ -424,6 +606,7 @@ mod tests {
     use serde_json::json;
 
     /// A device and the server, as the platform drives them.
+    #[derive(Clone)]
     struct Device {
         system: &'static str,
         settings: Settings,
@@ -455,9 +638,7 @@ mod tests {
         }
 
         fn on(system: &'static str, settings: Settings) -> Device {
-            let seen = entries_on(system, &settings);
-            let dirty = seen.keys().map(|path| (path.clone(), BEFORE_CONNECTING)).collect();
-            Device { system, memory: Memory { schema: SCHEMA, seen, dirty, changed: Stamps::new() }, settings }
+            Device { system, memory: Memory::new(entries_on(system, &settings)), settings }
         }
 
         fn change(&mut self, now: u64, change: impl FnOnce(&mut Settings)) {
@@ -467,14 +648,15 @@ mod tests {
 
         /// Takes in what was fetched and gives what to send, if anything.
         fn take_in(&mut self, fetched: &Document) -> Option<Document> {
-            let merged = fetched.merged(&self.memory.seen, &self.memory.dirty);
-            self.settings = applied_on(self.system, &self.settings, &merged);
-            self.memory.seen = entries_on(self.system, &self.settings);
-            if merged == *fetched {
-                self.memory.settled(fetched);
-                return None;
-            }
-            Some(merged)
+            let taken = self.memory.take_in_on(self.system, &self.settings, fetched);
+            (self.settings, self.memory) = (taken.settings, taken.memory);
+            taken.is_news.then_some(taken.document)
+        }
+
+        /// As if Orbit had been closed and opened again.
+        fn restart(&mut self) {
+            let kept: Memory = serde_json::from_str(&serde_json::to_string(&self.memory).unwrap()).unwrap();
+            self.memory = kept.resumed_with(entries_on(self.system, &self.settings));
         }
 
         fn sync(&mut self, server: &mut Server) {
@@ -497,7 +679,7 @@ mod tests {
     #[test]
     fn defaults_share_nothing_and_an_empty_document_gives_them_back() {
         assert!(entries(&Settings::default()).is_empty());
-        assert_eq!(applied(&Settings::default(), &Document::default()), Settings::default());
+        assert_eq!(applied_on("windows", &Settings::default(), &Document::default()), Settings::default());
     }
 
     #[test]
@@ -529,7 +711,7 @@ mod tests {
         for path in ["launch_at_login", "clipboard.enabled", "hyper.enabled", "custom_commands", "extensions.enabled"] {
             document.entries.insert(path.into(), json!(true));
         }
-        assert_eq!(applied(&s, &document), s);
+        assert_eq!(applied_on("windows", &s, &document), s);
     }
 
     #[test]
@@ -697,7 +879,7 @@ mod tests {
         let kept: Memory = serde_json::from_str(&serde_json::to_string(&a.memory).unwrap()).unwrap();
         assert_eq!(kept, a.memory);
         // Changed while Orbit wasn't running, or saved just before it stopped.
-        let mut again = Device { system: a.system, settings: a.settings.clone(), memory: kept.brought_up_to_date(&a.settings, true) };
+        let mut again = Device { system: a.system, settings: a.settings.clone(), memory: kept.resumed_with(entries_on(a.system, &a.settings)) };
         assert_eq!(again.memory, a.memory);
         again.settings.launcher.glass = false;
         let now = entries_on(again.system, &again.settings);
@@ -717,14 +899,16 @@ mod tests {
         a.sync(&mut server);
         b.sync(&mut server);
         let shared = b.settings.clone();
-        // Damaged, so Orbit starts with the defaults, and only what sync remembers is left.
-        a.settings = Settings::default();
-        a.memory = a.memory.brought_up_to_date(&a.settings, false);
-        a.memory.note_entries(entries_on(a.system, &a.settings), 200);
+        // Changed with no connection, and then damaged, so only what sync remembers is left.
+        a.change(150, |s| s.launcher.glass = false);
+        a.settings = a.memory.restored_on(a.system, &Settings::default());
+        a.restart();
+        assert!(!a.memory.note_entries(entries_on(a.system, &a.settings), 200), "what's back isn't a change");
         a.sync(&mut server);
         b.sync(&mut server);
-        assert_eq!(b.settings, shared);
-        assert_eq!(a.settings, shared, "and it has its own back");
+        assert!(!b.settings.launcher.glass, "what was waiting to be sent still was");
+        assert_eq!(a.settings, b.settings);
+        assert_eq!(Settings { launcher: shared.launcher.clone(), ..b.settings }, shared, "and nothing else has changed");
     }
 
     #[test]
@@ -742,9 +926,176 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_only_a_later_version_has_leaves_the_one_here() {
+        let (mut a, _, _) = two();
+        a.change(100, |s| s.icon_style = IconStyle::Amber);
+        let text = r#"{"schema":2,"entries":{"icon_style":"neon"},"changed":{"icon_style":500}}"#;
+        assert_eq!(a.take_in(&Document::parse(text.as_bytes()).unwrap()), None);
+        assert_eq!(a.settings.icon_style, IconStyle::Amber);
+        assert!(!a.memory.note_entries(entries_on(a.system, &a.settings), 900), "and isn't sent over it");
+    }
+
+    #[test]
+    fn a_server_that_lost_its_document_gets_it_back() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| {
+            s.appearance = Appearance::Dark;
+            s.links = vec![link("wiki", "Wiki")];
+            s.pinned = vec!["app:code".into(), "link:wiki".into()];
+            s.aliases.insert("cmd:notes".into(), "n".into());
+        });
+        mac.change(110, |s| s.pinned = vec!["app:com.apple.Safari".into()]);
+        for _ in 0..2 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        let (was, pc_was, mac_was) = (server.document.clone(), pc.settings.clone(), mac.settings.clone());
+        for first_is_pc in [true, false] {
+            let (mut pc, mut mac) = (pc.clone(), mac.clone());
+            let mut server = Server::default();
+            // Read, but the write never got there, and Orbit was closed. It still knows.
+            let first = if first_is_pc { &mut pc } else { &mut mac };
+            assert!(first.take_in(&server.document.clone()).is_some());
+            first.restart();
+            first.sync(&mut server);
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+            assert_eq!((&pc.settings, &mac.settings), (&pc_was, &mac_was));
+            assert_eq!(server.document.changed, was.changed, "with both systems' own");
+            let but_order = |document: &Document| document.entries.clone().into_iter().filter(|(path, _)| !path.ends_with(PINNED_ORDER)).collect::<Entries>();
+            assert_eq!(but_order(&server.document), but_order(&was));
+        }
+    }
+
+    #[test]
+    fn a_server_that_went_back_to_an_older_copy_is_brought_up_to_date() {
+        let (mut a, mut b, mut server) = two();
+        a.change(100, |s| {
+            s.launcher.max_visible_rows = 5;
+            s.links.push(link("old", "Old"));
+        });
+        a.sync(&mut server);
+        let backup = server.document.clone();
+        b.sync(&mut server);
+        b.change(200, |s| {
+            s.launcher.max_visible_rows = 9;
+            s.links.pop();
+            s.icon_style = IconStyle::Amber;
+        });
+        b.sync(&mut server);
+        a.sync(&mut server);
+        let wanted = b.settings.clone();
+        server.document = backup;
+        a.sync(&mut server);
+        b.sync(&mut server);
+        assert_eq!((&a.settings, &b.settings), (&wanted, &wanted), "a deleted link stays deleted too");
+    }
+
+    #[test]
+    fn settings_that_came_in_before_a_crash_are_not_a_change_made_here() {
+        let (mut a, mut b, mut server) = two();
+        a.change(100, |s| s.launcher.max_visible_rows = 5);
+        a.sync(&mut server);
+        let taken = b.memory.take_in_on(b.system, &b.settings, &server.document);
+        b.memory.expect(&taken);
+        let before = b.clone();
+        // In the file, but Orbit stopped before it wrote down that they were.
+        b.settings = taken.settings;
+        b.restart();
+        assert!(!b.memory.note_entries(entries_on(b.system, &b.settings), 900));
+        // Meanwhile it was changed again, which mustn't be undone.
+        a.change(200, |s| s.launcher.max_visible_rows = 9);
+        a.sync(&mut server);
+        b.sync(&mut server);
+        assert_eq!(b.settings.launcher.max_visible_rows, 9);
+        // Or it stopped before they were in the file.
+        let mut b = before;
+        b.restart();
+        assert!(!b.memory.note_entries(entries_on(b.system, &b.settings), 900));
+        b.sync(&mut server);
+        assert_eq!(b.settings.launcher.max_visible_rows, 9);
+    }
+
+    #[test]
+    fn a_change_after_taking_one_in_wins_though_nothing_was_sent_yet() {
+        let (mut a, mut b, mut server) = two();
+        a.change(1_000_000, |s| s.launcher.max_visible_rows = 5);
+        a.sync(&mut server);
+        b.change(10, |s| s.launcher.glass = false);
+        assert!(b.take_in(&server.document.clone()).is_some(), "but the write never got there");
+        b.change(20, |s| s.launcher.max_visible_rows = 9);
+        b.sync(&mut server);
+        assert_eq!(b.settings.launcher.max_visible_rows, 9);
+    }
+
+    #[test]
+    fn quicklinks_made_apart_with_the_same_name_are_both_kept() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        for offline in [false, true] {
+            let (mut a, mut b, mut server) = two();
+            if offline {
+                a.sync(&mut server);
+                b.sync(&mut server);
+            }
+            a.change(100, |s| s.links.push(docs("https://one.example")));
+            b.change(200, |s| {
+                s.links.push(docs("https://two.example"));
+                s.pinned = vec!["link:link-docs".into()];
+                s.aliases.insert("link:link-docs".into(), "d".into());
+            });
+            if !offline {
+                b.memory = Memory::new(entries_on(b.system, &b.settings));
+            }
+            for _ in 0..2 {
+                a.sync(&mut server);
+                b.sync(&mut server);
+            }
+            assert_eq!(a.settings, Settings { links: a.settings.links.clone(), ..b.settings.clone() });
+            for device in [&a, &b] {
+                let mut all: Vec<(&str, &str)> = device.settings.links.iter().skip(1).map(|link| (link.id.as_str(), link.url.as_str())).collect();
+                all.sort();
+                assert_eq!(all, [("link-docs", "https://one.example"), ("link-docs-2", "https://two.example")]);
+                assert_eq!(device.settings.pinned, ["link:link-docs-2"], "what was about it still is");
+                assert_eq!(device.settings.aliases, BTreeMap::from([("link:link-docs-2".to_string(), "d".to_string())]));
+            }
+        }
+        // The same link made twice is one, and so is one whose address was changed.
+        let (mut a, mut b, mut server) = two();
+        a.change(100, |s| s.links.push(docs("https://one.example")));
+        b.change(200, |s| s.links.push(docs("https://one.example")));
+        a.sync(&mut server);
+        b.sync(&mut server);
+        b.change(300, |s| s.links[1].url = "https://three.example".into());
+        b.sync(&mut server);
+        a.sync(&mut server);
+        assert_eq!((a.settings.links.len(), a.settings.links[1].url.as_str()), (2, "https://three.example"));
+    }
+
+    #[test]
+    fn what_another_system_says_of_its_own_link_is_not_about_the_one_here() {
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| s.links.push(QuickLink { url: r"C:\Docs".into(), ..link("docs", "Docs") }));
+        mac.change(110, |s| {
+            s.links.push(link("docs", "Docs"));
+            s.pinned = vec!["link:docs".into()];
+        });
+        mac.sync(&mut server);
+        pc.sync(&mut server);
+        assert!(pc.settings.pinned.is_empty());
+        pc.change(200, |s| s.pinned = vec!["link:docs".into()]);
+        pc.sync(&mut server);
+        pc.change(300, |s| s.pinned.clear());
+        pc.sync(&mut server);
+        mac.sync(&mut server);
+        assert!(pc.settings.pinned.is_empty(), "taken off here, it stays off");
+        assert_eq!(mac.settings.pinned, ["link:docs"], "and stays where it was meant");
+    }
+
+    #[test]
     fn a_newer_or_damaged_document_is_left_alone() {
         assert_eq!(Document::parse(br#"{"schema":3,"entries":[]}"#), Err(Unreadable::Newer));
         assert_eq!(Document::parse(br#"{"schema":2,"entries":[]}"#), Err(Unreadable::Damaged));
+        assert_eq!(Document::parse(br#"{"schema":2}"#), Err(Unreadable::Damaged), "that isn't an empty one");
         assert_eq!(Document::parse(b"{}"), Err(Unreadable::Damaged));
         assert_eq!(Document::parse(b"<html>"), Err(Unreadable::Damaged));
     }
@@ -893,7 +1244,7 @@ mod tests {
 
         let old = br#"{"schema":1,"entries":{"pinned":["app:notepad"],"links/x":{"id":"x","name":"X","url":"C:\\x","alias":""}},"changed":{"pinned":9999999999999,"links/x":9999999999999}}"#;
         let mut server = Server { document: Document::parse(old).unwrap(), revision: 7 };
-        pc.memory = serde_json::from_value::<Memory>(json!({"seen": {"pinned": ["cmd:notes"]}, "dirty": {"pinned": 5}})).unwrap().brought_up_to_date(&pc.settings, true);
+        pc.memory = serde_json::from_value::<Memory>(json!({"seen": {"pinned": ["cmd:notes"]}, "dirty": {"pinned": 5}})).unwrap().resumed_with(entries_on(pc.system, &pc.settings));
         let before = pc.settings.clone();
         assert!(pc.take_in(&server.document.clone()).is_some(), "it starts the document afresh");
         assert_eq!(pc.settings, before, "from its own settings, and loses none");
@@ -920,6 +1271,21 @@ mod tests {
         for wrong in ["", "http://sync.example.com", "http://127.0.0.1.example.com", "ftp://example.com", "https://", "https://example.com:port", "https://me@example.com", "https://a b", "https://example.com?x"] {
             assert!(server_address(wrong).is_err(), "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_token_is_never_taken_for_an_address_or_sent_to_another_server() {
+        let token = "aB3_-".repeat(9);
+        for typed in [token.clone(), format!("https://{token}/"), format!("{token}:443")] {
+            assert!(server_address(&typed).is_err(), "{typed}");
+        }
+        assert!(server_address("my-nas").is_ok());
+        assert!(has_token(&format!("https://example.com/{token}"), &token) && has_token(&format!("https://{}.example", token.to_lowercase()), &token));
+        assert!(!has_token("https://sync.example.com", &token));
+        let kept = sealed_token("https://sync.example.com", &token);
+        assert_eq!(opened_token(&kept, "https://sync.example.com"), Some(token.as_str()));
+        assert_eq!(opened_token(&kept, "https://old.example.com"), None);
+        assert_eq!(opened_token(&token, "https://sync.example.com"), None);
     }
 
     #[test]

@@ -102,7 +102,7 @@ Settings → Data → Sync shares one JSON document through a server of your own
 }
 ```
 
-`entries` has the shared settings that aren't at their defaults, by their place in `settings.json`; quicklinks, hidden items, aliases, favourites and pinned emoji have an entry each. `changed` has when each was last changed, in milliseconds since 1970, also for one that's gone back to its default or been deleted. 1 means it was set before that device was connected. Entries and fields this version doesn't know are kept as they are.
+`entries` has the shared settings that aren't at their defaults, by their place in `settings.json`; quicklinks, hidden items, aliases, favourites and pinned emoji have an entry each. `changed` has when each was last changed, in milliseconds since 1970, also for one that's gone back to its default or been deleted. 1 means it was set before that device was connected. Entries and fields this version doesn't know are kept as they are. A document without both isn't one Orbit reads.
 
 What only means something on one system is under `on/windows/`, `on/macos/` or `on/linux/`, and the other systems keep it without using it: quicklinks to files and folders, the app a quicklink opens with, the apps that keep the launcher's shortcut, the order of favourites, and favourites, aliases and hidden items that are apps, custom commands or quicklinks to files.
 

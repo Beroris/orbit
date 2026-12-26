@@ -16,6 +16,11 @@ impl App {
                     crate::settings_win::sync_changed(Some(why));
                     return;
                 }
+                // What's in memory alone would look like it had been synced.
+                if self.save_failed && !self.save_again() {
+                    crate::settings_win::sync_changed(Some("Couldn't save your settings, so Orbit can't sync them yet. Try again in a moment."));
+                    return;
+                }
                 let copied = clipboard::take_text();
                 if let Some(text) = copied.clone().filter(|text| !text.trim().is_empty()) {
                     self.worker.send(Req::ClipForgetText { text });
@@ -25,7 +30,11 @@ impl App {
                 return;
             }
             Message::SyncNow => sync::sync_now(),
-            Message::Disconnect => sync::disconnect(),
+            Message::Disconnect => {
+                let problem = sync::disconnect().err();
+                crate::settings_win::sync_changed(problem);
+                return;
+            }
             Message::Got(round, got) => {
                 // What's still being changed in Settings comes first, through its own message, and
                 // this again after it.
@@ -34,33 +43,49 @@ impl App {
                     return;
                 }
                 // An earlier save that failed is made good first.
-                if self.save_failed {
-                    if !self.write_settings(&self.settings) {
+                if self.save_failed && !self.save_again() {
+                    sync::cant_save_settings();
+                    crate::settings_win::sync_changed(None);
+                    return;
+                }
+                if let Some(merge) = sync::got(round, got, &self.settings) {
+                    let is_new = merge.taken.settings != self.settings;
+                    if is_new && self.visible {
                         sync::not_now();
                         crate::settings_win::sync_changed(None);
                         return;
                     }
-                    self.save_failed = false;
-                    sync::settings_saved(&self.settings);
-                }
-                if let Some(merge) = sync::got(round, got, &self.settings) {
-                    if merge.settings != self.settings {
-                        // Written before anything counts as taken in. When it can't be, as while a
-                        // backup has the file open, nothing has changed and it's fetched again.
-                        if self.visible || !self.write_settings(&merge.settings) {
-                            sync::not_now();
-                            crate::settings_win::sync_changed(None);
-                            return;
-                        }
-                        sync::expect(&merge.settings);
-                        self.apply_settings(merge.settings.clone());
+                    // Written before anything counts as taken in. When it can't be, as while a
+                    // backup has the file open, nothing has changed and it's fetched again.
+                    if is_new && !sync::expect(&merge) {
+                        crate::settings_win::sync_changed(None);
+                        return;
+                    }
+                    if is_new && !self.write_settings(&merge.taken.settings) {
+                        sync::cant_save_settings();
+                        crate::settings_win::sync_changed(None);
+                        return;
+                    }
+                    sync::taken_in(&merge);
+                    if is_new {
+                        self.apply_settings(merge.taken.settings.clone());
                         self.reopen_settings();
                     }
-                    sync::take_in(merge);
+                    sync::send(merge);
                 }
             }
             Message::Sent(round, document, result) => sync::sent(round, &document, result),
         }
         crate::settings_win::sync_changed(None);
+    }
+
+    /// Makes good an earlier save that failed.
+    fn save_again(&mut self) -> bool {
+        if !self.write_settings(&self.settings) {
+            return false;
+        }
+        self.save_failed = false;
+        sync::settings_saved(&self.settings);
+        true
     }
 }

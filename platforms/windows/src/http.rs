@@ -92,7 +92,10 @@ fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wa
     let (secure, host, port, path) = split_url(url).ok_or(Failure::BadAddress)?;
     unsafe {
         let agent = crate::util::wide(&format!("Orbit/{}", env!("CARGO_PKG_VERSION")));
-        let session = Net(WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        // What's told to a server on this PC in the clear is no business of a proxy's.
+        let here = !secure && matches!(host.as_str(), "127.0.0.1" | "localhost");
+        let proxy = if here { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+        let session = Net(WinHttpOpen(PCWSTR(agent.as_ptr()), proxy, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
             return Err(Failure::Unreachable);
         }
@@ -110,13 +113,11 @@ fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wa
         if request.0.is_null() {
             return Err(Failure::Unreachable);
         }
-        let option = |option: u32, value: u32| {
-            let _ = WinHttpSetOption(Some(request.0), option, Some(&value.to_le_bytes()));
-        };
+        let option = |option: u32, value: u32| WinHttpSetOption(Some(request.0), option, Some(&value.to_le_bytes())).is_ok();
         option(WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES);
         option(WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH);
-        if header.is_some() {
-            option(WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER);
+        if header.is_some() && !option(WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER) {
+            return Err(Failure::Unreachable);
         }
         let headers: Vec<u16> = headers.iter().map(|header| format!("{header}\r\n")).collect::<String>().encode_utf16().collect();
         let body = body.unwrap_or(&[]);
