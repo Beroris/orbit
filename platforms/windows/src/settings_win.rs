@@ -758,7 +758,7 @@ fn ext_entries(installed: &[crate::extensions::Installed]) -> Vec<ExtEntry> {
 fn ext_is_on(settings: &Settings, entry: &ExtEntry) -> bool {
     match entry.builtin {
         Some(ext) => ext.is_on(settings),
-        None => settings.extensions.enabled.iter().any(|id| *id == entry.id),
+        None => settings.extensions.enabled.contains(&entry.id),
     }
 }
 
@@ -10694,6 +10694,8 @@ mod tests {
     #[test]
     fn the_extensions_table_shows_each_extension_and_its_commands_while_open() {
         let mut settings = Settings::default();
+        // On, so that its row is there on a PC without Spotlight too.
+        settings.extensions.spotlight = true;
         let entries = ext_entries(&[]);
         let items = search_items(&[], &settings, &[]);
         let at_of = |ext: BuiltinExt| entries.iter().position(|entry| entry.builtin == Some(ext)).unwrap();
