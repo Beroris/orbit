@@ -758,7 +758,7 @@ fn ext_entries(installed: &[crate::extensions::Installed]) -> Vec<ExtEntry> {
 fn ext_is_on(settings: &Settings, entry: &ExtEntry) -> bool {
     match entry.builtin {
         Some(ext) => ext.is_on(settings),
-        None => settings.extensions.enabled.iter().any(|id| *id == entry.id),
+        None => settings.extensions.enabled.contains(&entry.id),
     }
 }
 
