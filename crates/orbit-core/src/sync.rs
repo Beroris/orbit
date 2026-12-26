@@ -75,6 +75,11 @@ fn own(system: &str, path: &str) -> String {
     format!("on/{system}/{path}")
 }
 
+/// Whether `path` is where a quicklink is, shared or some system's own.
+fn is_link_path(path: &str) -> bool {
+    path.strip_prefix("on/").and_then(|rest| rest.split_once('/')).map_or(path, |(_, rest)| rest).starts_with(LINKS)
+}
+
 /// Whether a quicklink opens something on the computer it was made on. Asked the same way on every
 /// system, unlike `links::is_path`: a Mac has to know a Windows path when it sees one.
 fn is_local(url: &str) -> bool {
@@ -171,6 +176,9 @@ pub struct Memory {
     /// a later version added. They're never this device's to put back.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     others: BTreeSet<String>,
+    /// Where that document had quicklinks. A time isn't enough to tell: a deleted one has that too.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    links: BTreeSet<String>,
     /// What this will be once settings that came in are in their file. Written down first, so that a
     /// crash in between doesn't leave them looking like changes made here.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +241,7 @@ impl Memory {
                 put(&mut self.seen, &path, new.seen.get(&path).cloned());
                 put(&mut self.dirty, &path, new.dirty.get(&path).copied());
                 put(&mut self.changed, &path, new.changed.get(&path).copied());
+                if new.links.contains(&path) { self.links.insert(path) } else { self.links.remove(&path) };
             }
             self.others = new.others;
         }
@@ -280,6 +289,8 @@ impl Memory {
         let settings = applied_on(system, &settings, &document);
         memory.seen = entries_on(system, &settings);
         memory.changed = fetched.changed.clone();
+        memory.links.retain(|path| missing.contains_key(path));
+        memory.links.extend(fetched.entries.keys().filter(|path| is_link_path(path)).cloned());
         memory.changed.extend(missing);
         // The order of a list is as it's drawn here, with what was added since, and still ours.
         let is_order = |path: &str| path.ends_with(PINNED_ORDER) || path == EMOJI_ORDER;
@@ -311,9 +322,13 @@ impl Memory {
         for at in 0..settings.links.len() {
             let link = &settings.links[at];
             let path = link_path(system, link);
-            let new_here = self.dirty.contains_key(&path) && !self.changed.contains_key(&path);
-            let theirs = fetched.entries.get(&path).and_then(|value| read_link(&link.id, value));
-            if !new_here || theirs.is_none_or(|theirs| theirs.url == link.url) || default.links.iter().any(|first| first.id == link.id) {
+            let is_known = self.links.contains(&path) && !self.others.contains(&path);
+            // The one this system would show by that id, unless it's this very link, whose address
+            // has changed between one that's shared and one that's this system's own.
+            let shared = format!("{LINKS}{}", link.id);
+            let was_this = |path: &String| self.dirty.contains_key(path) && !self.seen.contains_key(path);
+            let theirs = [own(system, &shared), shared].iter().filter(|path| !was_this(path)).find_map(|path| read_link(&link.id, fetched.entries.get(path)?));
+            if is_known || !self.dirty.contains_key(&path) || theirs.is_none_or(|theirs| theirs.url == link.url) || default.links.iter().any(|first| first.id == link.id) {
                 continue;
             }
             let ending = |id: &str| format!("{LINKS}{id}");
@@ -352,6 +367,7 @@ impl Memory {
     pub fn settled(&mut self, document: &Document) {
         self.dirty.retain(|path, at| *at > document.changed.get(path).copied().unwrap_or(0));
         self.changed = document.changed.clone();
+        self.links = document.entries.keys().filter(|path| is_link_path(path)).cloned().collect();
     }
 }
 
@@ -1079,6 +1095,7 @@ mod tests {
             s.links.push(link("docs", "Docs"));
             s.pinned = vec!["link:docs".into()];
         });
+        pc.sync(&mut server);
         mac.sync(&mut server);
         pc.sync(&mut server);
         assert!(pc.settings.pinned.is_empty());
@@ -1089,6 +1106,88 @@ mod tests {
         mac.sync(&mut server);
         assert!(pc.settings.pinned.is_empty(), "taken off here, it stays off");
         assert_eq!(mac.settings.pinned, ["link:docs"], "and stays where it was meant");
+    }
+
+    /// Each device's quicklinks but the first one, by address.
+    fn addresses(device: &Device) -> Vec<&str> {
+        let mut all: Vec<&str> = device.settings.links.iter().skip(1).map(|link| link.url.as_str()).collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_web_link_and_a_folder_with_the_same_name_are_both_kept() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        for folder_first in [false, true] {
+            let (mut a, mut b, mut server) = (Device::on("windows", Settings::default()), Device::on("windows", Settings::default()), Server::default());
+            a.change(100, |s| s.links.push(docs("https://one.example")));
+            b.change(200, |s| s.links.push(docs(r"C:\Docs")));
+            if folder_first {
+                b.sync(&mut server);
+            }
+            for _ in 0..2 {
+                a.sync(&mut server);
+                b.sync(&mut server);
+            }
+            assert_eq!((addresses(&a), addresses(&b)), (vec![r"C:\Docs", "https://one.example"], vec![r"C:\Docs", "https://one.example"]));
+        }
+        // An address changed from one kind to the other is still the same link.
+        let (mut a, mut b, mut server) = (Device::on("windows", Settings::default()), Device::on("windows", Settings::default()), Server::default());
+        a.change(100, |s| s.links.push(docs("https://one.example")));
+        a.sync(&mut server);
+        b.sync(&mut server);
+        for (at, url) in [(200, r"C:\Docs"), (300, "https://two.example")] {
+            b.change(at, |s| s.links[1].url = url.into());
+            b.sync(&mut server);
+            a.sync(&mut server);
+            assert_eq!((addresses(&a), a.settings.links[1].id.as_str()), (vec![url], "link-docs"));
+        }
+    }
+
+    #[test]
+    fn a_folder_link_given_a_web_address_leaves_another_systems_link_alone() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        let (mut pc, mut mac, mut server) = pc_and_mac();
+        pc.change(100, |s| s.links.push(docs(r"C:\Docs")));
+        mac.change(110, |s| s.links.push(docs("https://mac.example")));
+        for _ in 0..2 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        assert_eq!((addresses(&pc), addresses(&mac)), (vec![r"C:\Docs"], vec!["https://mac.example"]));
+        pc.change(200, |s| s.links[1].url = "https://pc.example".into());
+        for _ in 0..2 {
+            pc.sync(&mut server);
+            mac.sync(&mut server);
+        }
+        assert_eq!((addresses(&pc), addresses(&mac)), (vec!["https://mac.example", "https://pc.example"], vec!["https://mac.example", "https://pc.example"]));
+    }
+
+    #[test]
+    fn quicklinks_made_apart_are_both_kept_though_one_of_that_name_was_deleted() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        let (mut a, mut b, mut server) = two();
+        a.change(100, |s| s.links.push(docs("https://old.example")));
+        a.sync(&mut server);
+        b.sync(&mut server);
+        a.change(200, |s| s.links.truncate(1));
+        a.sync(&mut server);
+        b.sync(&mut server);
+        a.change(300, |s| s.links.push(docs("https://one.example")));
+        b.change(400, |s| s.links.push(docs("https://two.example")));
+        a.restart();
+        b.restart();
+        for _ in 0..2 {
+            a.sync(&mut server);
+            b.sync(&mut server);
+        }
+        assert_eq!((addresses(&a), addresses(&b)), (vec!["https://one.example", "https://two.example"], vec!["https://one.example", "https://two.example"]));
+        // Deleted and made again on one device is a change to the one there was.
+        a.change(500, |s| s.links.retain(|link| link.id != "link-docs"));
+        a.change(600, |s| s.links.push(docs("https://three.example")));
+        a.sync(&mut server);
+        b.sync(&mut server);
+        assert_eq!(addresses(&b), ["https://three.example", "https://two.example"]);
     }
 
     #[test]

@@ -982,13 +982,21 @@ fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
             return (Settings::default(), true, Some("Orbit couldn't open your settings file, so defaults are in use and changes won't be saved. Restart Orbit to try again.".to_string()));
         }
     };
+    // What was shared can be put back. While it isn't known what that was, the defaults mustn't be
+    // saved, or they'd pass for changes and reset every other device.
+    let settings = match outcome {
+        LoadOutcome::Missing | LoadOutcome::Corrupt(_) => match crate::sync::restored(dir, &settings) {
+            Some(settings) => settings,
+            None => return (settings, true, Some("Orbit couldn't open sync's own notes to put your settings back, so defaults are in use and changes won't be saved. Restart Orbit to try again.".to_string())),
+        },
+        _ => settings,
+    };
     match outcome {
-        LoadOutcome::Loaded => (settings, false, None),
-        LoadOutcome::Missing => (crate::sync::restored(dir, settings), false, None),
+        LoadOutcome::Loaded | LoadOutcome::Missing => (settings, false, None),
         LoadOutcome::Corrupt(_) => {
             // Keep the damaged file for the user, and start from defaults.
             let _ = std::fs::rename(&path, dir.join("settings.damaged.json"));
-            (crate::sync::restored(dir, settings), false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()))
+            (settings, false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()))
         }
         LoadOutcome::NewerVersion(version) => (settings, true, Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved."))),
     }
@@ -8440,6 +8448,16 @@ mod settings_file_tests {
         });
         assert!(load_settings(&dir) == (mine, false, None));
         later.join().unwrap();
+
+        // With sync's notes held too, the file stays for the next start.
+        std::fs::write(&path, "{ nope").unwrap();
+        std::fs::write(dir.join("sync.json"), "{}").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("sync.json")).unwrap();
+        for is_there in [true, false] {
+            assert!(load_settings(&dir).1 && path.exists() == is_there);
+            let _ = std::fs::remove_file(&path);
+        }
+        drop(held);
 
         for bad in [&b"{ nope"[..], b"{\"hotkey_notice\":\"\xff\"}"] {
             std::fs::write(&path, bad).unwrap();

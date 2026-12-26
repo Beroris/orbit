@@ -85,6 +85,10 @@ struct Sync {
     /// `sync.json` couldn't be written, as when a backup had it open. It's tried again before the
     /// next sync, so a change that's waiting doesn't stay in memory alone.
     unsaved: bool,
+    /// `sync.json` is there and couldn't be opened. It's tried again before each sync.
+    unread: bool,
+    /// It has been read since, and what it says isn't put next to the settings yet.
+    unresumed: bool,
 }
 
 thread_local! {
@@ -126,27 +130,39 @@ const CANT_SAVE_SETTINGS: Trouble = Trouble::Other("Couldn't save your settings,
 
 // --- On the launcher's thread ----------------------------------------------------------------
 
+/// `sync.json` is there, and another program has it to itself.
+struct Unopened;
+
 /// What's in `sync.json`, if it's for an address the token may go to: anyone could have changed it.
-fn read_state(dir: &Path) -> Option<State> {
-    let text = crate::util::read_patiently(&dir.join(STATE_FILE)).ok()?;
-    let state = serde_json::from_slice::<State>(&text).ok()?;
-    (shared::server_address(&state.address).as_deref() == Ok(&state.address)).then_some(state)
+/// Nothing when there's no such file or it's no good, which isn't the same as not knowing.
+fn read_state(dir: &Path) -> Result<Option<State>, Unopened> {
+    let text = match crate::util::read_patiently(&dir.join(STATE_FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Unopened),
+    };
+    let state = serde_json::from_slice::<State>(&text).ok();
+    Ok(state.filter(|state| shared::server_address(&state.address).as_deref() == Ok(&state.address)))
 }
 
 /// `defaults`, which stand in for settings that were missing or damaged, with what's shared as it
-/// last was here. Otherwise they'd pass for changes, and be sent to every other device.
-pub fn restored(dir: &Path, defaults: Settings) -> Settings {
+/// last was here. Otherwise they'd pass for changes, and be sent to every other device. Nothing when
+/// `sync.json` can't be opened: the defaults mustn't be saved then.
+pub fn restored(dir: &Path, defaults: &Settings) -> Option<Settings> {
     match read_state(dir) {
-        Some(state) => state.memory.restored(&defaults),
-        None => defaults,
+        Ok(Some(state)) => Some(state.memory.restored(defaults)),
+        Ok(None) => Some(defaults.clone()),
+        Err(Unopened) => None,
     }
 }
 
 /// Reads what's remembered and, if this device is connected, syncs a little later. `main` is
 /// empty for a preview, which only looks.
 pub fn start(main: SendHwnd, dir: &Path, settings: &Settings, preview: bool) {
-    let state = read_state(dir).map(|state| State { memory: state.memory.resumed(settings), ..state });
-    SYNC.with(|sync| *sync.borrow_mut() = Some(Sync { main, dir: dir.to_path_buf(), state, phase: Phase::Waiting, round: 0, under_way: false, attempts: 0, unsaved: false }));
+    let read = read_state(dir);
+    let unread = read.is_err();
+    let state = read.ok().flatten().map(|state| State { memory: state.memory.resumed(settings), ..state });
+    SYNC.with(|sync| *sync.borrow_mut() = Some(Sync { main, dir: dir.to_path_buf(), state, phase: Phase::Waiting, round: 0, under_way: false, attempts: 0, unsaved: false, unread, unresumed: false }));
     if !preview {
         // What was changed while Orbit wasn't running counts too.
         settings_saved(settings);
@@ -197,13 +213,24 @@ pub fn connect(address: &str, copied: Option<String>, settings: &Settings) -> Re
     }
     let sealed = crate::util::protect(shared::sealed_token(&address, token).as_bytes(), true).ok_or("Windows couldn't encrypt the token.")?;
     with(|sync| {
+        // It may well have changes in it that are waiting to be sent.
+        if !sync.read_again() {
+            return Err("Another program has sync's own notes open. Try again in a moment.".to_string());
+        }
         crate::util::write_atomic(&sync.dir.join(TOKEN_FILE), &sealed).map_err(|_| "Couldn't save the token.".to_string())?;
         // A new token for the same server carries on: what's waiting to be sent still is.
         if sync.state.as_ref().is_none_or(|state| state.address != address) {
-            sync.state = Some(State { address, document: settings_document(), memory: Memory::on_connecting(settings) });
-        }
-        if !sync.save() {
-            return Err("Couldn't save the sync settings.".to_string());
+            let was = sync.state.replace(State { address, document: settings_document(), memory: Memory::on_connecting(settings) });
+            if !sync.save() {
+                // Not connected now, so not later either, when the file can be written again.
+                sync.unsaved = false;
+                if was.is_none() {
+                    let _ = crate::util::remove_patiently(&sync.dir.join(TOKEN_FILE));
+                }
+                sync.state = was;
+                return Err("Couldn't save the sync settings.".to_string());
+            }
+            sync.unresumed = false;
         }
         sync.abandon();
         sync.begin();
@@ -268,7 +295,7 @@ pub fn not_now() {
 /// The settings couldn't be written to their file, so nothing can be taken in.
 pub fn cant_save_settings() {
     with(|sync| {
-        if let Some(state) = &mut sync.state {
+        if let Some(state) = sync.state.as_mut().filter(|_| !sync.unresumed) {
             state.memory.expect_nothing();
         }
         sync.failed(CANT_SAVE_SETTINGS);
@@ -348,15 +375,29 @@ pub fn sent(round: u64, document: &Document, result: Result<(), Trouble>) {
 
 impl Sync {
     fn schedule(&self, ms: u32) {
-        if self.state.is_some() {
+        if self.state.is_some() || self.unread {
             unsafe {
                 SetTimer(Some(self.main.get()), crate::app::TIMER_SYNC, ms, None);
             }
         }
     }
 
+    /// Reads `sync.json` if it couldn't be opened before. False when it still can't be.
+    fn read_again(&mut self) -> bool {
+        if self.unread {
+            let Ok(state) = read_state(&self.dir) else { return false };
+            self.unread = false;
+            self.unresumed = state.is_some();
+            self.state = state;
+        }
+        true
+    }
+
     fn note(&mut self, settings: &Settings) -> bool {
         let Some(state) = &mut self.state else { return false };
+        if std::mem::take(&mut self.unresumed) {
+            state.memory = std::mem::take(&mut state.memory).resumed(settings);
+        }
         let changed = state.memory.note(settings, now_ms());
         if changed {
             self.save();
@@ -384,6 +425,10 @@ impl Sync {
     }
 
     fn begin(&mut self) {
+        if !self.read_again() {
+            self.schedule(RETRY_MS);
+            return;
+        }
         if self.under_way || self.state.is_none() {
             return;
         }
@@ -475,6 +520,9 @@ pub fn address() -> Option<String> {
 pub fn row() -> (String, &'static str, bool) {
     let state = with(|sync| sync.state.as_ref().map(|state| (sync.phase.clone(), state.memory.waiting()))).flatten();
     let Some((phase, waiting)) = state else {
+        if with(|sync| sync.unread).unwrap_or(false) {
+            return ("Another program has sync's own notes open. Orbit will try again.".into(), "Try again", true);
+        }
         return ("Off. Copy this device's token, then press Connect.".into(), "Connect", true);
     };
     match phase {
@@ -627,6 +675,38 @@ mod tests {
         assert_eq!(get(&url, "t"), Err(NOT_A_SERVER));
     }
 
+    /// As another program does that has a file to itself.
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn notes_that_cant_be_opened_are_read_later_and_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("orbit-sync-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = "https://sync.example.com";
+        let mut settings = Settings::default();
+        let mut memory = Memory::on_connecting(&settings);
+        settings.launcher.glass = !settings.launcher.glass;
+        assert!(memory.note(&settings, 500));
+        std::fs::write(dir.join(STATE_FILE), serde_json::to_vec(&State { address: address.into(), document: settings_document(), memory }).unwrap()).unwrap();
+        let held = hold(&dir.join(STATE_FILE));
+        start(SendHwnd::new(windows::Win32::Foundation::HWND::default()), &dir, &settings, true);
+        assert!(super::address().is_none() && !wants_token() && row().0.contains("notes"));
+        assert!(connect(address, Some("aB3_-".repeat(9)), &settings).is_err(), "that would forget what's waiting");
+        assert!(!dir.join(TOKEN_FILE).exists());
+        drop(held);
+        settings.launcher.max_visible_rows = 5;
+        assert_eq!(with(Sync::read_again), Some(true));
+        assert_eq!(super::address().as_deref(), Some(address));
+        settings_saved(&settings);
+        assert_eq!(with(|sync| sync.state.as_ref().unwrap().memory.waiting()), Some(2), "the change from before, and the one since");
+        SYNC.with(|sync| sync.borrow_mut().take());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn settings_that_were_lost_come_back_from_what_sync_remembers() {
         let dir = std::env::temp_dir().join(format!("orbit-sync-restored-{}", std::process::id()));
@@ -637,11 +717,15 @@ mod tests {
             let state = State { address: address.into(), document: settings_document(), memory: Memory::on_connecting(&settings) };
             std::fs::write(dir.join(STATE_FILE), serde_json::to_vec(&state).unwrap()).unwrap();
         };
-        assert_eq!(restored(&dir, Settings::default()), Settings::default(), "with no sync there's nothing to go by");
+        let restored = |dir: &Path| restored(dir, &Settings::default());
+        assert_eq!(restored(&dir), Some(Settings::default()), "with no sync there's nothing to go by");
         keep("https://sync.example.com");
-        assert_eq!(restored(&dir, Settings::default()), settings);
+        assert_eq!(restored(&dir), Some(settings.clone()));
+        let held = hold(&dir.join(STATE_FILE));
+        assert_eq!(restored(&dir), None, "what it says isn't known");
+        drop(held);
         keep("http://sync.example.com");
-        assert!(read_state(&dir).is_none(), "an address the token mustn't go to isn't used");
+        assert!(read_state(&dir).is_ok_and(|state| state.is_none()), "an address the token mustn't go to isn't used");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
