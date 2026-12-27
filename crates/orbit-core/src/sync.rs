@@ -1213,6 +1213,60 @@ mod tests {
         }
     }
 
+    /// Three devices do things to quicklinks of one name in a random order, with lost answers, lost
+    /// documents and restarts. However it goes, they settle, and agree.
+    #[test]
+    fn quicklinks_of_one_name_always_settle() {
+        const URLS: [&str; 5] = ["https://one.example", "https://two.example", "https://three.example", "C:\\One", "D:\\Two"];
+        for seed in 1..=150_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pick = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % below as u64) as usize
+            };
+            let mut devices = ["windows", "windows", "macos"].map(|system| Device::on(system, Settings::default()));
+            let mut server = Server::default();
+            let mut lost = Document::default();
+            for step in 0..14_u64 {
+                let device = &mut devices[pick(3)];
+                let (now, url, which) = (100 + step * 10 - pick(30) as u64, URLS[pick(URLS.len())], pick(3));
+                match pick(12) {
+                    0..=2 => device.change(now, |s| {
+                        if !s.links.iter().any(|link| link.id == "link-docs") {
+                            s.links.push(QuickLink { url: url.into(), ..link("link-docs", "Docs") });
+                        }
+                    }),
+                    3..=4 => device.change(now, |s| s.links.iter_mut().skip(1 + which).take(1).for_each(|link| link.url = url.into())),
+                    5 => device.change(now, |s| {
+                        if s.links.len() > 1 + which {
+                            s.links.remove(1 + which);
+                        }
+                    }),
+                    6 => device.restart(),
+                    // Its answer never came.
+                    7 => {
+                        if let Some(document) = device.take_in(&server.document.clone()) {
+                            server.document = document;
+                        }
+                    }
+                    8 if step % 5 == 0 => server.document = std::mem::replace(&mut lost, server.document.clone()),
+                    _ => device.sync(&mut server),
+                }
+            }
+            for _ in 0..3 {
+                devices.iter_mut().for_each(|device| device.sync(&mut server));
+            }
+            let settled = (server.document.clone(), devices.each_ref().map(|device| device.settings.clone()));
+            for _ in 0..2 {
+                devices.iter_mut().for_each(|device| device.sync(&mut server));
+            }
+            assert_eq!(settled, (server.document.clone(), devices.each_ref().map(|device| device.settings.clone())), "seed {seed}");
+            assert_eq!(addresses(&devices[0]), addresses(&devices[1]), "seed {seed}");
+        }
+    }
+
     #[test]
     fn a_folder_link_given_a_web_address_leaves_another_systems_link_alone() {
         let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
