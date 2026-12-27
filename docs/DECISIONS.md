@@ -716,7 +716,7 @@ What only means something on one system goes between devices with that system an
 
 A server can lose its document, or go back to an older copy from a backup. Each device knows the time of everything it has seen there, so it offers again what's missing or older now, rather than taking the loss for a reset. To empty the document for good, disconnect every device first.
 
-A quicklink's id comes from its name. When two devices each made a "Docs" for a different address before either had seen the other's, the second to sync gives its own a new id, and both stay. A device that's connected again counts as new too: a quicklink whose address was changed elsewhere in the meantime comes back beside the new one, as Orbit can't tell that from two of the same name. One too many is easy to delete.
+A quicklink's id comes from its name. When two devices each made a "Docs" for a different address before either had seen the other's, the second to sync gives its own a new id, and both stay. A device that's connected again counts as new too: a quicklink whose address was changed elsewhere in the meantime comes back beside the new one, as Orbit can't tell that from two of the same name. So does a link deleted elsewhere in the meantime, and one whose address is changed right after a sync whose answer never came. A link too many is easy to delete, and a lost one can't be brought back.
 
 `sync.json` can be there and not open, as while a backup has it. That's not the same as not being connected. Orbit then tries again, and doesn't connect anew, which would forget what's waiting. If `settings.json` is gone or damaged at the same time, nothing is saved until the next start.
 

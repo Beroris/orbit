@@ -322,13 +322,25 @@ impl Memory {
         for at in 0..settings.links.len() {
             let link = &settings.links[at];
             let path = link_path(system, link);
-            let is_known = self.links.contains(&path) && !self.others.contains(&path);
+            let Some(when) = self.dirty.get(&path).copied() else { continue };
+            let shared = format!("{LINKS}{}", link.id);
+            let owned = own(system, &shared);
+            let changed = |path: &str| fetched.changed.get(path).copied().unwrap_or(0);
+            // Another device made it a link of this system's own, before it was changed here.
+            let has_moved = path == shared && !fetched.entries.contains_key(&path) && fetched.entries.contains_key(&owned) && when > changed(&path);
+            if (self.links.contains(&path) && !self.others.contains(&path) && !has_moved) || default.links.iter().any(|first| first.id == link.id) {
+                continue;
+            }
             // The one this system would show by that id, unless it's this very link, whose address
             // has changed between one that's shared and one that's this system's own.
-            let shared = format!("{LINKS}{}", link.id);
-            let was_this = |path: &String| self.dirty.contains_key(path) && !self.seen.contains_key(path);
-            let theirs = [own(system, &shared), shared].iter().filter(|path| !was_this(path)).find_map(|path| read_link(&link.id, fetched.entries.get(path)?));
-            if is_known || !self.dirty.contains_key(&path) || theirs.is_none_or(|theirs| theirs.url == link.url) || default.links.iter().any(|first| first.id == link.id) {
+            let was_this = |path: &str| self.dirty.get(path).is_some_and(|at| *at > changed(path)) && !self.seen.contains_key(path);
+            let theirs = [&owned, &shared].into_iter().filter(|path| !was_this(path)).find_map(|path| read_link(&link.id, fetched.entries.get(path)?));
+            let clashes = match theirs {
+                Some(theirs) => theirs.url != link.url,
+                // There was another by that name. It being deleted later says nothing of this one.
+                None => when <= changed(&path),
+            };
+            if !clashes {
                 continue;
             }
             let ending = |id: &str| format!("{LINKS}{id}");
@@ -344,7 +356,6 @@ impl Memory {
             }
             // It was never on the server by its old id, so there's nothing to take away there.
             let now = entries_on(system, settings);
-            let when = self.dirty[&path];
             self.dirty.retain(|path, _| now.contains_key(path) || !self.seen.contains_key(path));
             for path in now.keys().filter(|path| self.seen.get(*path) != now.get(*path)) {
                 self.dirty.entry(path.clone()).or_insert(when);
@@ -1141,6 +1152,64 @@ mod tests {
             b.sync(&mut server);
             a.sync(&mut server);
             assert_eq!((addresses(&a), a.settings.links[1].id.as_str()), (vec![url], "link-docs"));
+        }
+    }
+
+    #[test]
+    fn deleting_one_link_leaves_another_of_that_name_elsewhere() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        for url in ["https://mine.example", r"C:\Docs"] {
+            for connects_later in [false, true] {
+                let (mut a, mut b) = (Device::on("windows", Settings::default()), Device::on("windows", Settings::default()));
+                let mut server = Server::default();
+                if !connects_later {
+                    b.sync(&mut server);
+                }
+                a.change(100, |s| s.links.push(docs(if url.starts_with('C') { r"D:\Other" } else { "https://other.example" })));
+                a.sync(&mut server);
+                a.change(500, |s| s.links.truncate(1));
+                a.sync(&mut server);
+                b.change(400, |s| {
+                    s.links.push(docs(url));
+                    s.pinned = vec!["link:link-docs".into()];
+                });
+                if connects_later {
+                    b.memory = Memory::new(entries_on(b.system, &b.settings));
+                }
+                for _ in 0..3 {
+                    b.sync(&mut server);
+                    a.sync(&mut server);
+                }
+                assert_eq!((addresses(&a), addresses(&b)), (vec![url], vec![url]));
+                assert_eq!((&a.settings.pinned, &b.settings.pinned), (&vec!["link:link-docs-2".to_string()], &vec!["link:link-docs-2".to_string()]));
+            }
+        }
+    }
+
+    #[test]
+    fn an_address_changed_later_is_not_hidden_by_one_made_a_folder_before() {
+        let docs = |url: &str| QuickLink { url: url.into(), ..link("link-docs", "Docs") };
+        for (first, second) in [("https://one.example", r"C:\Docs"), (r"C:\Docs", "https://one.example")] {
+            for b_is_first in [false, true] {
+                let (mut a, mut b, mut server) = (Device::on("windows", Settings::default()), Device::on("windows", Settings::default()), Server::default());
+                a.change(100, |s| s.links.push(docs(first)));
+                a.sync(&mut server);
+                b.sync(&mut server);
+                // B changes its kind, and A, later, only where it goes.
+                let later = if first.starts_with('C') { r"C:\New" } else { "https://new.example" };
+                b.change(200, |s| s.links[1].url = second.into());
+                a.change(250, |s| s.links[1].url = later.into());
+                if b_is_first {
+                    b.sync(&mut server);
+                }
+                for _ in 0..3 {
+                    a.sync(&mut server);
+                    b.sync(&mut server);
+                }
+                assert_eq!(addresses(&a), addresses(&b));
+                assert!(addresses(&a).contains(&later), "{:?}", addresses(&a));
+                assert!(addresses(&a).len() <= 2);
+            }
         }
     }
 

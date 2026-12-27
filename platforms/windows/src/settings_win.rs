@@ -7618,7 +7618,12 @@ pub fn update_changed() {
 pub fn sync_changed(problem: Option<&str>) {
     let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return };
     let (text, label, can_press) = crate::sync::row();
-    let connected = crate::sync::address().is_some();
+    let address = crate::sync::address();
+    let connected = address.is_some();
+    // It can be connected without that box, when sync's notes couldn't be opened until now.
+    if let Some(address) = address.filter(|address| get_text(s.controls.sync.address) != *address) {
+        set_text(s.controls.sync.address, &address);
+    }
     if !connected {
         move_focus_off(s, s.controls.sync.off);
     }
