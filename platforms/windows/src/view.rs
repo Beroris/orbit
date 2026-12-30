@@ -141,8 +141,14 @@ impl Scope {
         }
     }
 
-    pub fn empty_message(&self) -> Option<&'static str> {
+    /// What a list with nothing in it says. `searched` is whether something is typed: a search
+    /// that found nothing isn't the same as a list with nothing in it yet.
+    pub fn empty_message(&self, searched: bool) -> Option<&'static str> {
         match self {
+            Scope::Notes if searched => Some("No notes match"),
+            Scope::Snippets if searched => Some("No snippets match"),
+            Scope::Clipboard if searched => Some("Nothing you\u{2019}ve copied matches"),
+            Scope::Links if !searched => Some("No quicklinks yet"),
             Scope::Root => Some("No results"),
             Scope::Notes => Some("No notes yet"),
             Scope::Snippets => Some("No snippets yet"),
@@ -308,6 +314,8 @@ pub struct View {
     pub scroll: usize,
     /// Where results from the data thread go in `rows`, so they never shift rows above them.
     pub async_insert_at: usize,
+    /// Rows are still on their way, so an empty list doesn't say yet that there's nothing.
+    pub waiting: bool,
     pub secondary_label: Option<&'static str>,
     pub visible_rows: usize,
     pub stack: Vec<SavedView>,
@@ -327,6 +335,7 @@ impl View {
             selected: 0,
             scroll: 0,
             async_insert_at: 0,
+            waiting: false,
             secondary_label: None,
             visible_rows,
             stack: Vec::new(),

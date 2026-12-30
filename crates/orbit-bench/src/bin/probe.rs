@@ -3,6 +3,8 @@
 //! `probe PATH` replaces the file with the time. `probe PATH --append` adds a line instead, so a
 //! test can count how many times it ran. `probe --window`, with `--fullscreen` if it should fill
 //! the screen, shows a plain window for a test to act on, and closes by itself after a minute.
+//! `probe --put-picture FILE` stands in for Orbit putting a picture on the clipboard, and gets it
+//! wrong: it empties the clipboard, then hangs or crashes, as `probe.txt` beside the picture says.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
@@ -11,6 +13,25 @@ fn main() {
     if path == "--window" {
         test_window::run(std::env::args().nth(2).as_deref() == Some("--fullscreen"));
         return;
+    }
+    #[cfg(windows)]
+    if path == "--put-picture" {
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+        let Some(picture) = std::env::args_os().nth(2) else { return };
+        let beside = |name: &str| std::path::Path::new(&picture).with_file_name(name);
+        let how = std::fs::read_to_string(beside("probe.txt")).unwrap_or_default();
+        if let Ok(mut ran) = std::fs::OpenOptions::new().create(true).append(true).open(beside("probe-ran.txt")) {
+            let _ = std::io::Write::write_all(&mut ran, format!("{how}\n").as_bytes());
+        }
+        unsafe {
+            let _ = OpenClipboard(None);
+            let _ = EmptyClipboard();
+            if how == "hang" {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            let _ = CloseClipboard();
+        }
+        std::process::abort();
     }
     #[cfg(windows)]
     let now = {

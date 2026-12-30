@@ -54,6 +54,9 @@ impl App {
         self.file_seq += 1;
         let seq = self.file_seq;
         self.file_latest[place as usize] = seq;
+        if place == Place::List {
+            self.view.waiting = true;
+        }
         self.files().search(seq, place, text, max, sort);
     }
 
@@ -149,6 +152,7 @@ impl App {
         if self.view.scope != Scope::Files {
             return;
         }
+        self.view.waiting = false;
         self.view.rows.clear();
         match result {
             Ok(hits) => {

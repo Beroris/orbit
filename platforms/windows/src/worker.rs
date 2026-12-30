@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 
 /// More than anyone keeps, and enough that the list in Settings never needs paging.
 const SNIPPET_LIST_LIMIT: usize = 5000;
@@ -190,6 +190,9 @@ fn below_normal_priority() {
     }
 }
 
+/// How long without a request before the data thread gives back what it keeps.
+const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(12);
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     dir: PathBuf,
@@ -217,6 +220,8 @@ fn run(
                     Req::LoadIcon { hash, size } => {
                         reply(Resp::Icon { hash, size, pixels: load_icon(&dir, hash, size) })
                     }
+                    // Nothing can be found, but the list is told so and doesn't wait for good.
+                    Req::Search { seq, scope, query, .. } => reply(Resp::Results { seq, scope, query, rows: Vec::new() }),
                     Req::Shutdown => {
                         reply(Resp::Finished);
                         break;
@@ -231,7 +236,28 @@ fn run(
     let _ = store.apply_clip_retention(&policy).map(|blobs| remove_blobs(&dir, &blobs));
     let mut note_tokens: HashMap<u64, i64> = HashMap::new();
 
-    for request in rx.iter() {
+    // Once there has been nothing to do for a while, the pages SQLite keeps are given back, once,
+    // and then this waits for as long as it takes.
+    let mut idle = true;
+    loop {
+        let request = if idle {
+            match rx.recv() {
+                Ok(request) => request,
+                Err(_) => break,
+            }
+        } else {
+            match rx.recv_timeout(IDLE_AFTER) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => {
+                    store.shed_memory();
+                    crate::app::release_free_heap();
+                    idle = true;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        idle = false;
         match request {
             Req::Search { seq, scope, query, limit } => {
                 if seq < latest.load(Ordering::Relaxed) {
@@ -239,7 +265,10 @@ fn run(
                 }
                 match search(&store, scope, &query, limit) {
                     Ok(rows) => reply(Resp::Results { seq, scope, query, rows }),
-                    Err(error) => reply(Resp::Failed(format!("Search failed: {error}"))),
+                    Err(error) => {
+                        reply(Resp::Results { seq, scope, query, rows: Vec::new() });
+                        reply(Resp::Failed(format!("Search failed: {error}")));
+                    }
                 }
             }
             Req::LoadIcon { hash, size } => {
@@ -601,7 +630,7 @@ fn sanitize_file_name(title: &str) -> String {
 /// Everything Orbit creates in its data folder, and nothing else that might be there.
 fn delete_local_files(dir: &Path) {
     orbit_data::remove_database_files(dir);
-    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log"] {
+    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log", "ai.json", "ai-key.bin", crate::sync::STATE_FILE, crate::sync::TOKEN_FILE] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     for folder in ["icons", "clipboard-images", crate::favicon::FOLDER] {

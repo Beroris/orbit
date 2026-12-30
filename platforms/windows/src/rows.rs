@@ -302,6 +302,9 @@ pub struct Row {
     pub group: u8,
 }
 
+/// The kind of a row that's only offered because a search found nothing, such as a web search.
+pub const KIND_FALLBACK: &str = "Fallback";
+
 /// A menu's entries that do something with the item: open it, copy it, show where it is.
 pub const GROUP_USE: u8 = 0;
 /// Those that arrange it: favourites, its hotkey and alias, pinning, editing.

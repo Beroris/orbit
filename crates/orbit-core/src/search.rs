@@ -219,6 +219,14 @@ impl SearchIndex {
             let title = self.get(record.folded_title);
             let alias = self.get(record.folded_alias);
             let missing = (q_mask & !record.mask).count_ones();
+            // Once the list is full, a kind of match that couldn't get onto it isn't looked for.
+            // The kinds that cost the most to find are the ones worth least, so with plenty of
+            // good matches nearly every item is settled by a comparison or two.
+            let bonus = record.usage as i32 + if record.pinned { PIN_BONUS } else { 0 };
+            let needed = match out.last() {
+                Some(worst) if out.len() == limit => worst.score - MAX_QUALITY_BONUS - bonus,
+                _ => i32::MIN,
+            };
             let mut best = None;
 
             if !alias.is_empty() {
@@ -226,17 +234,17 @@ impl SearchIndex {
             }
             if best.is_none() {
                 if missing == 0 {
-                    best = score_title(title, record.word_starts, q);
+                    best = score_title(title, record.word_starts, q, needed);
                 }
                 // A misspelled word beats letters that merely appear in order: "zne" means
                 // Zen, not any long title with a z, an n and an e somewhere in it.
                 let weak = matches!(best, None | Some((MatchClass::Fuzzy, _)));
-                if weak && typos > 0 && missing <= typos as u32 {
+                if weak && typos > 0 && missing <= typos as u32 && MatchClass::Typo.base_score() >= needed {
                     if let Some(typo) = score_typo(title, record.word_starts, q, typos) {
                         best = Some(typo);
                     }
                 }
-                if best.is_none() && record.folded_keywords.len > 0 {
+                if best.is_none() && record.folded_keywords.len > 0 && MatchClass::Metadata.base_score() >= needed {
                     best = score_keywords(
                         self.get(record.folded_keywords),
                         record.keyword_starts,
@@ -247,8 +255,7 @@ impl SearchIndex {
             if let Some((class, quality)) = best {
                 let score = class.base_score()
                     + quality.clamp(0, MAX_QUALITY_BONUS)
-                    + record.usage as i32
-                    + if record.pinned { PIN_BONUS } else { 0 };
+                    + bonus;
                 self.insert_top(out, limit, Hit { item: i as u32, score, class });
             }
         }
@@ -319,7 +326,8 @@ fn find_word_prefix(text: &str, starts: u64, q: &str) -> Option<usize> {
     None
 }
 
-fn score_title(title: &str, starts: u64, q: &str) -> Option<(MatchClass, i32)> {
+/// How `q` matches a title, best kind first. Kinds with a base score under `needed` may be missed.
+fn score_title(title: &str, starts: u64, q: &str, needed: i32) -> Option<(MatchClass, i32)> {
     if title == q {
         return Some((MatchClass::ExactName, 0));
     }
@@ -343,10 +351,16 @@ fn score_title(title: &str, starts: u64, q: &str) -> Option<(MatchClass, i32)> {
     if is_acronym(title, starts, q) {
         return Some((MatchClass::Acronym, closeness(q.len(), starts.count_ones() as usize)));
     }
+    if MatchClass::Substring.base_score() < needed {
+        return None;
+    }
     if q.len() >= 2 {
         if let Some(at) = title.find(q) {
             return Some((MatchClass::Substring, closeness(q.len(), title.len()) - (at as i32).min(40)));
         }
+    }
+    if MatchClass::Fuzzy.base_score() < needed {
+        return None;
     }
     score_fuzzy(title, starts, q).map(|quality| (MatchClass::Fuzzy, quality))
 }
@@ -590,6 +604,41 @@ mod tests {
         ("Firefox", "", 0, false),
         ("File Explorer", "", 0, false),
     ];
+
+    #[test]
+    fn skipping_what_cannot_win_changes_nothing() {
+        // The same search with room for everything looks for every kind of match in every item.
+        let words = ["Code", "Chrome", "Calculator", "Notes", "Visual Studio", "Power Point", "Coder", "Decode", "Zen", "Note", "Cocoa", "Sync"];
+        let mut index = SearchIndex::new();
+        let mut seed = 7u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % n
+        };
+        for i in 0..1500 {
+            let title = format!("{} {}{}", words[next(words.len())], words[next(words.len())], if i % 3 == 0 { i.to_string() } else { String::new() });
+            index.add(&SearchItem {
+                key: format!("k{i}"),
+                title,
+                alias: if i % 97 == 0 { "code".into() } else { String::new() },
+                keywords: if i % 5 == 0 { "chrome browser".into() } else { String::new() },
+                pinned: i % 41 == 0,
+                usage: if i % 7 == 0 { next(800) as u16 } else { 0 },
+                ..Default::default()
+            });
+        }
+        let mut scratch = QueryScratch::default();
+        for query in ["c", "co", "cod", "code", "cdoe", "chorme", "vis pow", "vs", "note", "calcualtor", "browser", "oco", "zne", "cc", "synk code"] {
+            let (mut all, mut few) = (Vec::new(), Vec::new());
+            index.search(query, usize::MAX, &mut scratch, &mut all);
+            for limit in [1, 3, 30] {
+                index.search(query, limit, &mut scratch, &mut few);
+                let expected: Vec<_> = all.iter().take(limit).map(|hit| (hit.item, hit.score, hit.class)).collect();
+                let got: Vec<_> = few.iter().map(|hit| (hit.item, hit.score, hit.class)).collect();
+                assert_eq!(got, expected, "{query} at {limit}");
+            }
+        }
+    }
 
     #[test]
     fn exact_name_beats_longer_prefix() {

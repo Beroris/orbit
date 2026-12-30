@@ -333,16 +333,24 @@ impl Store {
         Ok(path.filter(|p| !p.is_empty()))
     }
 
-    /// Deletes every text clip that is exactly `text`, pinned or not, such as a key Orbit was given
-    /// that must not stay in history.
+    /// Deletes every text clip that is `text`, whatever space is around it, pinned or not, such as a
+    /// key Orbit was given that must not stay in history.
     pub fn delete_clips_with_text(&self, text: &str) -> Result<usize> {
-        let hash = content_hash(text.as_bytes()) as i64;
-        let trimmed = text.trim();
-        let mut removed = self.clip.prepare_cached("DELETE FROM clip_items WHERE kind = 'text' AND hash = ?1 AND text = ?2")?.execute(params![hash, text])?;
-        if trimmed != text {
-            removed += self.clip.prepare_cached("DELETE FROM clip_items WHERE kind = 'text' AND text = ?1")?.execute(params![trimmed])?;
+        let removed = self
+            .clip
+            .prepare_cached("DELETE FROM clip_items WHERE kind = 'text' AND (text = ?1 OR trim(text, char(9, 10, 11, 12, 13, 32)) = ?2)")?
+            .execute(params![text, text.trim()])?;
+        if removed > 0 {
+            self.leave_no_trace()?;
         }
         Ok(removed)
+    }
+
+    /// Deleted text stays readable in the file otherwise: in the search index until it's tidied, in
+    /// free pages until the file is compacted, and in the write-ahead log until that's emptied.
+    fn leave_no_trace(&self) -> Result<()> {
+        self.clip.execute_batch("INSERT INTO clip_fts(clip_fts) VALUES ('optimize'); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
     }
 
     /// Deletes everything not pinned, or everything if `include_pinned`. Compacts the file so
@@ -361,7 +369,7 @@ impl Store {
                 }
             }
         }
-        self.clip.execute_batch("INSERT INTO clip_fts(clip_fts) VALUES ('optimize'); VACUUM;")?;
+        self.leave_no_trace()?;
         Ok(blobs)
     }
 }
@@ -374,6 +382,32 @@ mod tests {
 
     fn add(s: &Store, text: &str) -> i64 {
         s.add_clip(&NewClip::text(text.into(), "test.exe"), &POLICY).unwrap().0
+    }
+
+    #[test]
+    fn a_secret_taken_out_of_history_is_in_none_of_its_files() {
+        let dir = std::env::temp_dir().join(format!("orbit-test-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir, true).unwrap();
+        let secret = "q7Zr4nXw9LmT2vKc8Hs5bYd3";
+        let is_kept = || {
+            std::fs::read_dir(&dir).unwrap().flatten().any(|file| {
+                let bytes = std::fs::read(file.path()).unwrap().to_ascii_lowercase();
+                bytes.windows(secret.len()).any(|part| part == secret.to_ascii_lowercase().as_bytes())
+            })
+        };
+        add(&store, "before");
+        for copy in [format!("{secret}\r\n"), secret.to_string(), format!("  {secret}\t")] {
+            add(&store, &copy);
+        }
+        add(&store, "after");
+        assert!(is_kept());
+        assert_eq!(store.delete_clips_with_text(&format!("{secret}\n")).unwrap(), 3, "whatever space was copied with it");
+        assert!(!is_kept());
+        assert_eq!(store.delete_clips_with_text(secret).unwrap(), 0);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

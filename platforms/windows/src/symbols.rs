@@ -1027,9 +1027,10 @@ fn place(buffer: &Backbuffer, glyph: char, size: f32, weight: Weight, degrees: f
             if masks.len() >= MASKS_MOST {
                 masks.clear();
             }
-            masks.insert(key, mask);
+            masks.insert(key, (mask, 0));
         }
-        let mask = &masks[&key];
+        let Some((mask, opening)) = masks.get_mut(&key) else { return false };
+        *opening = crate::text::mark_opening(*opening);
         blend_mask(buffer, mask, left_px as i32, top_px as i32, ink);
         true
     })
@@ -1060,12 +1061,23 @@ struct Mask {
 const MASKS_MOST: usize = 384;
 
 thread_local! {
-    static MASKS: std::cell::RefCell<std::collections::HashMap<MaskKey, Mask>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Each with the last opening of the launcher that drew it. See `text::opening_began`.
+    static MASKS: std::cell::RefCell<std::collections::HashMap<MaskKey, (Mask, u32)>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// Lets go of the symbols worked out so far, as when memory is short.
 pub fn forget_masks() {
     MASKS.with(|masks| *masks.borrow_mut() = std::collections::HashMap::new());
+}
+
+/// Lets go of the symbols the next opening of the launcher isn't likely to draw.
+pub fn keep_opening() {
+    let last = crate::text::last_opening();
+    MASKS.with(|masks| {
+        let mut masks = masks.borrow_mut();
+        masks.retain(|_, (_, opening)| last != 0 && *opening == last);
+        masks.shrink_to_fit();
+    });
 }
 
 /// Measures how much of each pixel the symbol covers, starting `fx`, `fy` into its first pixel.

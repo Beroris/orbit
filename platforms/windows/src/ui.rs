@@ -39,8 +39,9 @@ pub const HEADER_HEIGHT: i32 = 30;
 pub const FIRST_HEADER_HEIGHT: i32 = 8;
 /// How far the first title's words reach up past the top of the list.
 const FIRST_HEADER_LIFT: i32 = 14;
-/// The room over a section title's words, between one section and the next.
-const HEADER_SPACE: i32 = 8;
+/// The line a later title's words are on, at the bottom of its room: close over the rows it
+/// names, and well clear of the section before.
+const SECTION_TITLE: i32 = 18;
 pub const FOOTER_HEIGHT: i32 = 48;
 /// An answer that's the only result is drawn as a card this tall.
 pub const ANSWER_CARD_HEIGHT: i32 = 150;
@@ -1428,6 +1429,8 @@ struct ListState<'a> {
     /// How far below where it's scrolled to the list is drawn, in pixels, while it's on its way
     /// there after a turn of the wheel. Nothing, once it has arrived.
     shift: i32,
+    /// See [`crate::view::View::waiting`].
+    waiting: bool,
 }
 
 /// Draws the current state into the frame. Allocates what was shed while the launcher was hidden.
@@ -1677,6 +1680,7 @@ pub fn render(app: &mut App) {
                 highlight: None,
                 hover: None,
                 shift: 0,
+                waiting: false,
             },
             None => ListState {
                 rows: &app.view.rows,
@@ -1688,6 +1692,7 @@ pub fn render(app: &mut App) {
                 highlight: None,
                 hover,
                 shift: list_shift,
+                waiting: app.view.waiting,
             },
         };
         let form = match (&app.menu, &app.form) {
@@ -2314,7 +2319,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
 
     if list.rows.is_empty() {
         let rect = RECT { left: row_x, top: list_top, right: row_x + row_width, bottom: list_top + row_height };
-        if let Some(message) = list.scope.empty_message() {
+        if let Some(message) = list.scope.empty_message(!list.query.trim().is_empty()).filter(|_| !list.waiting) {
             text::draw(buffer, message, &fonts.small, theme.secondary, rect, Align::Center);
         }
     }
@@ -2342,7 +2347,7 @@ fn draw_list(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, width: i3
     for (index, y, row_h) in rows_in_motion(list.rows, list.scroll, dpi, reach, list.shift) {
         let row = &list.rows[index];
         if row.is_header() {
-            let top = if index == 0 { y - scale(first_header_lift(), dpi) } else { y + scale(HEADER_SPACE, dpi) };
+            let top = if index == 0 { y - scale(first_header_lift(), dpi) } else { y + row_h - scale(SECTION_TITLE, dpi) };
             let rect = RECT { left: icon_x + scale(2, dpi), top, right: right_edge, bottom: y + row_h };
             text::draw(buffer, &row.title, &fonts.section, theme.tertiary, rect, Align::Left);
             continue;
@@ -3346,7 +3351,7 @@ fn draw_grid(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, grid: &Gr
 
     if list.rows.is_empty() {
         let rect = RECT { left: inset, top: list_top, right: width - inset, bottom: list_top + scale(ROW_HEIGHT, dpi) };
-        if let Some(message) = list.scope.empty_message() {
+        if let Some(message) = list.scope.empty_message(!list.query.trim().is_empty()).filter(|_| !list.waiting) {
             text::draw(buffer, message, &fonts.small, theme.secondary, rect, Align::Center);
         }
     }
@@ -3355,7 +3360,7 @@ fn draw_grid(buffer: &mut Backbuffer, paint: &Paint, list: &ListState, grid: &Gr
         if let Line::Title(row) = line {
             let Some(title) = list.rows.get(row).map(|row| &row.title) else { continue };
             let y = list_top + scale(top, dpi);
-            let rect = RECT { left: inset + scale(6, dpi), top: y + scale(6, dpi), right: width - inset, bottom: y + scale(height, dpi) };
+            let rect = RECT { left: inset + scale(6, dpi), top: y + scale(height - SECTION_TITLE, dpi), right: width - inset, bottom: y + scale(height, dpi) };
             text::draw(buffer, title, &fonts.section, theme.tertiary, rect, Align::Left);
         }
     }
@@ -3422,7 +3427,10 @@ fn footer_note<'a>(scope: &'a Scope, query: &str, rows: &[Row]) -> std::borrow::
     if typed == "?" {
         return "Help".into();
     }
-    match (typed.is_empty(), rows.iter().filter(|row| row.primary.is_some()).count()) {
+    // Being offered a web search isn't having found something.
+    let (offered, found): (Vec<&Row>, Vec<&Row>) = rows.iter().filter(|row| row.primary.is_some()).partition(|row| row.kind == crate::rows::KIND_FALLBACK);
+    match (typed.is_empty(), found.len()) {
+        (false, 0) if !offered.is_empty() => "No matches".into(),
         (true, _) | (_, 0) => "".into(),
         (_, 1) => "1 result".into(),
         // A search stops looking once it has this many, so there may be more.
@@ -4219,6 +4227,11 @@ mod tests {
         titled.push(Row::info("only words", "", ' '));
         assert_eq!(footer_note(&Scope::Root, "no", &titled), "2 results", "titles and rows that do nothing aren't results");
         assert_eq!(footer_note(&Scope::Root, "zz", &[]), "");
+        let mut offered = found(1);
+        offered[0].kind = crate::rows::KIND_FALLBACK;
+        assert_eq!(footer_note(&Scope::Root, "zz", &offered), "No matches", "a web search on offer isn't a result");
+        offered.extend(found(2));
+        assert_eq!(footer_note(&Scope::Root, "zz", &offered), "2 results", "nor does it count as one beside files");
         assert_eq!(footer_note(&Scope::Root, "?", &found(3)), "Help");
         assert_eq!(footer_note(&Scope::Clipboard, "x", &found(3)), "Clipboard history", "elsewhere it says where you are");
     }

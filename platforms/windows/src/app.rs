@@ -7,6 +7,7 @@
 
 mod ai_thread;
 mod ext;
+mod sync;
 mod welcome;
 mod widget_row;
 
@@ -135,6 +136,8 @@ const WM_ORBIT_WEATHER: u32 = WM_APP + 41;
 const WM_ORBIT_MEDIA: u32 = WM_APP + 65;
 /// More of an AI answer has arrived, or it has ended.
 const WM_ORBIT_AI: u32 = WM_APP + 66;
+/// Something for sync to do, from Settings or the network: a boxed `crate::sync::Message`.
+pub const WM_ORBIT_SYNC: u32 = WM_APP + 67;
 /// The speed test printed more, or ended.
 const WM_ORBIT_SPEEDTEST: u32 = WM_APP + 42;
 /// Speedtest CLI finished installing, or couldn't.
@@ -184,6 +187,8 @@ pub const TIMER_UPDATE_CHECK: usize = 12;
 pub const TIMER_UPDATE_SETUP: usize = 13;
 /// The Start menu changed but the app list didn't, so it looks once more. See `on_index_done`.
 const TIMER_INDEX_RECHECK: usize = 14;
+/// The next sync with the user's other devices. See `crate::sync`.
+pub const TIMER_SYNC: usize = 16;
 const INDEX_RECHECK_MS: u32 = 15_000;
 /// Orbit can run for days, and an app can update without touching the Start menu, so the list
 /// and its icons are looked at again every few hours. The indexer decides when to re-read every icon.
@@ -222,6 +227,12 @@ pub struct Preview {
     pub typed: Option<String>,
     /// Whether what's typed is drawn selected.
     pub marked: bool,
+    /// Times drawing it instead, into this text file. See `bench_frames`.
+    pub bench: Option<PathBuf>,
+    /// Draws at this scale, such as 200 for 200%, or at the screen's own for 0.
+    pub scale: u32,
+    /// Draws in this colour scheme, instead of the one in the settings.
+    pub theme: Option<orbit_core::settings::Appearance>,
     pub step: u32,
 }
 
@@ -540,6 +551,14 @@ fn is_deferrable(message: u32) -> bool {
     ) || (WM_APP..0xC000).contains(&message)
 }
 
+/// Lets go of everything once the message loop has ended. Left for the thread to take apart as it
+/// exits, its windows were still sent messages, and those looked for an app that was half gone:
+/// a panic in crash.log on every quit.
+pub fn shut_down() {
+    let app = APP.with(|cell| cell.borrow_mut().take());
+    drop(app);
+}
+
 pub unsafe extern "system" fn main_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match message {
@@ -699,6 +718,14 @@ fn is_modifier(vk: u16) -> bool {
 fn forget_drawing() {
     crate::text::forget_drawn();
     crate::symbols::forget_masks();
+    crate::gfx::forget_shadows();
+}
+
+/// The same, but for what opening the launcher draws first. Making that again was most of what
+/// opening it after a pause took, and it's a small part of what a while of typing leaves behind.
+fn keep_opening_drawing() {
+    crate::text::keep_opening();
+    crate::symbols::keep_opening();
     crate::gfx::forget_shadows();
 }
 
@@ -941,12 +968,29 @@ unsafe fn times_sign_for(edit: HWND, c: u32) -> Option<u32> {
     None
 }
 
+/// The settings, whether to leave the file alone, and what to tell the user.
 fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
     let path = dir.join("settings.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Settings::default(), false, None);
+    let (settings, outcome) = match util::read_patiently(&path) {
+        Ok(text) => match String::from_utf8(text) {
+            Ok(text) => Settings::parse(&text),
+            Err(error) => (Settings::default(), LoadOutcome::Corrupt(error.to_string())),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Settings::default(), LoadOutcome::Missing),
+        // It's there, and most likely good. Saving the defaults over it would lose it.
+        Err(_) => {
+            return (Settings::default(), true, Some("Orbit couldn't open your settings file, so defaults are in use and changes won't be saved. Restart Orbit to try again.".to_string()));
+        }
     };
-    let (settings, outcome) = Settings::parse(&text);
+    // What was shared can be put back. While it isn't known what that was, the defaults mustn't be
+    // saved, or they'd pass for changes and reset every other device.
+    let settings = match outcome {
+        LoadOutcome::Missing | LoadOutcome::Corrupt(_) => match crate::sync::restored(dir, &settings) {
+            Some(settings) => settings,
+            None => return (settings, true, Some("Orbit couldn't open sync's own notes to put your settings back, so defaults are in use and changes won't be saved. Restart Orbit to try again.".to_string())),
+        },
+        _ => settings,
+    };
     match outcome {
         LoadOutcome::Loaded | LoadOutcome::Missing => (settings, false, None),
         LoadOutcome::Corrupt(_) => {
@@ -954,11 +998,7 @@ fn load_settings(dir: &std::path::Path) -> (Settings, bool, Option<String>) {
             let _ = std::fs::rename(&path, dir.join("settings.damaged.json"));
             (settings, false, Some("Your settings file was damaged, so defaults are in use. The old file is saved as settings.damaged.json.".to_string()))
         }
-        LoadOutcome::NewerVersion(version) => (
-            settings,
-            true,
-            Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved.")),
-        ),
+        LoadOutcome::NewerVersion(version) => (settings, true, Some(format!("These settings are from a newer Orbit (schema {version}). Changes won't be saved."))),
     }
 }
 
@@ -970,6 +1010,9 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
     let (mut settings, read_only, settings_notice) = load_settings(&options.data_dir);
     if options.preview.is_none() {
         settings.launch_at_login = launch_at_login_registered();
+    }
+    if let Some(theme) = options.preview.as_ref().and_then(|preview| preview.theme) {
+        settings.appearance = theme;
     }
     let first_run = !settings.onboarded;
     let apps = indexer::load_index(&options.data_dir);
@@ -991,7 +1034,10 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         if RegisterClassExW(&class) == 0 {
             return Err(windows::core::Error::from_thread());
         }
-        let dpi = GetDpiForSystem();
+        let dpi = match &options.preview {
+            Some(preview) if preview.scale > 0 => 96 * preview.scale.clamp(50, 400) / 100,
+            _ => GetDpiForSystem(),
+        };
         let visible_rows = settings.launcher.max_visible_rows.clamp(3, 12) as i32;
         let (panel_width, height) = ui::window_size(dpi, visible_rows);
         let (width, frame_height) = ui::frame_size(dpi, (panel_width, height));
@@ -1252,6 +1298,10 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         app.apply_clipboard_listener();
         if app.preview.is_none() {
             app.sync_link_icons();
+            // Settings Orbit couldn't read, or can't save, aren't for sharing.
+            if !app.settings_read_only {
+                crate::sync::start(send, &app.dir, &app.settings, false);
+            }
         }
         let _ = WTSRegisterSessionNotification(main, NOTIFY_FOR_THIS_SESSION);
         crate::watch::start(send, WM_ORBIT_INDEX_DIRTY);
@@ -1378,6 +1428,7 @@ impl App {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 // A click without moving the pointer first is using it all the same.
                 self.keyed = false;
+                crate::text::opening_over();
                 self.double_press = message == WM_LBUTTONDBLCLK;
                 let (x, y) = self.panel_point(lparam);
                 self.pressed_button = self.footer_button_at(x, y);
@@ -1417,11 +1468,13 @@ impl App {
             }
             WM_RBUTTONUP => {
                 self.keyed = false;
+                crate::text::opening_over();
                 let (x, y) = self.panel_point(lparam);
                 self.on_click(x, y, true);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
+                crate::text::opening_over();
                 let delta = (wparam.0 >> 16) as i16 as i32;
                 if self.on_ai_wheel(delta) {
                     return Some(LRESULT(0));
@@ -1517,6 +1570,12 @@ impl App {
             WM_ORBIT_UPDATE => {
                 if let Some(line) = crate::update::on_message(wparam.0) {
                     self.report(&line);
+                }
+                Some(LRESULT(0))
+            }
+            WM_ORBIT_SYNC => {
+                if let Some(message) = util::take_posted::<crate::sync::Message>(wparam.0) {
+                    self.on_sync(*message);
                 }
                 Some(LRESULT(0))
             }
@@ -2200,6 +2259,9 @@ impl App {
             // so what fills it straight after, such as a list arriving, is there at once too.
             self.motion.settle();
             self.keyed = true;
+            if self.view.scope == Scope::Root {
+                crate::text::opening_began();
+            }
             ui::render(self);
             times.t1 = qpc();
             let (width, full_height) = ui::frame_size(self.dpi, ui::window_size(self.dpi, self.full_rows() as i32));
@@ -2272,6 +2334,7 @@ impl App {
             self.parked_form = Some((form, Instant::now()));
         }
         self.visible = false;
+        crate::text::opening_over();
         if let Some(game) = self.game.as_mut() {
             game.pause();
         }
@@ -2285,11 +2348,15 @@ impl App {
             self.view.rows.clear();
             self.view.static_rows.clear();
             self.view.grid = None;
-            self.emoji_table = Vec::new();
-            self.emoji_cache = HashMap::new();
             self.view.last_query = Some(String::new());
             self.set_query_text("");
         }
+        // The emoji list may have been left for another before closing, and its room for thousands of
+        // rows stays with whatever list came after it. It's all made again when it's next opened.
+        self.emoji_table = Vec::new();
+        self.emoji_cache = HashMap::new();
+        self.view.rows.shrink_to_fit();
+        self.view.static_rows.shrink_to_fit();
         unsafe {
             let _ = KillTimer(Some(self.main), TIMER_CARET);
         }
@@ -2324,16 +2391,17 @@ impl App {
     }
 
     /// Gives memory back once the launcher has been closed a while. What's kept to draw quickly
-    /// goes too, and is quick to make again.
+    /// goes too, but for what the next open draws first, which stays unless memory is short.
+    /// The data thread gives back its own share once it has been idle a while.
     fn trim_while_hidden(&mut self) {
         if !self.visible {
-            forget_drawing();
-            // Freed memory stays with the heap until it's asked to give whole free blocks back.
-            unsafe {
-                if let Ok(heap) = windows::Win32::System::Memory::GetProcessHeap() {
-                    windows::Win32::System::Memory::HeapCompact(heap, windows::Win32::System::Memory::HEAP_FLAGS(0));
-                }
+            if self.check_memory_pressure() || self.settings.low_resource_mode {
+                forget_drawing();
+            } else {
+                keep_opening_drawing();
             }
+            // Freed memory stays with the heap until it's asked to give it back.
+            release_free_heap();
             self.trim_working_set();
         }
     }
@@ -2474,12 +2542,17 @@ impl App {
             }
             TIMER_RECLAIM => {
                 crate::editor::release_rich_edit();
+                // Settings keeps its text where the launcher does, and may have closed long after.
+                if !self.visible && !crate::settings_win::is_open() {
+                    keep_opening_drawing();
+                }
                 release_free_heap();
             }
             TIMER_EXT_IDLE => self.on_extension_idle(),
             TIMER_FILES_RETRY => self.on_files_retry(),
             TIMER_UPDATE_CHECK => crate::update::on_check_timer(self.settings.check_updates),
             TIMER_UPDATE_SETUP => crate::update::on_setup_timer(),
+            TIMER_SYNC => crate::sync::on_timer(),
             TIMER_INDEX_RECHECK | TIMER_INDEX_PERIODIC => {
                 if id == TIMER_INDEX_PERIODIC {
                     unsafe {
@@ -2778,6 +2851,9 @@ impl App {
                 if let Some(frame) = &self.frame {
                     let _ = frame.write_raw(&preview.out);
                 }
+                if let Some(path) = &preview.bench {
+                    let _ = std::fs::write(path, self.bench_frames());
+                }
                 unsafe { PostQuitMessage(0) };
                 return;
             }
@@ -2787,6 +2863,59 @@ impl App {
         unsafe {
             let _ = SetTimer(Some(self.main), TIMER_PREVIEW, 500, None);
         }
+    }
+
+    /// How long the frame on show takes to draw and hand to Windows: again, as while typing or
+    /// moving; as the launcher opens; and as it opens after sitting closed long enough to have
+    /// given its memory back. Nothing is shown, so this can run while someone uses the PC.
+    fn bench_frames(&mut self) -> String {
+        fn line(name: &str, mut ms: Vec<f64>) -> String {
+            ms.sort_by(f64::total_cmp);
+            let at = |p: f64| ms[((ms.len() - 1) as f64 * p).round() as usize];
+            format!("{name}: p50 {:.3} ms, p95 {:.3} ms, max {:.3} ms, {} samples\n", at(0.5), at(0.95), at(1.0), ms.len())
+        }
+        let ms = |from: Instant| from.elapsed().as_secs_f64() * 1000.0;
+        let frame = |app: &mut App| {
+            let start = Instant::now();
+            ui::render(app);
+            if let Some(frame) = &app.frame {
+                frame.present(app.main, None);
+            }
+            ms(start)
+        };
+        // These frames stand for the launcher as it opens, which `show` would have said.
+        crate::text::opening_began();
+        let mut out = String::new();
+        out += &line("drawn again", (0..400).map(|_| frame(self)).collect());
+        let opened = |app: &mut App, trim: bool, times: usize| {
+            let mut all = Vec::new();
+            for _ in 0..times {
+                app.motion.settle();
+                app.backbuffer = None;
+                app.frame = None;
+                if trim {
+                    app.visible = false;
+                    app.trim_while_hidden();
+                    app.visible = true;
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                all.push(frame(app));
+            }
+            all
+        };
+        out += &line("opened", opened(self, false, 100));
+        out += &line("opened after idle", opened(self, true, 60));
+        out += &line(
+            "looking for running apps",
+            (0..60)
+                .map(|_| {
+                    let start = Instant::now();
+                    std::hint::black_box(launch::RunningApps::gather());
+                    ms(start)
+                })
+                .collect(),
+        );
+        out
     }
 
     // --- Hotkeys and input ----------------------------------------------------------------
@@ -3161,6 +3290,7 @@ impl App {
                     hook.reinstall();
                 }
                 self.register_hotkeys();
+                crate::sync::woke();
             }
             _ => {}
         }
@@ -3170,6 +3300,9 @@ impl App {
         self.stop_pointing(vk);
         // Whatever a key changes is there at once: no glide, no fade, no rising menu.
         self.keyed |= !is_modifier(vk);
+        if !is_modifier(vk) {
+            crate::text::opening_over();
+        }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         // Space on a card under the search box acts on the card, and types nothing.
         let space_on_card = vk == 0x20 && !ctrl && self.widget_focus().is_some();
@@ -4802,6 +4935,8 @@ impl App {
 
     /// Switches what the launcher shows. `keep_query` retains the current text.
     pub fn set_scope(&mut self, scope: Scope, keep_query: bool) {
+        // A shortcut can open another list over the home search with no key reaching it.
+        crate::text::opening_over();
         // Lists that arrive later start empty, not showing the last list's rows.
         if matches!(scope, Scope::Files | Scope::Extension { .. }) && scope != self.view.scope {
             self.view.rows.clear();
@@ -4921,6 +5056,7 @@ impl App {
         if self.menu.is_none() {
             self.view.visible_rows = self.list_rows();
         }
+        self.view.waiting = false;
         let scope = self.view.scope.clone();
         if !matches!(scope, Scope::LinkArgs { .. } | Scope::Actions { .. }) {
             self.link_args = None;
@@ -5058,7 +5194,9 @@ impl App {
             }
         };
         let place_of = |glyph: &str| table.iter().position(|entry| entry.glyph == glyph).map(|at| at as u16);
-        let mut rows = Vec::with_capacity(table.len() + 16);
+        // Pinned and recent emoji are in the list twice, and there's room for each section's title.
+        let kept = &self.settings.emoji;
+        let mut rows = Vec::with_capacity(table.len() + kept.pinned.len() + kept.recent.len() + 32);
         if query.trim().is_empty() {
             let mut section = |title: &str, glyphs: &[String]| {
                 let places: Vec<u16> = glyphs.iter().filter_map(|glyph| place_of(glyph)).filter(|&at| shown(at)).collect();
@@ -5110,6 +5248,7 @@ impl App {
             // until they arrive, unless it's from another tab.
             self.view.rows.retain(|row| matches!(row.source, RowSource::Note { .. }) || row.primary == Some(Op::NewNote));
             self.view.async_insert_at = self.view.rows.len();
+            self.view.waiting = true;
             self.worker.search(self.seq, DataScope::Notes, q.to_string(), ROW_LIMIT);
             return;
         }
@@ -5261,6 +5400,7 @@ impl App {
         if self.view.rows.is_empty() {
             if searches_data {
                 self.web_row_waiting = Some(q.to_string());
+                self.view.waiting = true;
             } else {
                 self.push_web_row(q);
             }
@@ -5281,7 +5421,8 @@ impl App {
         if let Some(link) = self.settings.links.iter().find(|link| link.url.contains("{query}")) {
             let url = fill_url_template(&link.url, q);
             let mut row = Row::op(format!("{} for “{q}”", link.name), "", GLYPH_WEB, Op::OpenUrl(url));
-            row.kind = "Web";
+            row.kind = crate::rows::KIND_FALLBACK;
+            row.accessory = Some("Web".into());
             // Above any files, which always come last.
             let at = self.root_files_start();
             self.view.rows.insert(at, row);
@@ -5430,6 +5571,7 @@ impl App {
             self.view.rows.push(Row::info("Clipboard history is off", "Nothing you copy is recorded", GLYPH_INFO));
             return;
         }
+        self.view.waiting = true;
         self.worker.search(self.seq, data_scope, query.to_string(), 200);
     }
 
@@ -5565,6 +5707,7 @@ impl App {
     fn merge_results(&mut self, scope: DataScope, query: &str, rows: Vec<DataRow>) {
         let now = now_unix();
         let converted = rows.into_iter().map(|row| data_row(row, now));
+        self.view.waiting = false;
         match scope {
             DataScope::Root => {
                 // A menu may have opened since this search started.
@@ -5965,6 +6108,7 @@ impl App {
     }
 
     fn push_view(&mut self) {
+        crate::text::opening_over();
         self.seq += 1; // results still on their way belong to the view being left
         self.ext_before_view = self.ext_requests;
         self.web_row_waiting = None;
@@ -7316,15 +7460,10 @@ impl App {
             }
             ClipKind::Image => {
                 let path = self.dir.join("clipboard-images").join(&blob);
-                // The worker made a PNG beside it for pasting. A bitmap alone still pastes.
-                let png = std::fs::read(path.with_extension("png")).ok();
-                match std::fs::read(&path) {
-                    Ok(bytes) if clipboard::write_dib(&bytes, png.as_deref()) => {
-                        if insert {
-                            self.start_paste();
-                        }
-                    }
-                    _ => self.report("That image is no longer available."),
+                if !clipboard::write_picture(&path) {
+                    self.report("That image is no longer available.");
+                } else if insert {
+                    self.start_paste();
                 }
             }
         }
@@ -7444,6 +7583,8 @@ impl App {
             if let Some(Capture { clip, image }) = clipboard::capture(&limits) {
                 let _ = tx.send(Req::ClipAdd { clip, image });
             }
+            drop(tx);
+            clipboard::keep_letting_go();
         });
     }
 
@@ -7476,11 +7617,18 @@ impl App {
         if self.settings_read_only {
             return;
         }
-        let json = self.settings.to_json();
-        if util::write_atomic(&self.dir.join("settings.json"), json.as_bytes()).is_err() {
+        if !self.write_settings(&self.settings) {
             self.save_failed = true;
             self.report("Couldn't save your settings.");
+            return;
         }
+        // Only what's in the file: sync's own notes must never be ahead of it, or an old value
+        // read back after a restart would pass for a new change and be sent to other devices.
+        crate::sync::settings_saved(&self.settings);
+    }
+
+    fn write_settings(&self, settings: &Settings) -> bool {
+        !self.settings_read_only && util::write_atomic(&self.dir.join("settings.json"), settings.to_json().as_bytes()).is_ok()
     }
 
     fn save_and_rebuild_catalog(&mut self) {
@@ -7887,10 +8035,10 @@ fn data_row(row: DataRow, now: i64) -> Row {
     }
 }
 
-/// Returns freed heap memory to Windows. Used after an unusual peak such as a very large note,
-/// not on any routine path, because the heap would otherwise keep it for reuse.
-fn release_free_heap() {
-    use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
+/// Returns freed heap memory to Windows, which the heap would otherwise keep for reuse. For when
+/// something big has gone or Orbit has been idle a while, not for while it's being used.
+pub(crate) fn release_free_heap() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation};
     #[repr(C)]
     struct OptimizeInfo {
         version: u32,
@@ -7905,6 +8053,8 @@ fn release_free_heap() {
                 Some(&info as *const _ as *const _),
                 std::mem::size_of_val(&info),
             );
+            // That empties the heap's caches. This joins the free blocks up and gives back big ones.
+            HeapCompact(heap, HEAP_FLAGS(0));
         }
     }
 }
@@ -8264,6 +8414,59 @@ mod tests {
             assert!(apart + small <= big, "{launcher}/{blur}: inset {inset}");
             assert!(inset <= (big - small) * 0.3 + 2.0, "and no further in than it needs to be");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_file_tests {
+    use super::load_settings;
+    use orbit_core::Settings;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn a_settings_file_is_only_replaced_when_it_is_no_good() {
+        let dir = std::env::temp_dir().join(format!("orbit-settings-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let (settings, leave_alone, notice) = load_settings(&dir);
+        assert!(settings == Settings::default() && !leave_alone && notice.is_none(), "there's none yet");
+
+        let mut mine = Settings::default();
+        mine.launcher.max_visible_rows = 5;
+        std::fs::write(&path, mine.to_json()).unwrap();
+        assert!(load_settings(&dir) == (mine.clone(), false, None));
+
+        // Another program has it to itself, so what's in it can't be known.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let (settings, leave_alone, notice) = load_settings(&dir);
+        assert!(settings == Settings::default() && leave_alone && notice.is_some_and(|text| text.contains("couldn't open")));
+        // Let go of a moment later, it's read after all.
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(held);
+        });
+        assert!(load_settings(&dir) == (mine, false, None));
+        later.join().unwrap();
+
+        // With sync's notes held too, the file stays for the next start.
+        std::fs::write(&path, "{ nope").unwrap();
+        std::fs::write(dir.join("sync.json"), "{}").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("sync.json")).unwrap();
+        for is_there in [true, false] {
+            assert!(load_settings(&dir).1 && path.exists() == is_there);
+            let _ = std::fs::remove_file(&path);
+        }
+        drop(held);
+
+        for bad in [&b"{ nope"[..], b"{\"hotkey_notice\":\"\xff\"}"] {
+            std::fs::write(&path, bad).unwrap();
+            let (settings, leave_alone, notice) = load_settings(&dir);
+            assert!(settings == Settings::default() && !leave_alone && notice.is_some());
+            assert_eq!(std::fs::read(dir.join("settings.damaged.json")).unwrap(), bad, "kept, as it was");
+            assert!(!path.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

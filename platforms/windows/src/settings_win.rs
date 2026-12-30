@@ -7,7 +7,7 @@
 //! something that makes no sense. They keep their last good value, and nothing else waits for them.
 
 use crate::app_picker::{self, Candidate, Row as PickerRow};
-use crate::app::{WM_ORBIT_ENTE_ACCOUNT, WM_ORBIT_EXTENSIONS_CHANGED, WM_ORBIT_LINK_REQUEST, WM_ORBIT_RUN_BUILTIN, WM_ORBIT_SET_ALIAS, WM_ORBIT_SET_HIDDEN, WM_ORBIT_SETTINGS_APPLY, WM_ORBIT_SETTINGS_RECORDING, WM_ORBIT_SETTINGS_REOPEN, WM_ORBIT_SETTINGS_TOOL_DONE};
+use crate::app::{WM_ORBIT_ENTE_ACCOUNT, WM_ORBIT_EXTENSIONS_CHANGED, WM_ORBIT_LINK_REQUEST, WM_ORBIT_RUN_BUILTIN, WM_ORBIT_SET_ALIAS, WM_ORBIT_SET_HIDDEN, WM_ORBIT_SETTINGS_APPLY, WM_ORBIT_SETTINGS_RECORDING, WM_ORBIT_SETTINGS_REOPEN, WM_ORBIT_SETTINGS_TOOL_DONE, WM_ORBIT_SYNC};
 use crate::editor::{EditorContext, register_form, unregister_form};
 use crate::forms::{self, Builder, ButtonKind, ListPart, ManagedRow, Style, Tile, get_lines, get_text, is_checked, selected, set_status, set_text};
 use crate::link_form::LinkRequest;
@@ -155,6 +155,7 @@ const FIND_GAP_DIP: i32 = 10;
 /// The most settings one search lists.
 const FIND_LIMIT: usize = 60;
 const EM_SETSEL: u32 = 0x00B1;
+const EM_SETREADONLY: u32 = 0x00CF;
 const ACTION_SEARCH_SUBCLASS: usize = 0x4F49;
 const NO_HOTKEYS: &str = "No hotkeys yet. Search above, or press Ctrl+K on anything in the launcher.";
 const HYPER_OFF_ROW: &str = "HyperKey is off, so these won't run. Open HyperKey settings";
@@ -340,7 +341,16 @@ struct Controls {
     hidden_note: HWND,
     hidden_button: HWND,
     suggest: HWND,
+    sync: SyncControls,
     ext: ExtControls,
+}
+
+/// The Data page's Sync card.
+struct SyncControls {
+    address: HWND,
+    status: HWND,
+    button: HWND,
+    off: HWND,
 }
 
 /// The Extensions page's details, under its table.
@@ -363,6 +373,10 @@ const ID_GITHUB: i32 = 153;
 const ID_AI_FORGET: i32 = 154;
 /// Opens Spotlight, to turn on its Remote control.
 const ID_SPOTLIGHT_OPEN: i32 = 155;
+/// Connects sync with the copied token, or syncs now once it's connected.
+const ID_SYNC: i32 = 156;
+const ID_SYNC_OFF: i32 = 157;
+const LABEL_SYNC_OFF: &str = "Disconnect";
 /// GitHub's tool was installed, or its sign-in window closed. A message to say may come with it.
 const WM_SETTINGS_GITHUB: u32 = WM_APP + 52;
 /// The page someone chose is laid out and can be drawn.
@@ -4285,10 +4299,16 @@ fn keep_focus(s: &mut State) {
 /// give it to. Given the window, and not its state, which it only takes to read what was kept:
 /// the control that gets the keyboard and the window are told there and then, and take it.
 fn give_focus_back(root: HWND) -> bool {
-    let Some(kept) = state(root).map(|s| std::mem::take(&mut s.focus_kept)) else { return false };
+    let Some((kept, instead)) = state(root).map(|s| (std::mem::take(&mut s.focus_kept), first_stop(s, s.page).unwrap_or(s.list))) else { return false };
     unsafe {
         if IsChild(root, kept).as_bool() && IsWindowVisible(kept).as_bool() && IsWindowEnabled(kept).as_bool() {
             let _ = SetFocus(Some(kept));
+            return true;
+        }
+        // Its page was changed while the window was away, as by Manage Extensions in the launcher.
+        // The keyboard goes to the page that's there now, not to the window and nothing in it.
+        if IsChild(root, kept).as_bool() {
+            let _ = SetFocus(Some(instead));
             return true;
         }
     }
@@ -5194,7 +5214,9 @@ fn save_now(s: &mut State) -> Option<String> {
             s.base.hidden.clear();
             s.unhide_all = false;
         }
-        s.context.main.post(WM_ORBIT_SETTINGS_APPLY, crate::util::box_for_post(settings), unhide as isize);
+        let boxed = crate::util::box_for_post(settings);
+        LAST_SENT.with(|last| last.set(boxed));
+        s.context.main.post(WM_ORBIT_SETTINGS_APPLY, boxed, unhide as isize);
     }
     problem
 }
@@ -5941,7 +5963,7 @@ const PAGE_WORDS: [&str; 10] = [
     "text expansion",
     "quicklinks bookmarks websites programs",
     "plugins integrations files everything 1password ente passwords two-factor 2fa otp weather forecast speed test typing test monkeytype wpm github pull requests issues ai claude chatgpt openai openrouter ollama api key spotlight music spotify",
-    "backup export import folder reset",
+    "backup export import folder reset sync devices",
 ];
 
 /// More words that find a setting, by its name.
@@ -5970,6 +5992,7 @@ const FIND_WORDS: &[(&str, &str)] = &[
     ("Spotlight", "music spotify play pause skip remote control"),
     ("Everything", "files file search find voidtools"),
     ("Export", "backup"),
+    ("Sync settings", "devices computers laptop share cloud server token connect"),
     ("Delete all data", "reset wipe erase"),
 ];
 
@@ -7293,6 +7316,16 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     }
                     ID_EVERYTHING => everything_pressed(s, hwnd),
                     ID_UPDATE => update_pressed(s),
+                    ID_SYNC => {
+                        let message = if crate::sync::wants_token() { crate::sync::Message::Connect(get_text(s.controls.sync.address)) } else { crate::sync::Message::SyncNow };
+                        s.context.main.post(WM_ORBIT_SYNC, crate::util::box_for_post(message), 0);
+                    }
+                    ID_SYNC_OFF => {
+                        if confirm_in_place(s, HWND(lparam.0 as *mut _), LABEL_SYNC_OFF) {
+                            s.context.main.post(WM_ORBIT_SYNC, crate::util::box_for_post(crate::sync::Message::Disconnect), 0);
+                            show_status(s, "This PC no longer syncs.", MESSAGE_MS);
+                        }
+                    }
                     ID_GITHUB => github_pressed(s, hwnd),
                     ID_AI_FORGET => {
                         if confirm_in_place(s, HWND(lparam.0 as *mut _), "Forget key") {
@@ -7475,6 +7508,9 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, message: u32, wparam: WPARAM
                     if owned.recording_launcher || owned.hotkey_target.is_some() {
                         pause_shortcuts(&owned, false);
                     }
+                    if !is_open() {
+                        owned.context.main.post(crate::app::WM_ORBIT_RECLAIM, 1, 0);
+                    }
                 }
                 LRESULT(0)
             }
@@ -7576,6 +7612,52 @@ pub fn update_changed() {
     if let Some(s) = CURRENT.with(|c| c.get()).and_then(state) {
         refresh_update_row(s);
     }
+}
+
+/// Sync has moved on, or couldn't connect and `problem` says why.
+pub fn sync_changed(problem: Option<&str>) {
+    let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return };
+    let (text, label, can_press) = crate::sync::row();
+    let address = crate::sync::address();
+    let connected = address.is_some();
+    // It can be connected without that box, when sync's notes couldn't be opened until now.
+    if let Some(address) = address.filter(|address| get_text(s.controls.sync.address) != *address) {
+        set_text(s.controls.sync.address, &address);
+    }
+    if !connected {
+        move_focus_off(s, s.controls.sync.off);
+    }
+    set_status(s.controls.sync.status, &text);
+    set_text(s.controls.sync.button, label);
+    unsafe {
+        let _ = EnableWindow(s.controls.sync.button, can_press);
+        let _ = InvalidateRect(Some(s.controls.sync.button), None, true);
+        let _ = EnableWindow(s.controls.sync.off, connected);
+        let _ = InvalidateRect(Some(s.controls.sync.off), None, true);
+        SendMessageW(s.controls.sync.address, EM_SETREADONLY, Some(WPARAM(connected as usize)), None);
+    }
+    if let Some(problem) = problem {
+        show_problem(s, problem);
+    }
+}
+
+thread_local! {
+    /// The settings last sent to the launcher, as `box_for_post` gave them.
+    static LAST_SENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sends the launcher what's been changed here and not sent yet, and says whether there's anything
+/// it doesn't have, which may have been sent already. It arrives as its own message.
+pub fn flush() -> bool {
+    if crate::util::is_on_its_way(LAST_SENT.with(|last| last.get())) {
+        return true;
+    }
+    let Some(s) = CURRENT.with(|c| c.get()).and_then(state) else { return false };
+    if collect(s).0 == s.last_saved {
+        return false;
+    }
+    let _ = save_now(s);
+    true
 }
 
 /// Checks now, installs what's downloaded, or opens the release page, as the row says.
@@ -7942,6 +8024,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.note("The game gets the keys while it fills the screen.");
         b.end_card();
         b.caption("Apps that keep this shortcut for themselves");
+        b.note("Hotkeys you give to an app or a command still work in them.");
         let (launcher_edit, _, launcher_list) = build_picker(&mut b, PICKER_LAUNCHER);
 
         b.heading("In the launcher");
@@ -8331,6 +8414,23 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.line();
         b.titled_action("Import", "From Raycast, Flow Launcher, Wox and others, or from an Orbit export.", "Import\u{2026}", ID_IMPORT, ButtonKind::Normal);
         b.end_card();
+        b.heading("Sync");
+        b.begin_card();
+        b.note("Keeps favourites, aliases, hidden items, quicklinks, and how Orbit looks and behaves the same on your devices, through a sync server of your own. Shortcuts, commands, clipboard history, notes and snippets stay on this PC.");
+        b.line();
+        let sync_server = crate::sync::address();
+        let sync_address = b.field("Server", sync_server.as_deref().unwrap_or(""), 0, 260);
+        b.hint(sync_address, "https://sync.example.com");
+        b.line();
+        let (text, label, can_press) = crate::sync::row();
+        let (sync_status, sync_button) = b.titled_action("Sync settings", &text, label, ID_SYNC, ButtonKind::Normal);
+        let _ = EnableWindow(sync_button, can_press);
+        b.line();
+        let (_, sync_off) = b.titled_action("Disconnect this PC", "Forgets the token. Your settings stay here and on the server.", LABEL_SYNC_OFF, ID_SYNC_OFF, ButtonKind::Danger);
+        let _ = EnableWindow(sync_off, sync_server.is_some());
+        SendMessageW(sync_address, EM_SETREADONLY, Some(WPARAM(sync_server.is_some() as usize)), None);
+        let sync = SyncControls { address: sync_address, status: sync_status, button: sync_button, off: sync_off };
+        b.end_card();
         b.heading("Troubleshooting");
         b.begin_card();
         b.titled_action("App index", "Finds newly installed apps.", "Rebuild", ID_REINDEX, ButtonKind::Normal);
@@ -8410,6 +8510,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
             hidden_note,
             hidden_button,
             suggest,
+            sync,
             ext,
         };
         // The apps the pickers offer. Finding Steam games' programs reads Steam's folders, which
@@ -9078,7 +9179,8 @@ pub fn preview_selfcheck() -> Vec<String> {
         refresh_table(s, TABLE_EXTENSIONS);
         let ext_row = |s: &State, ext: BuiltinExt| s.tables[TABLE_EXTENSIONS].rows.iter().position(|row| matches!(row, SearchRow::Extension(e) if s.ext_entries[*e].builtin == Some(ext)));
         let shown = s.tables[TABLE_EXTENSIONS].rows.iter().filter(|row| matches!(row, SearchRow::Extension(_))).count();
-        check("the Extensions table lists every extension", shown == s.ext_entries.len() && s.tables[TABLE_EXTENSIONS].rows.first() == Some(&SearchRow::Header(COLUMN_TITLES)), format!("{shown} of {}", s.ext_entries.len()));
+        let expected = s.ext_entries.iter().filter(|entry| entry.builtin != Some(BuiltinExt::Spotlight) || crate::spotlight::installed()).count();
+        check("the Extensions table lists every extension", shown == expected && s.tables[TABLE_EXTENSIONS].rows.first() == Some(&SearchRow::Header(COLUMN_TITLES)), format!("{shown} of {expected}"));
         let github_was = s.base.extensions.github;
         if let Some(github) = ext_row(s, BuiltinExt::GitHub) {
             if github_was {
@@ -10089,6 +10191,22 @@ pub fn preview_selfcheck() -> Vec<String> {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
             routed(30);
             check("a click on the window's own minimise button keeps the box's place too", small && !IsIconic(root).as_bool() && GetFocus() == s.find, format!("minimised {small}, focus {:?}", GetFocus()));
+            // Another page was opened while it was minimised: the keyboard is on that page.
+            select_page(s, PAGE_GENERAL);
+            routed(10);
+            let start = first_stop(s, PAGE_GENERAL).unwrap_or_default();
+            forms::focus(start);
+            // As the app's loop notes it, once a key or a click has put it there.
+            focus_moved(root);
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_MINIMIZE as usize)), None);
+            routed(30);
+            let kept = s.focus_kept == start;
+            select_page(s, PAGE_HOTKEYS);
+            SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM(SC_RESTORE as usize)), None);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow(root);
+            routed(30);
+            let now = GetFocus();
+            check("a page changed while it was minimised has the keyboard once it's back", kept && Some(now) == first_stop(s, PAGE_HOTKEYS), format!("was {start:?}, kept {kept}, is {now:?}, the page starts at {:?}", first_stop(s, PAGE_HOTKEYS)));
             // The right button there presses nothing, so it's a press somewhere else.
             forms::focus(s.find);
             let _ = PostMessageW(Some(root), WM_RBUTTONDOWN, WPARAM(2), on_it);

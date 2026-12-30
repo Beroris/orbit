@@ -1,5 +1,5 @@
 //! Plain HTTP requests with WinHTTP, for the extensions that ask a web service or an app on this PC
-//! (AI and Spotlight). Each request is one call that blocks until the whole answer is in, so it
+//! (AI and Spotlight) and for sync. Each request is one call that blocks until the whole answer is in, so it
 //! only runs off the UI thread. An answer that's written as it goes, as a model's is, can be
 //! taken piece by piece instead: see [`request_streamed`].
 
@@ -23,6 +23,15 @@ impl Drop for Net {
 pub struct Answer {
     pub status: u32,
     pub body: Vec<u8>,
+}
+
+/// What [`exchange`] does beyond asking and reading the whole answer.
+#[derive(Default)]
+struct Extra<'a> {
+    /// Takes the answer a piece at a time.
+    each: Option<&'a mut dyn FnMut(&[u8]) -> bool>,
+    /// Follows no redirect, and reads this header of the answer.
+    header: Option<&'a str>,
 }
 
 
@@ -62,21 +71,31 @@ pub(crate) fn split_url(url: &str) -> Option<(bool, String, u16, String)> {
 /// `limit` bytes back. `wait_ms` is how long to wait for the answer to start, which for a model
 /// thinking is long.
 pub fn request(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize) -> Result<Answer, Failure> {
-    exchange(method, url, headers, body, wait_ms, limit, None)
+    exchange(method, url, headers, body, wait_ms, limit, Extra::default()).map(|(answer, _)| answer)
+}
+
+/// As [`request`], with the answer's `header` too, when it has one. A redirect isn't followed, so
+/// that what `headers` hold, such as a token, goes to the address asked and nowhere else.
+pub fn request_with_header(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, header: &str) -> Result<(Answer, Option<String>), Failure> {
+    exchange(method, url, headers, body, wait_ms, limit, Extra { header: Some(header), ..Default::default() })
 }
 
 /// As [`request`], but an answer with status 200 is handed to `each` a piece at a time, as it
 /// arrives, and isn't kept: its `body` comes back empty. `each` says whether to go on reading.
 /// Any other answer comes back whole, since it's the words for what went wrong.
 pub fn request_streamed(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, each: &mut dyn FnMut(&[u8]) -> bool) -> Result<Answer, Failure> {
-    exchange(method, url, headers, body, wait_ms, limit, Some(each))
+    exchange(method, url, headers, body, wait_ms, limit, Extra { each: Some(each), ..Default::default() }).map(|(answer, _)| answer)
 }
 
-fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, mut each: Option<&mut dyn FnMut(&[u8]) -> bool>) -> Result<Answer, Failure> {
+fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wait_ms: u32, limit: usize, extra: Extra) -> Result<(Answer, Option<String>), Failure> {
+    let Extra { mut each, header } = extra;
     let (secure, host, port, path) = split_url(url).ok_or(Failure::BadAddress)?;
     unsafe {
         let agent = crate::util::wide(&format!("Orbit/{}", env!("CARGO_PKG_VERSION")));
-        let session = Net(WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0));
+        // What's told to a server on this PC in the clear is no business of a proxy's.
+        let here = !secure && matches!(host.as_str(), "127.0.0.1" | "localhost");
+        let proxy = if here { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+        let session = Net(WinHttpOpen(PCWSTR(agent.as_ptr()), proxy, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() {
             return Err(Failure::Unreachable);
         }
@@ -94,11 +113,12 @@ fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wa
         if request.0.is_null() {
             return Err(Failure::Unreachable);
         }
-        let option = |option: u32, value: u32| {
-            let _ = WinHttpSetOption(Some(request.0), option, Some(&value.to_le_bytes()));
-        };
+        let option = |option: u32, value: u32| WinHttpSetOption(Some(request.0), option, Some(&value.to_le_bytes())).is_ok();
         option(WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_DISABLE_COOKIES);
         option(WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH);
+        if header.is_some() && !option(WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER) {
+            return Err(Failure::Unreachable);
+        }
         let headers: Vec<u16> = headers.iter().map(|header| format!("{header}\r\n")).collect::<String>().encode_utf16().collect();
         let body = body.unwrap_or(&[]);
         let length = body.len() as u32;
@@ -115,6 +135,7 @@ fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wa
             std::ptr::null_mut(),
         )
         .map_err(|_| Failure::Unreachable)?;
+        let header = header.and_then(|name| custom_header(&request, name));
         let mut body = Vec::new();
         let mut chunk = vec![0u8; 64 * 1024];
         let mut taken = 0usize;
@@ -148,8 +169,19 @@ fn exchange(method: &str, url: &str, headers: &[String], body: Option<&[u8]>, wa
                 _ => body.extend_from_slice(&chunk[..read as usize]),
             }
         }
-        Ok(Answer { status, body })
+        Ok((Answer { status, body }, header))
     }
+}
+
+/// One header of the answer, by name. None Orbit asks for is longer than the space here.
+fn custom_header(request: &Net, name: &str) -> Option<String> {
+    let name = crate::util::wide(name);
+    let mut value = [0u16; 128];
+    let mut size = std::mem::size_of_val(&value) as u32;
+    unsafe {
+        WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CUSTOM, PCWSTR(name.as_ptr()), Some(value.as_mut_ptr() as *mut core::ffi::c_void), &mut size, std::ptr::null_mut()).ok()?;
+    }
+    Some(String::from_utf16_lossy(&value[..(size as usize / 2).min(value.len())]))
 }
 
 #[cfg(test)]

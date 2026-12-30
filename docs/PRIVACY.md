@@ -2,7 +2,7 @@
 
 What Orbit on Windows captures, where it keeps it, what it never writes down, and how to remove it. Everything here was checked against the source; files are named so you can check it too.
 
-**There is no encryption at rest.** Notes, snippets, clipboard history, settings and exports are stored in plain text. See [Storage and encryption](#storage-and-encryption).
+**There is no encryption at rest.** Notes, snippets, clipboard history, settings and exports are stored in plain text. Only an AI key and a sync token are encrypted. See [Storage and encryption](#storage-and-encryption).
 
 Related: [SHORTCUT_SEMANTICS.md](SHORTCUT_SEMANTICS.md), [DATA_PORTABILITY.md](DATA_PORTABILITY.md), [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -28,6 +28,7 @@ Related: [SHORTCUT_SEMANTICS.md](SHORTCUT_SEMANTICS.md), [DATA_PORTABILITY.md](D
 | GitHub | Off | No | Your open issues and pull requests and those closed in the last two weeks, notifications and starred repositories, through GitHub's `gh` tool (see below) | Nothing written. Each list in memory for a minute, and the filter chosen for it until Orbit quits |
 | AI | Off | No | Your question and the earlier turns of the chat, to the provider you chose (Anthropic, OpenAI or OpenRouter, or Ollama on this PC), with your own key (see below) | The key, encrypted for your Windows account, in `ai-key.bin`, and the provider and model in `ai.json`. The chat only in memory, until Orbit quits |
 | Spotlight | Off | No | Nothing leaves this PC: requests go to Spotlight's Remote control on `127.0.0.1` (see below) | Nothing |
+| Sync | Off | No | The settings you share between your devices, sent to the sync server you name (see below) | What this PC last synced and what's waiting, in `sync.json`. This PC's token, encrypted for your Windows account, in `sync-token.bin` |
 | Pick Colour | Runs only when chosen | No | One still picture of every display, while you pick (see below) | Nothing written. The picked colour in memory while it's shown |
 | Toggles, window layouts, End task | Run only when chosen | No | The window in front (layouts), the app you chose (End task) | Nothing. They change the Windows setting, window or app you chose |
 | File search | On, if Everything is installed and running | No | What you type in Everything's search, and in the launcher from three characters on, sent to Everything on this PC (see below) | Nothing written. Opening a file adds one to Everything's own count for it |
@@ -38,7 +39,7 @@ The defaults are checked by the test `defaults_are_conservative` in `crates/orbi
 
 ## Network and telemetry
 
-Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below, as are AI, which asks the provider you choose with your own key, and Spotlight, which only talks to Spotlight on this PC. Weather, Speed Test, GitHub, AI and Spotlight are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
+Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below, as are AI, which asks the provider you choose with your own key, Spotlight, which only talks to Spotlight on this PC, and sync, which only talks to a server of your own once you connect one. Weather, Speed Test, GitHub, AI and Spotlight are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
 
 ### Updates
 
@@ -123,6 +124,18 @@ It's off until you turn it on, or say yes when Orbit offers it after finding Spo
 
 - **Who.** Only Spotlight's own Remote control, at `http://127.0.0.1:4128`, on this PC. Spotlight then talks to Spotify as it always does.
 - **What it sends.** What you search for, what to play or queue, and the controls you choose, with the Remote control key, which Orbit reads from Spotlight's settings file each time and never keeps or shows.
+
+### Sync
+
+It's off until you connect it in Settings → Data with the address of a sync server of your own and a token for this PC. Orbit has no sync service and suggests none. The code is `platforms/windows/src/sync.rs`; what's shared and how two devices' changes are put together is in `crates/orbit-core/src/sync.rs`.
+
+- **When.** A few seconds after Orbit starts or the PC wakes, 2 seconds after you change something that's shared, every 5 minutes, and when you press **Sync now**. After a failure with a change waiting, once a minute.
+- **Who.** Only the address you typed. It must be `https://`, except for a server on this PC. A redirect is never followed, so the token and your settings can't be sent on elsewhere.
+- **What it sends.** One JSON document with the shared settings that aren't at their defaults, and when each was last changed: favourites, pinned emoji, aliases, hidden items, quicklinks with their names and addresses, the theme and icon style, which look-ups are on, and how the launcher looks and behaves, including the apps that keep its shortcut. So names of apps and paths of files are in it where a favourite, alias, hidden item or quicklink is one. Those are marked as this system's: a device with another system keeps them in the document and does nothing with them. With it go this PC's token, in the `Authorization` header, and the user agent `Orbit/<version>`. No cookies and no Windows sign-in. The server isn't told anything else about this PC, but sees its IP address. **Whoever runs the server can read the document.**
+- **What stays here.** Shortcuts, HyperKey, macOS feel, the screen the launcher opens on, everything about clipboard history, notes and snippets, custom commands, extensions and their settings, AI, 1Password and Ente, usage counts and the terms you accepted.
+- **The token.** Orbit reads it from the clipboard only when you press **Connect**, then empties the clipboard and deletes any copy of it from clipboard history. Deleted text is cleared out of the history's file too, not only marked as gone. Windows' own clipboard history (Win+V), if you've turned it on, keeps its own copy, which Orbit doesn't touch: delete it there. The token is encrypted with Windows' DPAPI together with the address it's for, so it's never sent to another server, and is never shown, logged, exported or written to `settings.json`.
+- **With no connection.** What you changed is noted in `sync.json` until the server has it, also through a restart.
+- **Stopping.** **Disconnect this PC** deletes the token and `sync.json`. Your settings stay here, and the document stays on the server, as it does after **Delete all data**: remove it there, and revoke the token there too. Disconnect every device first, as one that's still connected puts the document back.
 
 ## Keyboard hook: HyperKey and snippet expansion
 
@@ -228,7 +241,7 @@ An extension is a program, run with your permissions, like any program you start
 | Usage counts | `command_usage` table in `orbit.db` | Item key (for example an app id or command key), count, last used time. Never the text you typed. There is no UI to clear it. |
 | Settings | `settings.json` | Shortcuts, HyperKey bindings, quick links, custom commands (program, arguments, working directory), aliases, pinned and hidden item keys, exclusion lists. Anything you type into a command's arguments is stored here as plain text. |
 | App index and icons | `apps.json`, `icons/` | Installed apps found in the Start Menu and Windows app listing: names, ids or paths, icons. Cache; rebuilt if deleted, and whenever an app is installed, updated or removed (Start Menu folder changes, and Windows' package catalog events for Store and other packaged apps). |
-| Crash log | `crash.log` | Thread name and source `file:line` of a panic. The panic message is deliberately not written, because it could quote user data. |
+| Crash log | `crash.log` | Time, thread name and source `file:line` of a panic. The panic message is deliberately not written, because it could quote user data. |
 | Benchmark timing log | A path you pass with `--bench-log` | Only if you start Orbit with that option. Timestamps, a source label, query **length** and result count. Never query text. |
 
 ## What is never logged
@@ -256,7 +269,7 @@ Three separate lists in `settings.json`, edited in Settings. Each entry is an ex
 
 ## Storage and encryption
 
-**There is no encryption at rest.** The code contains no encryption: `rusqlite` is built with the bundled plain SQLite (no SQLCipher), there are no calls to DPAPI or any crypto API, and settings, exports and image files are ordinary files. Anyone or anything that can read your user profile folder, or the disk, can read the database files directly.
+**There is no encryption at rest**, except for two secrets: your AI key and your sync token are encrypted with Windows' DPAPI. For everything else, `rusqlite` is built with the bundled plain SQLite (no SQLCipher), and settings, exports and image files are ordinary files. Anyone or anything that can read your user profile folder, or the disk, can read the database files directly.
 
 What does protect the data is Windows itself:
 
@@ -273,7 +286,7 @@ The brief asks for encryption at rest or a documented tradeoff and an option for
 
 | Location | What |
 |---|---|
-| `%LOCALAPPDATA%\Orbit\` (or the folder given with `--data-dir`) | Everything listed in the table in [ARCHITECTURE.md](ARCHITECTURE.md#data-layout): `settings.json`, `orbit.db`, `clipboard.db`, `clipboard-images\`, `apps.json`, `icons\`, `link-icons\`, `exchange-rates.xml`, `crash.log`, and their journal files |
+| `%LOCALAPPDATA%\Orbit\` (or the folder given with `--data-dir`) | Everything listed in the table in [ARCHITECTURE.md](ARCHITECTURE.md#data-layout): `settings.json`, `orbit.db`, `clipboard.db`, `clipboard-images\`, `apps.json`, `icons\`, `link-icons\`, `exchange-rates.xml`, `ai.json`, `ai-key.bin`, `sync.json`, `sync-token.bin`, `crash.log`, and their journal files |
 | `Documents\Orbit Export <date> <time>\` | Folders created by Export |
 | `extensions\` and `extension-data\` in the data folder | Extensions you added, and what each keeps for itself |
 | `%LOCALAPPDATA%\Programs\Orbit\` | The installed program and its licence files. With it go its entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` and its Start menu and desktop shortcuts. Not there for a portable copy |
@@ -288,7 +301,7 @@ Settings → Data shows the exact data folder and has an "Open folder" button.
 
 **Individual items.** Delete a snippet or a clip from its action menu in the launcher. Trash a note; it is purged at the next Orbit start after 30 days.
 
-**Everything.** Settings → Data → "Delete all data", with its Delete button pressed twice, or the launcher command "Delete All Orbit Data", which asks first. Orbit turns off launch at login, removes its databases, the copies made before upgrades, settings, the app index, icons, clipboard images and logs by name, then quits. It removes the folder only if that left it empty, and it never empties a folder as a whole, since `--data-dir` can point anywhere. To do the same by hand:
+**Everything.** Settings → Data → "Delete all data", with its Delete button pressed twice, or the launcher command "Delete All Orbit Data", which asks first. Orbit turns off launch at login, removes its databases, the copies made before upgrades, settings, the AI key, the sync token and what goes with them, the app index, icons, clipboard images and logs by name, then quits. What sync put on your server stays there. It removes the folder only if that left it empty, and it never empties a folder as a whole, since `--data-dir` can point anywhere. To do the same by hand:
 
 1. Turn off "launch at login" in Settings (this removes the `Run` registry value), then quit Orbit from the tray menu. Orbit must not be running, or it will keep the database files open.
 2. Delete the data folder, for example in PowerShell: `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\Orbit"`.
@@ -359,7 +372,7 @@ This is best effort. An app that doesn't mark its copies and isn't on your list 
 
 A normal run writes no log of keys, queries or clipboard contents.
 
-- `crash.log` in the data folder, only after a Rust panic: the source location and thread name, never the panic message.
+- `crash.log` in the data folder, only after a Rust panic: the time, source location and thread name, never the panic message.
 - With `--bench-log`, a timing CSV at the path you give. It has timings, counts, permission states, messages shown to you (`report` lines), the skip decision for each copy, and in `state` lines the first row's title. A `state` line can therefore contain text you typed in the launcher. `--bench-log` is a test flag, and the default run doesn't write this file. `feature_checks.sh` verifies that clipboard bodies stay out of it.
 
 The event tap stores nothing except an in-memory bounded trigger buffer for expansion, which is never written anywhere.

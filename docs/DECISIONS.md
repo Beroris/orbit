@@ -478,7 +478,7 @@ GitHub goes through GitHub's own `gh`, never a token of Orbit's, and when `gh` h
 
 ## Things left out on purpose
 
-No AI, cloud sync, embedded web server, driver or privileged daemon, as the brief requires. There was no plugin framework in the first version either; 1.1 added extensions as separate programs (above), with no scripting runtime inside Orbit. No periodic rescans: the app index is refreshed when asked or at start if stale.
+No embedded web server, driver or privileged daemon, as the brief requires. It also ruled out AI and cloud sync; the owner later asked for both, and each is off until it's set up, with a key or a server of the user's own (below). There was no plugin framework in the first version either; 1.1 added extensions as separate programs (above), with no scripting runtime inside Orbit. No periodic rescans: the app index is refreshed when asked or at start if stale.
 
 ## Orbit updates itself from its GitHub releases
 
@@ -664,6 +664,22 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 
 **Why.** Closing the window and opening a new one made it flash about three times.
 
+## What opening draws stays through the idle trim
+
+**Decision.** Fifteen seconds after the launcher hides, Orbit gives its working set back and lets go of the text and symbols it has drawn, except those the home search drew as it opened, before any key or click. Those are let go too when memory is short, or at every trim in low resource mode.
+
+**Why.** Most opens come after a pause, so most opens were the slow kind: everything on the first frame was laid out and rasterized again. Keeping everything halved that frame, but also kept up to 3 MB that typing had left behind, which the next open doesn't use. Figures are in [PERFORMANCE_BUDGET.md](PERFORMANCE_BUDGET.md#opening-after-a-pause).
+
+**Cost.** The first results typed after a pause are drawn afresh, as is a list opened by its own hotkey, or a search kept from last time.
+
+## A brief process of its own puts big pictures on the clipboard
+
+**Decision.** Pasting or copying a stored picture of 2 MB or more starts `orbit --put-picture`, which puts it on the clipboard and ends. If that fails, crashes or takes over a second, Orbit does it itself.
+
+**Why.** Windows leaves the process that puts something on the clipboard holding a copy of it, until something else is copied, and offers no way to let go of it sooner. For a screenshot that was 14 MB. The owner asked that a copied picture not stay in memory.
+
+**Cost.** About 30 to 40 ms more for a big picture, mostly for the process to start. Smaller ones aren't worth that, so they stay in memory until the next copy.
+
 ## Cards under the search box
 
 **Decision.** While nothing is typed on the home search, a row of up to four cards can sit between the search box and the list: Weather, Now Playing, Timer and Notes. The row is 12 units wide and always full: a card is 3, 4, 6, 8, 9 or all 12 units, adding or removing one shares the row evenly, and making one wider takes the room from its nearest neighbours. A card shows more as it grows: Weather adds the day's high and low and then the coming hours, Now Playing adds its buttons, Notes adds a second and third note. The row is empty until "Manage Widgets" adds a card, and "Show or Hide Widgets" or Settings → General puts it away without forgetting it. The cards take the room of two results, so the launcher is no taller, and a launcher set too short to leave three results shows none. Up from the first result moves onto the cards, Left and Right between them, Down back; Enter opens the card's own view, Space plays, pauses or starts, and Ctrl+K or a right click lists everything else, including moving, resizing and removing. Typing anything puts them away. The card with the keys takes the same fill a selected result has. With the Spotlight extension on, Enter on the Now Playing card opens Play on Spotlight when nothing is playing, and the card's menu has it always, with Like This Song and Toggle Shuffle when the music is Spotlight's. With music playing, Enter and Space play and pause. The card's buttons act when the mouse button goes down, and play or pause changes its symbol at once, before the app has answered. A key held down on a card is one press: Windows says which key-downs are repeats, and those are left alone.
@@ -687,3 +703,23 @@ No AI, cloud sync, embedded web server, driver or privileged daemon, as the brie
 **Why.** The owner didn't like chats listed on the left with answers on the right, where a second question was added to the first in the search box, and asked for Tab on the empty search to go to an AI mode that is a single thread. Streaming is there because a blank window for the length of an answer reads as stuck.
 
 **Cost.** Older answers can only be copied with Copy Whole Chat. One chat at a time, kept in memory only. The window is always its full height in the chat. Windows only.
+
+## Settings sync through a server of your own
+
+**Decision.** Settings → Data → Sync connects this PC to a sync server with its address and a token for this device. One document, `settings`, is shared: favourites, aliases, hidden items, quicklinks, and how Orbit looks and behaves. Every sync gets the document, puts this device's changes in, takes in the rest, and writes it back only on condition that nobody else has written since. When somebody has, the server answers 412 and Orbit starts again from the newest document, up to five times in a row. Settings changed on different devices all survive, and quicklinks, aliases, hidden items and favourites are told apart one by one. When two devices changed the same thing, the later change wins on every device. A change is noted on disk before anything is sent, so one made with no connection waits, also through a restart. On first connecting, what the server has wins and this PC only fills in what it lacks. A document written by a newer Orbit is left alone. Settings that arrive wait until the launcher is closed, so results don't move under the user.
+
+What belongs to one device stays there: shortcuts and HyperKey, the screen, clipboard history's settings (a shorter limit deletes things), custom commands and extensions (they run programs), and the terms that were accepted.
+
+What only means something on one system goes between devices with that system and no others: ids of apps, paths of files, and the apps that keep the shortcut. It's in the document under the system's name, and other systems carry it along. The order of favourites is kept for each system too, as each has favourites the others don't: one order for all would lose the places of whatever the last device to write it lacks. A favourite added on one system goes last on the others. This is the document's version 2. Version 1, in test builds only, had favourites as one list and gave every system the paths and ids of the others. An Orbit that knows only version 1 takes version 2 for a newer Orbit's and leaves it alone, so it can't undo this.
+
+`settings.json` is written before `sync.json` says a change was taken in. The other way round, a write that failed left an old value that read as a new change after a restart, and undid the other device's. What's coming in is noted in `sync.json` first, so that when Orbit stops in between, it isn't taken for a change made here either. When `settings.json` is missing or damaged, what's shared is put back from `sync.json`, with any change still waiting. The defaults would otherwise pass for changes and reset every device.
+
+A server can lose its document, or go back to an older copy from a backup. Each device knows the time of everything it has seen there, so it offers again what's missing or older now, rather than taking the loss for a reset. To empty the document for good, disconnect every device first.
+
+A quicklink's id comes from its name. When two devices each made a "Docs" for a different address before either had seen the other's, the second to sync gives its own a new id, and both stay. A device that's connected again counts as new too: a quicklink whose address was changed elsewhere in the meantime comes back beside the new one, as Orbit can't tell that from two of the same name. So does a link deleted elsewhere in the meantime, and one whose address is changed right after a sync whose answer never came. A link too many is easy to delete, and a lost one can't be brought back.
+
+`sync.json` can be there and not open, as while a backup has it. That's not the same as not being connected. Orbit then tries again, and doesn't connect anew, which would forget what's waiting. If `settings.json` is gone or damaged at the same time, nothing is saved until the next start.
+
+**Why.** The owner asked for settings to follow them between PCs through their own server, starting with one document. Merging setting by setting means the server only has to keep a document and a revision number, and nobody is asked to choose between two versions of a file.
+
+**Cost.** "Later" goes by each PC's clock, so a clock that's wrong can win when both changed the same setting. The document isn't encrypted for the server, which can read it. The server keeps its copy after Orbit's data is deleted here. Windows only.

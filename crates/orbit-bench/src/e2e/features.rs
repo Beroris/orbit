@@ -387,6 +387,7 @@ pub fn run(report: &mut Report, options: &E2eOptions) {
     full_vim(report, options, &root, &sink, &chord);
     if plain_clipboard {
         clipboard_rules(report, options, &root, &sink);
+        copied_pictures(report, options, &root, &sink, &chord);
     } else {
         report.not_tested.push(
             "clipboard rules (excluded apps, size limit, file lists, images): your clipboard held a format the test couldn't copy and put back, so it was left alone".to_string(),
@@ -2977,6 +2978,266 @@ fn clipboard_rules(report: &mut Report, options: &E2eOptions, root: &Path, sink:
     } else {
         report.check("clipboard with an excluded app: Orbit starts", 0, 1);
     }
+    sink.focus();
+}
+
+// --- Copied pictures ------------------------------------------------------------------------------
+
+/// The `pictures` suite: only the part of `features` about copied pictures and big copies.
+pub fn run_pictures(report: &mut Report, options: &E2eOptions) {
+    let root = options.work_dir.join("pictures");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("work dir");
+    let backup = backup_clipboard();
+    if backup.is_none() {
+        report.not_tested.push("pictures: your clipboard held a format the test couldn't copy and put back, so it was left alone".to_string());
+        return;
+    }
+    let _restore = Restore { caps_was_on: caps_on(), clipboard: backup };
+    let sink = Sink::start();
+    if !sink.focus() {
+        report.not_tested.push("pictures: Windows wouldn't give the benchmark window focus".to_string());
+        return;
+    }
+    copied_pictures(report, options, &root, &sink, &chord_inputs(&HOTKEY_VKS));
+    release_everything();
+}
+
+/// The size of the picture on the clipboard, read from its header.
+fn picture_on_clipboard() -> Option<(u32, u32)> {
+    if !open_clipboard() {
+        return None;
+    }
+    unsafe {
+        let size = GetClipboardData(CF_DIB).ok().and_then(|handle| {
+            let global = HGLOBAL(handle.0);
+            let bytes = GlobalSize(global);
+            let pointer = GlobalLock(global) as *const u8;
+            if pointer.is_null() || bytes < 40 {
+                return None;
+            }
+            let header = std::slice::from_raw_parts(pointer, 40);
+            let at = |from: usize| u32::from_le_bytes(header[from..from + 4].try_into().unwrap());
+            let whole = bytes >= 40 + at(4) as usize * at(8) as usize * 4;
+            let size = whole.then(|| (at(4), at(8)));
+            let _ = GlobalUnlock(global);
+            size
+        });
+        let _ = CloseClipboard();
+        size
+    }
+}
+
+/// Opens clipboard history and pastes the item `down` places from the top. How long it took from
+/// Enter to Ctrl+V reaching the window it's pasted into, in ms, if that happened once and with a
+/// whole picture of this size on the clipboard. A text no history keeps goes on the clipboard first,
+/// so an old picture can't pass for the new one.
+fn paste_picture(session: &Session, sink: &Sink, chord: &[INPUT], down: usize, size: (u32, u32)) -> Option<f64> {
+    sink.focus();
+    set_clipboard(Some("orbitbetweentest"), true);
+    sleep(250);
+    paste_over(session, chord, down, size)
+}
+
+/// The same, over whatever is on the clipboard.
+fn paste_over(session: &Session, chord: &[INPUT], down: usize, size: (u32, u32)) -> Option<f64> {
+    if !run_query(session, chord, "clipboard history") {
+        return None;
+    }
+    press(VK_RETURN.0);
+    sleep(300);
+    for _ in 0..down {
+        press(VK_DOWN.0);
+        sleep(60);
+    }
+    if !session.focused() {
+        return None;
+    }
+    let before = SINK_PASTES.load(Ordering::Relaxed);
+    let start = qpc();
+    press(VK_RETURN.0);
+    let came = wait_until(Duration::from_secs(4), || SINK_PASTES.load(Ordering::Acquire) > before);
+    let end = qpc();
+    // The picture that's there now is the one that was there when Ctrl+V arrived.
+    let whole = picture_on_clipboard() == Some(size) && unsafe { GetClipboardSequenceNumber() } == SINK_PASTE_SEQ.load(Ordering::Relaxed);
+    sleep(120);
+    (came && whole && SINK_PASTES.load(Ordering::Relaxed) == before + 1).then(|| session.ms(start, end))
+}
+
+fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink: &Sink, chord: &[INPUT]) {
+    // As big as a screenshot of a 2560x1440 screen, one that's just big, and a small one.
+    const LARGE: (u32, u32) = (2560, 1440);
+    const MIDDLE: (u32, u32) = (640, 480);
+    const SMALL: (u32, u32) = (200, 160);
+    // Well under what one of the large pictures takes.
+    const MOST_KB: f64 = 5000.0;
+    let mut settings = base_settings();
+    settings.clipboard.enabled = true;
+    settings.clipboard.capture_images = true;
+    let (dir, log) = fresh_dir(root, "pictures", &settings);
+    let picture = |size: (u32, u32)| dib_bytes(size.0, size.1);
+    let top = |dir: &Path| clips_in(dir).and_then(|clips| clips.first().map(|clip| (clip.width, clip.height)));
+    let owner = sink.hwnd();
+
+    // A copy of Orbit of its own, so its file can be swapped for one that hangs or dies.
+    let exe = dir.join("orbit.exe");
+    if std::fs::copy(&options.orbit, &exe).is_err() {
+        report.not_tested.push("pictures: couldn't copy Orbit".to_string());
+        return;
+    }
+    let own = E2eOptions { orbit: exe.clone(), work_dir: options.work_dir.clone(), real_app: None, ..*options };
+    let Some(mut session) = launch_session(&own, &dir, &log, Some(HOTKEY_TEXT)) else {
+        report.check("copied pictures: Orbit starts", 0, 1);
+        return;
+    };
+    sleep(1500);
+    let settled = |session: &Session| {
+        session.message(WM_ORBIT_BENCH_TRIM);
+        sleep(700);
+        memory_of(process_handle(&session.child)).private_kb
+    };
+    let start_kb = settled(&session);
+    report.add("copied pictures: private before any", start_kb, "KB", false);
+
+    // Opened from the search and left with Esc, so the list being closed is another one. A second time,
+    // since the first opening of anything loads what Windows needs for it.
+    let mut emoji_kb = [0.0; 2];
+    for after in &mut emoji_kb {
+        sink.focus();
+        if run_query(&session, chord, "search emoji") {
+            press(VK_RETURN.0);
+            sleep(500);
+            press(VK_ESCAPE.0);
+            sleep(150);
+        }
+        session.hide();
+        *after = settled(&session);
+    }
+    report.add("private after the emoji list, twice", emoji_kb[1], "KB", false);
+
+    copy_as(owner, CF_DIB, &picture(LARGE));
+    let kept = poll(Duration::from_secs(4), || top(&dir) == Some(LARGE));
+    report.check("a large copied picture is recorded", kept as u32, 1);
+    sleep(500);
+    let one_kb = settled(&session);
+    report.add("copied pictures: private after a large one", one_kb, "KB", false);
+    report.check("a large copied picture isn't kept in memory", (one_kb - start_kb < MOST_KB) as u32, 1);
+
+    let mut all = true;
+    for more in 1..=5 {
+        let size = (LARGE.0, LARGE.1 - more * 8);
+        copy_as(owner, CF_DIB, &picture(size));
+        all &= poll(Duration::from_secs(4), || top(&dir) == Some(size));
+    }
+    report.check("five more large pictures are all recorded", all as u32, 1);
+    sleep(500);
+    let several_kb = settled(&session);
+    report.add("copied pictures: private after five more", several_kb, "KB", false);
+    report.check("several large pictures aren't kept in memory", (several_kb - start_kb < MOST_KB) as u32, 1);
+
+    // Too big to keep, but Windows has handed it over by the time that's known.
+    copy_as(owner, CF_UNICODETEXT, &text_bytes(&"orbit ".repeat(1_200_000)));
+    sleep(1200);
+    let text_kb = settled(&session);
+    report.add("copied pictures: private after 14 MB of text", text_kb, "KB", false);
+    report.check("a very long copied text isn't kept in memory", (text_kb - start_kb < MOST_KB) as u32, 1);
+
+    // Each is copied, so it's at the top, then pasted. The first paste of a picture also makes its
+    // PNG. The ones after it are what pasting itself takes.
+    let mut after_kb = Vec::new();
+    for (name, size) in [("small", SMALL), ("middling", MIDDLE), ("large", LARGE)] {
+        copy_as(owner, CF_DIB, &picture(size));
+        poll(Duration::from_secs(4), || top(&dir) == Some(size));
+        let top_id = || clips_in(&dir).and_then(|clips| clips.first().map(|clip| clip.id));
+        let id = top_id();
+        let first = paste_picture(&session, sink, chord, 0, size);
+        let mut times: Vec<f64> = (0..8).filter_map(|_| paste_picture(&session, sink, chord, 0, size)).collect();
+        times.sort_by(f64::total_cmp);
+        sleep(600);
+        report.check(format!("a {name} picture pastes from history every time"), (first.is_some() as usize + times.len()) as u32, 9);
+        report.check(format!("a pasted {name} picture stays on the clipboard, whole"), (picture_on_clipboard() == Some(size)) as u32, 1);
+        // Pasting moves an item to the top once, under the next id. Recording it as a copy too would
+        // move it again, and leave everything else looking the same.
+        let moved = id.zip(top_id()).map(|(before, after)| after - before);
+        report.check(format!("pasting a {name} picture isn't recorded as a new copy"), (moved == Some(9)) as u32, 1);
+        if let (Some(first), Some(&fastest), Some(&slowest)) = (first, times.first(), times.last()) {
+            report.add(format!("pasting a {name} picture: the first time, making its PNG"), first, "ms", false);
+            report.add(format!("pasting a {name} picture: middle of 8"), times[times.len() / 2], "ms", false);
+            report.add(format!("pasting a {name} picture: fastest"), fastest, "ms", false);
+            report.add(format!("pasting a {name} picture: slowest"), slowest, "ms", false);
+        }
+        after_kb.push(settled(&session));
+        report.add(format!("copied pictures: private after pasting a {name} one"), after_kb[after_kb.len() - 1], "KB", false);
+    }
+    report.check("a large pasted picture isn't kept in memory", (after_kb[2] - after_kb[0] < MOST_KB) as u32, 1);
+
+    // What's on the clipboard then belongs to Orbit's own window, which the process putting the
+    // picture there has to have an answer from.
+    let mut own_copy = None;
+    if run_query(&session, chord, "orbitownwindow") {
+        send(&chord_inputs(&[VK_CONTROL.0, VK_A.0]));
+        send(&chord_inputs(&[VK_CONTROL.0, VK_C.0]));
+        sleep(400);
+        if clipboard_text().is_some_and(|text| text == "orbitownwindow") {
+            session.hide();
+            sink.focus();
+            // The text copied is in history now, above the picture.
+            let down = (top(&dir) != Some(LARGE)) as usize;
+            own_copy = paste_over(&session, chord, down, LARGE);
+        }
+    }
+    report.check("a picture pastes promptly after copying from Orbit's search box", own_copy.is_some_and(|ms| ms < 800.0) as u32, 1);
+    if let Some(ms) = own_copy {
+        report.add("pasting a large picture: after copying from Orbit's search box", ms, "ms", false);
+        let left = settled(&session) - after_kb[0];
+        report.check("nor is that one kept in memory", (left < MOST_KB) as u32, 1);
+    }
+
+    // Two different ones, the second as soon as the first is there.
+    copy_as(owner, CF_DIB, &picture(MIDDLE));
+    poll(Duration::from_secs(4), || top(&dir) == Some(MIDDLE));
+    let quick = paste_over(&session, chord, 1, LARGE).is_some();
+    let again = paste_over(&session, chord, 1, MIDDLE).is_some();
+    let last = paste_over(&session, chord, 1, LARGE).is_some();
+    let order = quick && again && last;
+    report.check("two pictures pasted one after the other come out in order", order as u32, 1);
+
+    // The first after starting.
+    quit(&mut session);
+    let Some(mut session) = launch_session(&own, &dir, &log, Some(HOTKEY_TEXT)) else {
+        report.check("copied pictures: Orbit starts again", 0, 1);
+        return;
+    };
+    sleep(1500);
+    if let Some(ms) = paste_picture(&session, sink, chord, 0, LARGE) {
+        report.add("pasting a large picture: the first after starting", ms, "ms", false);
+    }
+
+    // Orbit's file is swapped for a program that takes the clipboard, empties it, and then hangs or
+    // crashes. A version of Orbit that puts pictures there itself never runs it.
+    let aside = dir.join("orbit-aside.exe");
+    let probe = probe_path(options);
+    if std::fs::rename(&exe, &aside).is_ok() && std::fs::copy(&probe, &exe).is_ok() {
+        let top_id = || clips_in(&dir).and_then(|clips| clips.first().map(|clip| clip.id));
+        let id = top_id();
+        for how in ["hang", "crash"] {
+            let _ = std::fs::write(dir.join("clipboard-images").join("probe.txt"), how);
+            let took = paste_picture(&session, sink, chord, 0, LARGE);
+            let whole = took.is_some();
+            report.check(format!("a picture still pastes when the process putting it there should {how}"), whole as u32, 1);
+            if let Some(ms) = took {
+                report.add(format!("pasting a large picture: after a {how}"), ms, "ms", false);
+            }
+        }
+        sleep(600);
+        let ran = std::fs::read_to_string(dir.join("clipboard-images").join("probe-ran.txt")).unwrap_or_default();
+        report.check("the process that hangs and the one that crashes both ran", (ran == "hang\ncrash\n") as u32, 1);
+        let moved = id.zip(top_id()).map(|(before, after)| after - before);
+        report.check("a picture pasted after a hang or crash isn't recorded as a new copy", (moved == Some(2)) as u32, 1);
+    } else {
+        report.not_tested.push("pictures: couldn't swap Orbit's file, so a helper that hangs or crashes wasn't tried".to_string());
+    }
+    quit(&mut session);
     sink.focus();
 }
 

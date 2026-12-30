@@ -93,7 +93,7 @@ How long the launcher takes to draw one frame, before it's shown. Measured on 20
 | First frame after opening, actions menu | 7.71 ms | 3.03 ms |
 | A frame while the bottom edge moves | | 1.0 to 1.7 ms |
 
-Most of the time went on drawing symbols pixel by pixel and on laying out and rasterizing text on every frame. Both are now kept between frames (see [ARCHITECTURE.md](ARCHITECTURE.md)), which costs up to 3 MB for text while the launcher is open, let go when the working set is trimmed. The three frames compared came out the same, byte for byte, as 1.3.1's. Showing the frame (`UpdateLayeredWindow`) takes about 0.1 ms on top.
+Most of the time went on drawing symbols pixel by pixel and on laying out and rasterizing text on every frame. Both are now kept between frames (see [ARCHITECTURE.md](ARCHITECTURE.md)), which costs up to 3 MB for text, let go when the working set was trimmed (now all but what opening draws, see below). The three frames compared came out the same, byte for byte, as 1.3.1's. Showing the frame (`UpdateLayeredWindow`) takes about 0.1 ms on top.
 
 The real window, from `orbit-bench e2e` on 2026-11-12 (Ryzen 5 5600X, 2560x1440 at 300 Hz), 1.3.1 then 1.4.0, one run each, p50:
 
@@ -107,7 +107,54 @@ The real window, from `orbit-bench e2e` on 2026-11-12 (Ryzen 5 5600X, 2560x1440 
 | Private memory after the trim | 9.3 MB | 9.4 MB |
 | Private memory with the launcher open, with results | 9.7 MB | 11.9 MB |
 
-The bench's trim message now does what the trim timer does 15 s after the launcher closes, so what's kept for drawing goes too, and the heap is asked to give its free blocks back. Idle CPU and disk writes stay at zero, with one more thread, the frame clock, which sleeps while nothing moves.
+The bench's trim message now does what the trim timer does 15 s after the launcher closes, so what was kept for drawing went too in 1.4.0, and the heap is asked to give its free blocks back. Idle CPU and disk writes stay at zero, with one more thread, the frame clock, which sleeps while nothing moves.
+
+## Opening after a pause
+
+Measured on 2026-12-24 in a Windows 11 virtual machine (4 of a Ryzen 5 2600's threads, 3.7 GB RAM, 1280x800 at 64 Hz), release builds of 1.9.0 and the version after it, taking turns. Each figure is the median of the runs' p50s, with the lowest and highest in brackets. These are slower than a desktop PC's and only meant to be compared with each other. Another virtual machine was building on the same processor for part of the time.
+
+| Measurement | 1.9.0 | After | Runs of each |
+|---|---:|---:|---:|
+| First frame after the idle trim | 6.22 ms (6.10–6.44) | 3.42 ms (3.26–3.47) | 4 |
+| Key injected to window visible, after the trim | 8.67 ms (7.45–8.79) | 4.40 ms (3.75–7.48) | 5 |
+| Key injected to window visible, opened again soon after | 3.36 ms (3.30–3.86) | 3.27 ms (3.19–3.49) | 4 |
+| Search over 100,000 items | 2.61 ms (2.57–2.69) | 1.44 ms (1.41–1.46) | 4 |
+| The same, p95 | 7.41 ms (7.11–7.77) | 3.01 ms (2.88–3.02) | 4 |
+| Search over 10,000 items | 0.27 ms (0.27–0.28) | 0.17 ms (0.17–0.17) | 4 |
+| Private memory while idle | 12.5 MB (12.4–13.2) | 8.4 MB (8.2–8.6) | 3 and 2 |
+| Working set while idle | 2.7 MB | 2.7 MB | 3 |
+| Quit | 3.2 s | 0.03 s | 3 |
+
+Two costs went. The trim used to throw away the text and symbols already drawn, which the next open had to make again. Now what the home search draws as it opens stays, and only that: keeping everything left 15.0 MB while idle (see [DECISIONS.md](DECISIONS.md)). And a full list of results no longer has every remaining item checked for the kinds of match worth least. Quitting took three seconds because Orbit's state was taken apart after its thread had begun to end, which panicked.
+
+The memory row was measured later the same day than the rows above it, on a smaller virtual machine beside two busy ones, with the changes below in. Opening after the trim was 7.23 ms in 1.9.0 and 3.96 ms after in the quietest round there.
+
+Typing to a drawn frame, an open soon after the last, idle CPU (at most one tick of the clock it is counted with) and idle disk writes (none) didn't change. After 600 opens in a row, private memory was 7.0 MB in 1.9.0 and 7.1 MB after, one run each.
+
+## Copied pictures
+
+Measured on 2026-12-24 with `orbit-bench pictures`, on the smaller virtual machine. Private memory is the median of 3 runs, half a second after the trim. The picture is 2560x1440 (14 MB).
+
+| Private memory | 1.9.0 | After |
+|---|---:|---:|
+| Before any | 4.5 MB | 4.2 MB |
+| After the emoji list | 7.1 MB | 5.1 MB |
+| After copying a large picture | 21.2 MB | 5.2 MB |
+| After copying five more | 20.8 MB | 5.2 MB |
+| After copying 14 MB of text, too long to keep | 21.7 MB | 6.1 MB |
+| After pasting a large picture from history | 22.6 MB | 7.0 MB |
+
+Windows leaves a copy of what's read from the clipboard, or put on it, in the process that did so. Orbit opens the clipboard once more after reading something big, which lets go of the first kind. Nothing lets go of the second, so another process puts big pictures there and ends.
+
+| Enter to Ctrl+V reaching the window, quietest round | 1.9.0 | After |
+|---|---:|---:|
+| 200x160 picture | 9.7 ms | 10.5 ms |
+| 640x480 picture | 10.4 ms | 10.8 ms |
+| 2560x1440 picture | 27 ms | 56 ms |
+| The same, the first after Orbit starts | 22 ms | 61 ms |
+| The same, when the other process hangs | | 1.1 s |
+
+With two other virtual machines busy, the large picture took 92 to 105 ms in 1.9.0 and 150 to 195 ms after. Starting the other process took 25 ms on a desktop PC (Ryzen 5 5600X).
 
 ## Method
 
