@@ -144,7 +144,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         general.label(controller.loginItemStatus, secondary: true)
         focusRunning = general.check("Enter on a running app switches to it", form.focusRunningApp)
         preserve = general.check("Keep my last search when reopening", form.preserveQuery)
-        lowResource = general.check("Low Resource Mode: smaller caches, no clipboard images, memory returned to macOS sooner", form.lowResourceMode)
+        lowResource = general.check("Low Resource Mode: smaller caches, memory returned to macOS sooner", form.lowResourceMode)
         general.label("Appearance")
         appearance = general.popup(appearances.map(\.0), selected: appearances.firstIndex { $0.1 == form.appearance } ?? 0)
         add("General", general)

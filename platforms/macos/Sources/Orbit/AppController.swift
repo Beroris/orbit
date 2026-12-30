@@ -130,7 +130,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         clipWatcher.onCopy = { [weak self] capture, pasteboard, source in self?.onCopy(capture, pasteboard: pasteboard, source: source) }
         clipWatcher.limits = { [weak self] in
             guard let self else { return ([], false, 0) }
-            return (self.host.clipExcluded, self.host.clipImages && !self.host.lowResourceMode, Int(self.host.clipMaxItemBytes))
+            return (self.host.clipExcluded, self.host.clipImages, Int(self.host.clipMaxItemBytes))
         }
         applyClipboardWatcher()
 

@@ -551,6 +551,12 @@ impl Settings {
         duplicates
     }
 
+    /// Whether copied pictures go into clipboard history. They're files, which "only in memory" rules
+    /// out. Nothing else may: a picture left out for another reason looks like one Orbit lost.
+    pub fn keeps_images(&self) -> bool {
+        self.clipboard.capture_images && self.clipboard.persist
+    }
+
     pub fn is_app_excluded(list: &[String], exe_name: &str) -> bool {
         list.iter().any(|entry| entry.eq_ignore_ascii_case(exe_name))
     }
@@ -678,6 +684,19 @@ mod tests {
             s.hyper.bindings.push(HyperBinding { key: key.into(), action: action.clone(), enabled: true });
         }
         assert_eq!(s.duplicate_hyper_keys(), vec!["C".to_string()]);
+    }
+
+    #[test]
+    fn low_resource_mode_still_keeps_copied_pictures() {
+        let mut settings = Settings { low_resource_mode: true, ..Settings::default() };
+        settings.clipboard.persist = true;
+        settings.clipboard.capture_images = true;
+        assert!(settings.keeps_images());
+        settings.clipboard.persist = false;
+        assert!(!settings.keeps_images());
+        settings.clipboard.persist = true;
+        settings.clipboard.capture_images = false;
+        assert!(!settings.keeps_images());
     }
 
     #[test]
