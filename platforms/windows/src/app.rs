@@ -1182,7 +1182,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             game_clock: None,
             game_keys: 0,
             typing_chips: Vec::new(),
-            countdown: None,
+            countdown: crate::clock::Countdown::load(),
             stopwatch: Default::default(),
             link_args: None,
             link_arg_boxes: Vec::new(),
@@ -1270,6 +1270,9 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         app.discover_extensions();
         app.layout_for_dpi(dpi);
         app.apply_glass();
+        if app.preview.is_none() && app.countdown.is_some() {
+            app.arm_countdown();
+        }
         if app.preview.is_some() {
             let _ = SetTimer(Some(main), TIMER_PREVIEW, 1500, None);
         }
@@ -2509,6 +2512,7 @@ impl App {
             TIMER_COUNTDOWN => {
                 let ended = self.countdown.as_mut().is_some_and(|timer| timer.check_done());
                 if ended {
+                    crate::clock::Countdown::save(None);
                     let length = self.countdown.as_ref().map_or(0, |timer| timer.length);
                     unsafe {
                         let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK);
@@ -6247,6 +6251,7 @@ impl App {
                     self.enter_scope(Scope::Timer, qpc());
                 }
                 self.after_clock_change(true);
+                crate::clock::Countdown::save(self.countdown.as_ref());
             }
             Op::TimerPause | Op::TimerResume | Op::TimerAdd(_) | Op::TimerCancel => {
                 self.leave_menu();
@@ -6257,6 +6262,7 @@ impl App {
                     _ => self.countdown = None,
                 }
                 self.after_clock_change(false);
+                crate::clock::Countdown::save(self.countdown.as_ref());
             }
             Op::StopwatchStart | Op::StopwatchPause | Op::StopwatchReset => {
                 self.leave_menu();
