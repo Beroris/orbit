@@ -8062,7 +8062,7 @@ pub fn open(context: EditorContext, settings: Settings, dir: std::path::PathBuf,
         b.heading("Performance");
         b.begin_card();
         let low_resource = b.switch("Low resource mode", settings.low_resource_mode, 0);
-        b.note("Smaller caches and no clipboard images. Orbit returns memory to Windows sooner.");
+        b.note("Smaller caches. Orbit returns memory to Windows sooner.");
         b.end_card();
         pages.push(b.take_controls());
         finds.push(b.take_found());

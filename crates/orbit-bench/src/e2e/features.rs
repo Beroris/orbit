@@ -387,6 +387,7 @@ pub fn run(report: &mut Report, options: &E2eOptions) {
     full_vim(report, options, &root, &sink, &chord);
     if plain_clipboard {
         clipboard_rules(report, options, &root, &sink);
+        picture_in_low_resource_mode(report, options, &root, &sink);
         copied_pictures(report, options, &root, &sink, &chord);
     } else {
         report.not_tested.push(
@@ -2999,6 +3000,7 @@ pub fn run_pictures(report: &mut Report, options: &E2eOptions) {
         report.not_tested.push("pictures: Windows wouldn't give the benchmark window focus".to_string());
         return;
     }
+    picture_in_low_resource_mode(report, options, &root, &sink);
     copied_pictures(report, options, &root, &sink, &chord_inputs(&HOTKEY_VKS));
     release_everything();
 }
@@ -3062,6 +3064,25 @@ fn paste_over(session: &Session, chord: &[INPUT], down: usize, size: (u32, u32))
     let whole = picture_on_clipboard() == Some(size) && unsafe { GetClipboardSequenceNumber() } == SINK_PASTE_SEQ.load(Ordering::Relaxed);
     sleep(120);
     (came && whole && SINK_PASTES.load(Ordering::Relaxed) == before + 1).then(|| session.ms(start, end))
+}
+
+/// Low resource mode used to leave copied pictures out of history without a word.
+fn picture_in_low_resource_mode(report: &mut Report, options: &E2eOptions, root: &Path, sink: &Sink) {
+    let mut settings = base_settings();
+    settings.low_resource_mode = true;
+    settings.clipboard.enabled = true;
+    settings.clipboard.capture_images = true;
+    let (dir, log) = fresh_dir(root, "clip-low-resource", &settings);
+    let Some(mut session) = launch_session(options, &dir, &log, Some(HOTKEY_TEXT)) else {
+        report.check("a picture in low resource mode: Orbit starts", 0, 1);
+        return;
+    };
+    sleep(400);
+    let copied = copy_as(sink.hwnd(), CF_DIB, &dib_bytes(16, 16));
+    let kept = copied
+        && poll(Duration::from_secs(2), || clips_in(&dir).is_some_and(|clips| clips.iter().any(|clip| clip.kind == ClipKind::Image)));
+    report.check("a picture is recorded in low resource mode", kept as u32, 1);
+    quit(&mut session);
 }
 
 fn copied_pictures(report: &mut Report, options: &E2eOptions, root: &Path, sink: &Sink, chord: &[INPUT]) {

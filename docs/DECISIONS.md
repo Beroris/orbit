@@ -723,3 +723,11 @@ A quicklink's id comes from its name. When two devices each made a "Docs" for a 
 **Why.** The owner asked for settings to follow them between PCs through their own server, starting with one document. Merging setting by setting means the server only has to keep a document and a revision number, and nobody is asked to choose between two versions of a file.
 
 **Cost.** "Later" goes by each PC's clock, so a clock that's wrong can win when both changed the same setting. The document isn't encrypted for the server, which can read it. The server keeps its copy after Orbit's data is deleted here. Windows only.
+
+## Low Resource Mode keeps copied pictures
+
+**Decision.** Whether copied pictures go into clipboard history depends on "Include images" and on history being kept on disk, and on nothing else. Low Resource Mode and tight memory used to stop them too.
+
+**Why.** The mode was turned on from the launcher, and screenshots then went missing from history for days with "Include images" still on and nothing to say why. Tight memory did the same, until the launcher was next used. A picture is only in memory while it's read and saved, so leaving it out saved little, and a copy that wasn't kept can't be brought back.
+
+**Cost.** Reading a big picture takes its size in memory for a moment, in Low Resource Mode too.

@@ -149,7 +149,6 @@ There is no background polling for memory. Each mechanism is triggered by a user
 | Small icon cache | Low Resource Mode, or memory pressure | Icon cache capacity drops to a smaller fixed size. |
 | Memory-pressure check | Each time the launcher is shown | `GlobalMemoryStatusEx` load percentage against a threshold in `check_memory_pressure`. Restored when pressure ends. |
 | Rich-edit and heap release | A short delay after a note editor or Settings closes | Unloads `msftedit.dll` if no note editor is open, lets go of what Settings drew if the launcher is closed too, and gives the heap's free memory back. |
-| Image capture off | Low Resource Mode | Clipboard images are not captured. |
 
 Bounded by design, not by reclaim: `orbit-data` sets a small SQLite page cache per connection and disables memory mapping (`tune` in `orbit-data/src/lib.rs`); queries return previews instead of full records; the search index is one string arena (`orbit-core/src/search.rs`). The test `ten_thousand_records_stay_on_disk` in `orbit-data/src/lib.rs` checks that opening a store with 10,000 records of each kind does not load them.
 

@@ -7572,11 +7572,7 @@ impl App {
         }
         let tx = self.worker.tx.clone();
         let max_item_bytes = self.settings.clipboard.max_item_bytes;
-        // Images are files, which "only in memory" rules out.
-        let capture_images = self.settings.clipboard.capture_images
-            && self.settings.clipboard.persist
-            && !self.settings.low_resource_mode
-            && !self.shed_active;
+        let capture_images = self.settings.keeps_images();
         let excluded = self.settings.clipboard.excluded_apps.clone();
         let _ = std::thread::Builder::new().name("orbit-clip".into()).stack_size(256 * 1024).spawn(move || {
             let limits = CaptureLimits { max_item_bytes, capture_images, excluded_apps: &excluded };
