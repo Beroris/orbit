@@ -426,9 +426,9 @@ A click on the alias opens a box over it: Enter keeps it, Esc puts it back, and 
 
 ## Timer and stopwatch
 
-**Decision.** Timer takes a time typed as "5", "5m", "90s", "1h 30m", "1:30" or "2 minutes" (a bare number is minutes, up to four days), from its own view or as "timer 5m" in the launcher. Its view is a ring that empties as it runs, with the time large in the middle and digits of one width, so it doesn't shuffle. Enter pauses and resumes; Ctrl+K adds a minute or five, or cancels. When it ends, Orbit beeps and Windows shows a notification. The stopwatch starts when first opened, and its ring goes round once a minute. Both keep going with the launcher closed. Neither ticks in the background: the timer sets one Windows timer for when it's due, and the launcher redraws once a second only while one of them is on screen. Times come from the wall clock, so a timer still ends on time after sleep.
+**Decision.** Timer takes a time typed as "5", "5m", "90s", "1h 30m", "1:30" or "2 minutes" (a bare number is minutes, up to four days), from its own view or as "timer 5m" in the launcher. Its view is a ring that empties as it runs, with the time large in the middle and digits of one width, so it doesn't shuffle. Enter pauses and resumes; Ctrl+K adds a minute or five, or cancels. When it ends, Orbit beeps and Windows shows a notification. The stopwatch starts when first opened, and its ring goes round once a minute. Both keep going with the launcher closed. Neither ticks in the background: the timer sets one Windows timer for when it's due, and the launcher redraws once a second only while one of them is on screen. Times come from the wall clock, so a timer still ends on time after sleep. A running or paused timer is kept in `timer.json` in the data folder, so each copy of Orbit has its own, and carries on after a restart. One that ended while Orbit was closed is said once, at the next start, with when it ended.
 
-**Why.** The owner asked for a timer. The rule against high-frequency timers is why the stopwatch shows whole seconds.
+**Why.** The owner asked for a timer. The rule against high-frequency timers is why the stopwatch shows whole seconds. A timer that ends without a word is worse than one that ends late.
 
 ## Pick Colour
 
@@ -731,3 +731,11 @@ A quicklink's id comes from its name. When two devices each made a "Docs" for a 
 **Why.** The mode was turned on from the launcher, and screenshots then went missing from history for days with "Include images" still on and nothing to say why. Tight memory did the same, until the launcher was next used. A picture is only in memory while it's read and saved, so leaving it out saved little, and a copy that wasn't kept can't be brought back.
 
 **Cost.** Reading a big picture takes its size in memory for a moment, in Low Resource Mode too.
+
+## Windows' own files come from Windows' folder
+
+**Decision.** Every system DLL and system program Orbit uses is taken from Windows' own folder. See `system.rs` and `build.rs`. Common Controls comes from Windows' side-by-side store, as the manifest asks.
+
+**Why.** Orbit then runs the same wherever it's started from.
+
+**Cost.** Opening a file can bring another program's add-on into Orbit. It still finds the DLLs it's linked to in its own folder, but one that looks for others through `PATH` no longer would.

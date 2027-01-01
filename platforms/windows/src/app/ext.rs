@@ -253,7 +253,7 @@ impl App {
             }
             Op::OpenFileWith(path) => {
                 self.hide(false);
-                let request = LaunchRequest { file: "rundll32.exe".into(), parameters: format!("shell32.dll,OpenAs_RunDLL {path}"), working_dir: String::new(), run_as_admin: false };
+                let request = LaunchRequest { file: crate::system::program("rundll32.exe").to_string_lossy().into_owned(), parameters: format!("shell32.dll,OpenAs_RunDLL {path}"), working_dir: String::new(), run_as_admin: false };
                 launch::spawn(request, self.send, WM_ORBIT_LAUNCH_FAILED);
             }
             Op::FileAsAdmin(path) => {
@@ -264,8 +264,7 @@ impl App {
                 self.hide(false);
                 // A quoted path can't end in a backslash, or it escapes the quote: "C:\" becomes "C:\.".
                 let folder = if path.ends_with('\\') { format!("{path}.") } else { path };
-                let request = LaunchRequest { file: "wt.exe".into(), parameters: format!("-d \"{folder}\""), working_dir: String::new(), run_as_admin: false };
-                launch::spawn(request, self.send, WM_ORBIT_LAUNCH_FAILED);
+                self.open_terminal(format!("-d \"{folder}\""));
             }
             Op::EverythingInstall => {
                 if self.everything_installing {
@@ -968,7 +967,7 @@ impl App {
 
 /// Shows a file or folder selected in File Explorer.
 fn reveal(path: &str, send: SendHwnd) {
-    let request = LaunchRequest { file: "explorer.exe".into(), parameters: format!("/select,\"{path}\""), working_dir: String::new(), run_as_admin: false };
+    let request = LaunchRequest { file: crate::system::explorer().to_string_lossy().into_owned(), parameters: format!("/select,\"{path}\""), working_dir: String::new(), run_as_admin: false };
     launch::spawn(request, send, WM_ORBIT_LAUNCH_FAILED);
 }
 

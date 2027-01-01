@@ -13,6 +13,7 @@ mod widget_row;
 
 use crate::catalog::{Catalog, Entry, app_key, glyph_for_builtin};
 use crate::clipboard::{self, Capture, CaptureLimits, InsertOutcome, InsertRequest};
+use crate::clock::{Countdown, Kept};
 use crate::gfx::Backbuffer;
 use crate::hook::{self, HookHandle};
 use crate::icons::IconCache;
@@ -1017,6 +1018,8 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
     let first_run = !settings.onboarded;
     let apps = indexer::load_index(&options.data_dir);
     let needs_index = apps.is_none();
+    // A preview only draws, so it leaves the kept timer alone.
+    let kept_timer = if options.preview.is_none() { Countdown::load(&options.data_dir) } else { None };
 
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -1182,7 +1185,10 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             game_clock: None,
             game_keys: 0,
             typing_chips: Vec::new(),
-            countdown: crate::clock::Countdown::load(),
+            countdown: match &kept_timer {
+                Some(Kept::Going(timer)) => Some(timer.clone()),
+                _ => None,
+            },
             stopwatch: Default::default(),
             link_args: None,
             link_arg_boxes: Vec::new(),
@@ -1270,9 +1276,7 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
         app.discover_extensions();
         app.layout_for_dpi(dpi);
         app.apply_glass();
-        if app.preview.is_none() && app.countdown.is_some() {
-            app.arm_countdown();
-        }
+        app.arm_countdown();
         if app.preview.is_some() {
             let _ = SetTimer(Some(main), TIMER_PREVIEW, 1500, None);
         }
@@ -1322,6 +1326,12 @@ pub fn startup(options: Options) -> windows::core::Result<()> {
             app.notify("Orbit", &notice);
         }
         app.announce_hotkey_problems();
+        // Forgotten first, so that it's said only once. One that can't be, such as on a disk that
+        // can't be written to, would be said at every start.
+        if let Some(Kept::Ended { length, at }) = kept_timer.filter(|kept| matches!(kept, Kept::Ended { .. }) && Countdown::forget(&app.dir)) {
+            let when = util::when_label(at, now_unix());
+            app.notify("Timer done", &format!("The timer for {} finished while Orbit was closed. {when}.", orbit_core::timer::describe(length)));
+        }
         // The welcome marks itself as seen when it closes, however it closes.
         match start {
             Start::Welcome { at } if !app.previewing => app.open_welcome(true, at),
@@ -2512,7 +2522,7 @@ impl App {
             TIMER_COUNTDOWN => {
                 let ended = self.countdown.as_mut().is_some_and(|timer| timer.check_done());
                 if ended {
-                    crate::clock::Countdown::save(None);
+                    self.keep_countdown();
                     let length = self.countdown.as_ref().map_or(0, |timer| timer.length);
                     unsafe {
                         let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK);
@@ -6251,7 +6261,7 @@ impl App {
                     self.enter_scope(Scope::Timer, qpc());
                 }
                 self.after_clock_change(true);
-                crate::clock::Countdown::save(self.countdown.as_ref());
+                self.keep_countdown();
             }
             Op::TimerPause | Op::TimerResume | Op::TimerAdd(_) | Op::TimerCancel => {
                 self.leave_menu();
@@ -6262,7 +6272,7 @@ impl App {
                     _ => self.countdown = None,
                 }
                 self.after_clock_change(false);
-                crate::clock::Countdown::save(self.countdown.as_ref());
+                self.keep_countdown();
             }
             Op::StopwatchStart | Op::StopwatchPause | Op::StopwatchReset => {
                 self.leave_menu();
@@ -6998,7 +7008,7 @@ impl App {
             let quoted = format!("\"{}\"", target.trim().trim_matches('"'));
             let request = if app.exe.starts_with("::") {
                 // File Explorer, which the app list knows by a shell folder rather than a program.
-                LaunchRequest { file: "explorer.exe".into(), parameters: quoted, working_dir: String::new(), run_as_admin: false }
+                LaunchRequest { file: crate::system::explorer().to_string_lossy().into_owned(), parameters: quoted, working_dir: String::new(), run_as_admin: false }
             } else if app.exe.is_empty() || app.exe.contains("://") {
                 // A packaged app has no program of its own to start. Windows passes the target on.
                 LaunchRequest { parameters: quoted, ..LaunchRequest::app(&app.id, false) }
@@ -7079,6 +7089,13 @@ impl App {
         let mut row = Row::op(title, "", GLYPH_STOPWATCH, op);
         row.source = RowSource::Clock { stopwatch: true, running: watch.running(), started: !watch.is_reset() };
         row
+    }
+
+    /// Puts the timer as it is now in the data folder, or takes it away once it's over.
+    fn keep_countdown(&self) {
+        if !self.previewing {
+            Countdown::save(&self.dir, self.countdown.as_ref());
+        }
     }
 
     /// Sets the one Windows timer for when the countdown ends, or clears it.
@@ -7328,15 +7345,25 @@ impl App {
             }
             Builtin::OpenTerminal => {
                 self.hide(false);
-                launch::spawn(LaunchRequest::open("wt.exe"), self.send, WM_ORBIT_LAUNCH_FAILED);
+                self.open_terminal(String::new());
             }
+        }
+    }
+
+    fn open_terminal(&mut self, parameters: String) {
+        match crate::system::terminal() {
+            Some(terminal) => {
+                let request = LaunchRequest { parameters, ..LaunchRequest::open(&terminal.to_string_lossy()) };
+                launch::spawn(request, self.send, WM_ORBIT_LAUNCH_FAILED);
+            }
+            None => self.report("Windows Terminal isn't installed. You can get it from the Microsoft Store."),
         }
     }
 
     fn spawn_shutdown(&mut self, flag: &str) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("shutdown.exe")
+        let _ = std::process::Command::new(crate::system::program("shutdown.exe"))
             .args([flag, "/t", "0"])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();

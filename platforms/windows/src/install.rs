@@ -437,7 +437,8 @@ fn delete_later(file: &Path) {
     use std::os::windows::process::CommandExt;
     let file = file.display();
     let command = format!("for /l %i in (1,1,60) do @(del /f /q \"{file}\" >nul 2>&1 & if exist \"{file}\" (ping -n 2 127.0.0.1 >nul) else (exit /b))");
-    let _ = std::process::Command::new("cmd.exe").args(["/d", "/c"]).raw_arg(command).creation_flags(0x0800_0000).spawn();
+    // `ping` is in the same folder.
+    let _ = std::process::Command::new(crate::system::program("cmd.exe")).args(["/d", "/c"]).raw_arg(command).current_dir(crate::system::folder()).creation_flags(0x0800_0000).spawn();
 }
 
 fn make_shortcut(link: &Path, target: &Path, description: &str) -> windows::core::Result<()> {

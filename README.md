@@ -2,7 +2,7 @@
 
 # Orbit
 
-A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, press Enter. It finds apps, commands, notes, snippets and clipboard history, and it's built to stay out of the way: one native process, no web runtime, no account.
+A small, keyboard-first launcher for Windows. An early Mac version can be built from source. Press a shortcut, type, press Enter. It finds apps, commands, notes, snippets and clipboard history, and it's built to stay out of the way: one native process, no web runtime, no account.
 
 ## What it does
 
@@ -13,7 +13,7 @@ A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, 
 - **Motion (Windows).** Use the mouse and the selection, menus, pages and height glide into place instead of jumping, and the list glides as you turn the wheel. Use the keys and everything happens at once, and the launcher always pops open and away instantly. None of it makes you wait: keys and clicks work from the first frame. Switch it off with Animations in Settings → General. It's off whenever Windows' own animation effects are. Settings moves the same way: hovers and outlines fade, switches slide, one page fades into the next and a long page scrolls smoothly, all at your screen's refresh rate.
 - **Window layouts (Windows).** Left, right, top and bottom half, maximise, almost maximise, centre, and move to the next display, for the window you opened Orbit over. Give any of them a hotkey to use it straight from the keyboard.
 - **System toggles (Windows).** Dark mode, mute, Bluetooth and Wi-Fi.
-- **Timer and stopwatch (Windows).** Type "timer 5m", or open Timer and type how long. Both keep going with the launcher closed, and Windows says when a timer ends.
+- **Timer and stopwatch (Windows).** Type "timer 5m", or open Timer and type how long. Both keep going with the launcher closed, and Windows says when a timer ends. A timer also carries on after Orbit restarts.
 - **Pick Colour (Windows).** Pick any pixel on screen, with a magnifier, and copy it as hex, RGB or HSL.
 - **Orbit menu (Windows).** The Orbit logo in the footer opens a short menu of Orbit's own: Settings, Check for Updates, Help, Suspend Shortcuts, Restart and Quit.
 - **Emoji & Symbols (Windows).** Search "emoji" for a grid of 1,609 colour emoji and 171 symbols: Mac keys like ⌘ and ⌥, maths, arrows, currency and punctuation. Search by name or keyword, or by how a symbol is typed in plain text ("->" finds →, "!=" finds ≠), narrow it to one group, and keep pins and recently used. Ctrl+Up and Ctrl+Down jump between groups, and the footer shows each one's code point. Enter pastes one where you were typing. There are no skin tone variants or country flags yet.
@@ -32,7 +32,7 @@ A small, keyboard-first launcher for Windows and macOS. Press a shortcut, type, 
 - **macOS feel (opt-in, Windows).** Alt does what Cmd does on a Mac: Alt+Left and Alt+Right for the ends of the line, Alt+Backspace to delete to the start, Alt+Q to close an app and Alt+H to hide it.
 - **Sync (opt-in, Windows).** Favourites, aliases, quicklinks and how Orbit looks, the same on every PC, through a small server of your own. Change something with no connection and it's sent when you're back. Shortcuts, notes, snippets and clipboard history stay where they are.
 - **1Password and Ente Auth (opt-in, Windows).** Search them from the launcher to copy a password, or to paste an Ente code straight into the box you were typing in (Ctrl+Enter copies it instead). Orbit asks each app's own command-line tool, and can install that tool for you. It keeps no secrets itself.
-- **Clipboard history (opt-in).** Text, files and images. Stays on your computer and skips password managers and apps you list.
+- **Clipboard history (opt-in).** Text, files and images. Stays on your computer. It skips common password managers, copies marked as private and apps you list. It can't recognise every password.
 - **Snippets.** Search and insert them, and on Windows make one from the launcher with Create Snippet. Expanding a keyword as you type is opt-in.
 - **Notes.** Plain-text notes with autosave, full-text search, and no limit on how many you keep.
 
@@ -42,7 +42,7 @@ Windows and macOS don't have the same features yet. [docs/ROADMAP.md](docs/ROADM
 
 | System | State |
 |---|---|
-| Windows 11 x64 | Tested on 10.0.26200. Other Windows versions and Arm are not tested. |
+| Windows 11 x64 | Made for it, and tested on 10.0.26200. Windows 10 (version 1809 or later) should work but hasn't been tested. Nor has Windows on Arm. |
 | macOS on Apple Silicon | Tested on macOS 27.2. The package declares macOS 14 as its minimum, but nothing older has been run. Intel is not tested. |
 
 Builds aren't signed, so SmartScreen or Gatekeeper may warn on first run.

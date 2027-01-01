@@ -393,7 +393,7 @@ pub fn install_gh() -> (String, bool) {
 pub fn open_gh_sign_in(done: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let program = gh_path().ok_or_else(|| "Install GitHub's tool first.".to_string())?;
     let line = format!("/c \"\"{}\" auth login --hostname github.com --git-protocol https --web --scopes notifications & echo. & pause\"", program.display());
-    let mut command = Command::new("cmd.exe");
+    let mut command = Command::new(crate::system::program("cmd.exe"));
     command.raw_arg(line).creation_flags(CREATE_NEW_CONSOLE);
     // An old token in the environment would stop gh from signing in at all.
     command.env_remove("GITHUB_TOKEN").env_remove("GH_TOKEN");

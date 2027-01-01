@@ -222,6 +222,13 @@ fn run(
                     }
                     // Nothing can be found, but the list is told so and doesn't wait for good.
                     Req::Search { seq, scope, query, .. } => reply(Resp::Results { seq, scope, query, rows: Vec::new() }),
+                    // The timer, settings and the rest are there all the same.
+                    Req::DeleteLocalData => {
+                        delete_local_files(&dir);
+                        FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+                        reply(Resp::Finished);
+                        break;
+                    }
                     Req::Shutdown => {
                         reply(Resp::Finished);
                         break;
@@ -630,7 +637,7 @@ fn sanitize_file_name(title: &str) -> String {
 /// Everything Orbit creates in its data folder, and nothing else that might be there.
 fn delete_local_files(dir: &Path) {
     orbit_data::remove_database_files(dir);
-    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log", "ai.json", "ai-key.bin", crate::sync::STATE_FILE, crate::sync::TOKEN_FILE] {
+    for file in ["settings.json", "settings.damaged.json", crate::indexer::INDEX_FILE, "timings.csv", "crash.log", "ai.json", "ai-key.bin", crate::sync::STATE_FILE, crate::sync::TOKEN_FILE, crate::clock::TIMER_FILE, "timer.tmp", crate::rates::FILE] {
         let _ = std::fs::remove_file(dir.join(file));
     }
     for folder in ["icons", "clipboard-images", crate::favicon::FOLDER] {
@@ -695,6 +702,22 @@ fn import(store: &Store, path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_the_data_leaves_only_what_orbit_did_not_make() {
+        let dir = std::env::temp_dir().join(format!("orbit-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mine.txt"), "").unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        std::fs::write(dir.join("timer.tmp"), "{}").unwrap();
+        std::fs::write(dir.join(crate::rates::FILE), "").unwrap();
+        crate::clock::Countdown::save(&dir, Some(&crate::clock::Countdown::start(60)));
+        assert!(dir.join(crate::clock::TIMER_FILE).exists());
+        delete_local_files(&dir);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|file| file.file_name()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, ["mine.txt"]);
+    }
 
     #[test]
     fn file_names_cannot_escape_the_folder() {
