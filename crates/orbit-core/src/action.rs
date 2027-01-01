@@ -43,6 +43,7 @@ pub enum Builtin {
     ToggleLowResource,
     RestartOrbit,
     CheckForUpdates,
+    ReportProblem,
     QuitOrbit,
     LockScreen,
     Sleep,
@@ -97,6 +98,7 @@ impl Builtin {
         matches!(
             self,
             Builtin::SpeedTest
+                | Builtin::ReportProblem
                 | Builtin::TypingTest
                 | Builtin::WindowLeft
                 | Builtin::WindowRight
@@ -133,7 +135,8 @@ impl Builtin {
         )
     }
 
-    /// Destructive commands always ask for confirmation in the launcher first.
+    /// Destructive commands always ask for confirmation in the launcher first. Reporting a problem
+    /// does too, to say what it fills in before it opens the browser.
     pub const fn needs_confirmation(self) -> bool {
         matches!(
             self,
@@ -144,6 +147,7 @@ impl Builtin {
                 | Builtin::ClearClipboard
                 | Builtin::ResetShortcuts
                 | Builtin::DeleteLocalData
+                | Builtin::ReportProblem
         )
     }
 
@@ -173,6 +177,7 @@ impl Builtin {
         (Builtin::ShowHelp, "cmd:help", "Orbit Help", "Keys and shortcuts", "keyboard shortcuts ?"),
         (Builtin::RestartOrbit, "cmd:restart-orbit", "Restart Orbit", "Quit and start again", "reload"),
         (Builtin::CheckForUpdates, "cmd:update", "Check for Updates", "Get the newest version of Orbit", "update upgrade new version release latest download install"),
+        (Builtin::ReportProblem, "cmd:report", "Report a Problem", "Opens a form on GitHub, asks first", "bug issue feedback support github"),
         (Builtin::QuitOrbit, "cmd:quit", "Quit Orbit", "Stop Orbit, keyboard returns to normal", "exit close"),
         (Builtin::LockScreen, "cmd:lock", "Lock Screen", "System", "security away"),
         (Builtin::Sleep, "cmd:sleep", "Sleep", "System, asks first", "suspend"),
@@ -355,5 +360,6 @@ mod tests {
         assert!(Builtin::Shutdown.needs_confirmation());
         assert!(Builtin::EmptyTrash.needs_confirmation());
         assert!(!Builtin::LockScreen.needs_confirmation());
+        assert!(Builtin::ReportProblem.needs_confirmation(), "it says what it fills in first");
     }
 }

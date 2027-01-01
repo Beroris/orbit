@@ -335,6 +335,7 @@ pub fn glyph_for_builtin(command: Builtin) -> char {
         Builtin::SpotlightRepeat => crate::rows::GLYPH_REFRESH,
         Builtin::SpotlightVolumeUp | Builtin::SpotlightVolumeDown => crate::rows::GLYPH_SOUND,
         Builtin::CheckForUpdates => crate::rows::GLYPH_UPDATE,
+        Builtin::ReportProblem => crate::rows::GLYPH_INFO,
     }
 }
 
