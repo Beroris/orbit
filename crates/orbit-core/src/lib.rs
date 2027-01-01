@@ -12,6 +12,7 @@ pub mod github;
 pub mod hotkeys;
 pub mod import;
 pub mod links;
+pub mod report;
 pub mod search;
 pub mod settings;
 pub mod snippet;

@@ -5001,6 +5001,13 @@ impl App {
                 rows.push(Row::op("Create Quicklink", "", GLYPH_ADD, Op::RunBuiltin(Builtin::NewQuicklink)));
                 self.view.static_rows = rows;
             }
+            Scope::Confirm(Builtin::ReportProblem) => {
+                let hint = orbit_core::report::hint(env!("CARGO_PKG_VERSION"), &crate::integrations::windows_name());
+                self.view.static_rows = vec![
+                    Row::op("Open GitHub", &hint, crate::rows::GLYPH_GITHUB, Op::Confirmed(Builtin::ReportProblem)),
+                    Row::op("Cancel", "", GLYPH_BACK, Op::Back),
+                ];
+            }
             Scope::Confirm(command) => {
                 let title = Builtin::ALL.iter().find(|e| e.0 == command).map_or("this", |e| e.2);
                 self.view.static_rows = vec![
@@ -6041,6 +6048,7 @@ impl App {
                 Row::op(&title, &subtitle, crate::rows::GLYPH_UPDATE, Op::RunBuiltin(Builtin::CheckForUpdates))
             },
             command("Orbit Help", GLYPH_HELP, Builtin::ShowHelp),
+            command("Report a Problem\u{2026}", crate::rows::GLYPH_INFO, Builtin::ReportProblem),
             suspended,
             command("Restart Orbit", GLYPH_REFRESH, Builtin::RestartOrbit).away(),
             command("Quit Orbit", GLYPH_POWER, Builtin::QuitOrbit).away(),
@@ -6353,7 +6361,8 @@ impl App {
                 self.refresh_results();
             }
             Op::Confirmed(command) => {
-                self.hide(true);
+                // The browser comes to the front for a report, so nothing else is brought there.
+                self.hide(command != Builtin::ReportProblem);
                 self.perform_builtin(command);
             }
             Op::Back => self.go_back_or_hide(),
@@ -7319,6 +7328,7 @@ impl App {
                     self.report(&line);
                 }
             }
+            Builtin::ReportProblem => self.open_url(&orbit_core::report::form_url(env!("CARGO_PKG_VERSION"), &crate::integrations::windows_name())),
             Builtin::QuitOrbit => self.begin_exit(),
             Builtin::LockScreen => {
                 self.hide(false);

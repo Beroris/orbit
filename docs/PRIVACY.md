@@ -41,6 +41,8 @@ The defaults are checked by the test `defaults_are_conservative` in `crates/orbi
 
 Orbit has no telemetry and no account, and sends nothing about you or what you do. Its network code does four things, all described next: it looks for new versions of Orbit, and fetches quicklink icons, the European Central Bank's exchange rates for currency conversion, and the weather when you ask for it. The speed test is run by Ookla's own program, and GitHub's lists by GitHub's own `gh`, both also described below, as are AI, which asks the provider you choose with your own key, Spotlight, which only talks to Spotlight on this PC, and sync, which only talks to a server of your own once you connect one. Weather, Speed Test, GitHub, AI and Spotlight are extensions: Settings → Extensions turns each off, and one that's off has no commands in the launcher and runs nothing. Quick links and URL actions are handed to Windows (`ShellExecuteExW`) to open in your default browser. Clipboard history never fetches or previews URLs.
 
+"Report a Problem" in Orbit's menu opens a form on GitHub in your browser, after saying what it fills in: Orbit's version and Windows' version, in the form's address. Nothing is posted until you press Submit there. The address is made in `crates/orbit-core/src/report.rs`.
+
 ### Updates
 
 "Check for updates" on the General page is on by default, and turning it off stops the daily look. "Check now" beside it, the tray menu and "Check for Updates" in the launcher still look when you ask. The code is `platforms/windows/src/update.rs`, using WinHTTP; reading GitHub's answer and checking the download is in `crates/orbit-core/src/update.rs`.

@@ -191,10 +191,20 @@ fn own_install_dir() -> PathBuf {
 }
 
 fn registry_path(root: HKEY, key: PCWSTR) -> String {
+    registry_text(root, key, w!("Path"))
+}
+
+/// Windows and its version alone, such as "Windows 11 (build 26200)".
+pub fn windows_name() -> String {
+    let build = registry_text(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"));
+    orbit_core::report::windows_name(build.parse().ok())
+}
+
+fn registry_text(root: HKEY, key: PCWSTR, name: PCWSTR) -> String {
     let mut buffer = vec![0u16; 8192];
     let mut size = (buffer.len() * 2) as u32;
     let status = unsafe {
-        RegGetValueW(root, key, w!("Path"), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buffer.as_mut_ptr() as *mut _), Some(&mut size))
+        RegGetValueW(root, key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, None, Some(buffer.as_mut_ptr() as *mut _), Some(&mut size))
     };
     if status.is_err() {
         return String::new();
@@ -732,6 +742,11 @@ pub fn check_ente_account(main: SendHwnd, message: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_is_named_by_its_build() {
+        assert!(windows_name().starts_with("Windows 1") && windows_name().contains("(build "), "{}", windows_name());
+    }
 
     #[test]
     fn reads_1password_items_without_any_secret_fields() {
