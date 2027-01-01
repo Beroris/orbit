@@ -240,6 +240,7 @@ An extension is a program, run with your permissions, like any program you start
 |---|---|---|
 | Usage counts | `command_usage` table in `orbit.db` | Item key (for example an app id or command key), count, last used time. Never the text you typed. There is no UI to clear it. |
 | Settings | `settings.json` | Shortcuts, HyperKey bindings, quick links, custom commands (program, arguments, working directory), aliases, pinned and hidden item keys, exclusion lists. Anything you type into a command's arguments is stored here as plain text. |
+| Timer | `timer.json` | The running or paused timer's length, when it ends and what's left. Gone once it ends or is cancelled. |
 | App index and icons | `apps.json`, `icons/` | Installed apps found in the Start Menu and Windows app listing: names, ids or paths, icons. Cache; rebuilt if deleted, and whenever an app is installed, updated or removed (Start Menu folder changes, and Windows' package catalog events for Store and other packaged apps). |
 | Crash log | `crash.log` | Time, thread name and source `file:line` of a panic. The panic message is deliberately not written, because it could quote user data. |
 | Benchmark timing log | A path you pass with `--bench-log` | Only if you start Orbit with that option. Timestamps, a source label, query **length** and result count. Never query text. |
@@ -286,7 +287,7 @@ The brief asks for encryption at rest or a documented tradeoff and an option for
 
 | Location | What |
 |---|---|
-| `%LOCALAPPDATA%\Orbit\` (or the folder given with `--data-dir`) | Everything listed in the table in [ARCHITECTURE.md](ARCHITECTURE.md#data-layout): `settings.json`, `orbit.db`, `clipboard.db`, `clipboard-images\`, `apps.json`, `icons\`, `link-icons\`, `exchange-rates.xml`, `ai.json`, `ai-key.bin`, `sync.json`, `sync-token.bin`, `crash.log`, and their journal files |
+| `%LOCALAPPDATA%\Orbit\` (or the folder given with `--data-dir`) | Everything listed in the table in [ARCHITECTURE.md](ARCHITECTURE.md#data-layout): `settings.json`, `orbit.db`, `clipboard.db`, `clipboard-images\`, `apps.json`, `icons\`, `link-icons\`, `exchange-rates.xml`, `ai.json`, `ai-key.bin`, `sync.json`, `sync-token.bin`, `timer.json`, `crash.log`, and their journal files |
 | `Documents\Orbit Export <date> <time>\` | Folders created by Export |
 | `extensions\` and `extension-data\` in the data folder | Extensions you added, and what each keeps for itself |
 | `%LOCALAPPDATA%\Programs\Orbit\` | The installed program and its licence files. With it go its entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` and its Start menu and desktop shortcuts. Not there for a portable copy |

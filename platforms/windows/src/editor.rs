@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETRECT, EM_SETSEL, SetWindowTheme};
 use windows::Win32::UI::Controls::RichEdit::{
     CFM_COLOR, CHARFORMATW, EM_EXLIMITTEXT, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK, EM_SETTEXTMODE,
@@ -339,7 +339,7 @@ fn register_class(name: PCWSTR, proc: WNDPROC, background: HBRUSH) {
 pub fn open_note(context: EditorContext, id: Option<i64>, body: &str) {
     unsafe {
         // Windows includes the DLL only for people who actually open a note.
-        let has_rich_edit = GetModuleHandleW(w!("msftedit.dll")).is_ok() || LoadLibraryW(w!("msftedit.dll")).is_ok();
+        let has_rich_edit = GetModuleHandleW(w!("msftedit.dll")).is_ok() || crate::system::load_library(w!("msftedit.dll")).is_ok();
         register_class(w!("OrbitNote"), Some(note_proc), HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _));
         let dpi = GetDpiForSystem();
         let hwnd = match CreateWindowExW(

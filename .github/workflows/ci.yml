@@ -103,6 +103,16 @@ jobs:
           pwsh -NoProfile -File scripts/package-windows.ps1 -SkipTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # The very files that are kept below.
+      - name: Test the installer
+        run: |
+          $setup = (Get-Item dist/Orbit-*-Setup.exe).FullName
+          pwsh -NoProfile -File scripts/test-install-windows.ps1 $setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/test-upgrade-windows.ps1 $setup (Get-Item dist/Orbit-*-Portable.exe).FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash dist/*.exe | Format-List Path, Hash
+
       - uses: actions/upload-artifact@v7
         with:
           name: Orbit-unsigned-build

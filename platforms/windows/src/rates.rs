@@ -12,7 +12,7 @@ const URL: &str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml
 const SITE: &str = "www.ecb.europa.eu";
 /// The file is about 2 KB. Anything much bigger isn't it.
 const LIMIT: usize = 64 * 1024;
-const FILE: &str = "exchange-rates.xml";
+pub const FILE: &str = "exchange-rates.xml";
 /// The bank publishes once each working day, so twice a day is plenty.
 const FRESH_FOR: Duration = Duration::from_secs(12 * 60 * 60);
 /// After a failure, typing doesn't ask again for this long.

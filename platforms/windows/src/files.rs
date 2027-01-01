@@ -138,11 +138,15 @@ pub fn icon_hash(path: &str, picture: bool) -> u64 {
 
 /// What a file's row says under its name: the folder it's in, shortened from the front if long.
 pub fn shown_folder(folder: &str) -> String {
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    if !home.is_empty() && folder.len() >= home.len() && folder[..home.len()].eq_ignore_ascii_case(&home) {
-        return format!("~{}", &folder[home.len()..]);
+    shorten_home(folder, &std::env::var("USERPROFILE").unwrap_or_default())
+}
+
+fn shorten_home(folder: &str, home: &str) -> String {
+    // `get`, as the home folder's length can fall inside a letter of another folder's name.
+    match (folder.get(..home.len()), folder.get(home.len()..)) {
+        (Some(start), Some(rest)) if !home.is_empty() && start.eq_ignore_ascii_case(home) && (rest.is_empty() || rest.starts_with('\\')) => format!("~{rest}"),
+        _ => folder.to_string(),
     }
-    folder.to_string()
 }
 
 /// The kind of file, for the right of its row: "PDF", "Folder", "Application".
@@ -174,6 +178,29 @@ mod tests {
         assert_eq!(kind_of(&hit("C:", "", true)), "Drive");
         assert_eq!(kind_of(&hit("Makefile", "C:\\", false)), "File");
         assert_eq!(kind_of(&hit("archive.backup-old", "C:\\", false)), "File");
+    }
+
+    #[test]
+    fn a_folder_in_the_home_folder_is_shown_from_there() {
+        let home = r"C:\Users\Sam";
+        assert_eq!(shorten_home(r"C:\Users\Sam", home), "~");
+        assert_eq!(shorten_home(r"c:\users\sam\Documents", home), r"~\Documents");
+        assert_eq!(shorten_home(r"C:\Users\Sam\Fotos\Família", home), r"~\Fotos\Família");
+        assert_eq!(shorten_home(r"C:\Users\Zoë\日本", r"C:\Users\Zoë"), r"~\日本");
+        assert_eq!(shorten_home(r"D:\Sam", home), r"D:\Sam");
+        assert_eq!(shorten_home(r"D:\Sam", ""), r"D:\Sam");
+        // Someone else's folder that starts the same.
+        assert_eq!(shorten_home(r"C:\Users\Samantha", home), r"C:\Users\Samantha");
+    }
+
+    #[test]
+    fn a_folder_with_any_letters_in_it_can_be_shown() {
+        // Whatever length the home folder's path has, it can end inside one of these letters.
+        for folder in [r"D:\Música\Años ñandú", r"D:\写真\日本旅行\東京", r"D:\Straße\Übung", "D:\\🎵🎵🎵🎵"] {
+            for length in 1..folder.len() + 4 {
+                assert_eq!(shorten_home(folder, &"x".repeat(length)), folder);
+            }
+        }
     }
 
     #[test]

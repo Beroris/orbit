@@ -49,6 +49,7 @@ mod watch;
 mod speedtest;
 mod spotlight;
 mod sync;
+mod system;
 mod clock;
 mod colour_pick;
 mod symbols;
@@ -102,7 +103,8 @@ fn parse_args() -> Args {
     let mut iter = std::env::args_os().skip(1);
     while let Some(arg) = iter.next() {
         match arg.to_string_lossy().as_ref() {
-            "--data-dir" => args.data_dir = iter.next().map(PathBuf::from),
+            // In full, as a file dialog can change the folder a short one starts from.
+            "--data-dir" => args.data_dir = iter.next().map(|dir| std::path::absolute(&dir).unwrap_or_else(|_| PathBuf::from(dir))),
             // Closes the running Orbit, as the installer does before it replaces or removes it.
             "--quit" => args.quit = true,
             "--index-apps" => args.index_apps = true,
@@ -288,6 +290,7 @@ fn install_crash_handlers(dir: PathBuf) {
 }
 
 fn main() {
+    system::only_system_dlls();
     let args = parse_args();
     // Before anything global: no single-instance check, hook, hotkey or tray icon.
     if let Some(preview) = args.settings_preview {

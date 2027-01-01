@@ -3,7 +3,7 @@
 use crate::util::wide;
 use orbit_core::settings::Appearance;
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -162,7 +162,7 @@ fn follow_theme(hwnd: HWND, appearance: Appearance) {
         Appearance::Light => 3,
     };
     unsafe {
-        let Ok(uxtheme) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        let Ok(uxtheme) = crate::system::load_library(w!("uxtheme.dll")) else { return };
         let by_number = |number: usize| GetProcAddress(uxtheme, PCSTR(number as *const u8));
         if let Some(function) = by_number(135) {
             std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppMode>(function)(mode);
@@ -184,7 +184,7 @@ mod tests {
     #[test]
     fn the_menu_colour_switches_are_there() {
         unsafe {
-            let uxtheme = LoadLibraryW(w!("uxtheme.dll")).expect("uxtheme.dll");
+            let uxtheme = crate::system::load_library(w!("uxtheme.dll")).expect("uxtheme.dll");
             for number in [133usize, 135, 136] {
                 assert!(GetProcAddress(uxtheme, PCSTR(number as *const u8)).is_some(), "uxtheme.dll has no function {number}");
             }

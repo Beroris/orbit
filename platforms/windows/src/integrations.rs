@@ -549,7 +549,7 @@ fn encoded_command(script: &str) -> String {
 fn run_powershell(script: &str, env: &[(&str, String)]) -> Result<String, String> {
     // Otherwise a failure comes back as a block of XML, with this form of the command.
     let script = format!("$ProgressPreference = 'SilentlyContinue'\ntry {{\n{script}\n}} catch {{\n    [Console]::Error.WriteLine($_.Exception.Message)\n    exit 1\n}}\n");
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(crate::system::program(r"WindowsPowerShell\v1.0\powershell.exe"));
     command
         .args(["-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand"])
         .arg(encoded_command(&script))
@@ -646,7 +646,7 @@ pub fn change_tool(tool: Tool, install: bool, window: SendHwnd, message: u32) {
 pub fn open_sign_in(tool: Tool, main: SendHwnd, message: u32) -> Result<(), String> {
     let Some(program) = find(tool) else { return Err("Install the tool first.".to_string()) };
     let line = format!("/c \"\"{}\" account login --app auth & echo. & pause\"", program.display());
-    let mut child = Command::new("cmd.exe")
+    let mut child = Command::new(crate::system::program("cmd.exe"))
         .raw_arg(line)
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
